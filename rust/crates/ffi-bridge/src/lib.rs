@@ -1,6 +1,8 @@
 use adblock_net::{AdblockEngine, MatchOutcome, ShieldExport};
 use anyhow::Result;
-use core_storage::{BookmarkRecord, HistoryRecord, Storage, TabRecord, ThemeConfig};
+use core_storage::{
+    BookmarkRecord, DownloadRecord, HistoryRecord, PrivacyConfig, Storage, TabRecord, ThemeConfig,
+};
 use memory_governor::{
     generate_geckoview_config_yaml, plan_low_memory, plan_tab_switch, EngineEffect, RamPreset,
     TabRuntimeMeta,
@@ -28,6 +30,7 @@ pub enum Command {
     QuerySuggestions {
         prefix: String,
         limit: Option<usize>,
+        include_history: Option<bool>,
     },
     CreateTab {
         is_private: bool,
@@ -89,6 +92,30 @@ pub enum Command {
         count: u64,
     },
     ClearHistory,
+    GetPrivacy,
+    UpdatePrivacy {
+        config: PrivacyConfig,
+    },
+    CloseAllPrivateTabs,
+    ListClosedTabs,
+    RestoreClosedTab {
+        tab_id: i64,
+    },
+    AddDownload {
+        url: String,
+        filename: String,
+        mime_type: String,
+        size_bytes: i64,
+        status: String,
+    },
+    ListDownloads {
+        limit: Option<usize>,
+    },
+    ClearDownloads,
+    ClearAllBrowserData,
+    ReloadFilterLists {
+        paths: Vec<String>,
+    },
 }
 
 #[derive(Debug, Serialize)]
@@ -98,11 +125,14 @@ pub enum ResponseData {
         active_tab: TabRecord,
         tab_count: usize,
         theme: ThemeConfig,
+        privacy: PrivacyConfig,
         preset: RamPreset,
         gecko_config_yaml: String,
         shield_enabled: bool,
         shield_total_blocked: u64,
         shield_rule_count: usize,
+        filters_updated_ms: i64,
+        closed_tab_count: usize,
         shield_export: Box<ShieldExport>,
     },
     Navigation {
@@ -134,6 +164,15 @@ pub enum ResponseData {
     },
     History {
         items: Vec<HistoryRecord>,
+    },
+    Privacy {
+        config: PrivacyConfig,
+    },
+    Downloads {
+        items: Vec<DownloadRecord>,
+    },
+    Download {
+        item: DownloadRecord,
     },
     GeckoConfig {
         yaml: String,
@@ -174,10 +213,17 @@ pub struct QuellCore {
     live_tabs: HashSet<i64>,
     tab_flags: HashMap<i64, TabFlags>,
     active_tab_id: Option<i64>,
+    /// Private tabs live strictly in RAM with negative IDs (never persisted in SQLite).
+    private_tabs: HashMap<i64, TabRecord>,
+    next_private_tab_id: i64,
+    /// Recently closed non-private tabs (strictly in RAM, max 15).
+    closed_tabs: Vec<TabRecord>,
     adblock: AdblockEngine,
+    filter_dir: Option<std::path::PathBuf>,
     shield_enabled: bool,
     shield_whitelist: HashSet<String>,
     shield_total_blocked: u64,
+    filters_updated_ms: i64,
 }
 
 impl QuellCore {
@@ -201,16 +247,28 @@ impl QuellCore {
             .get_setting("shield_total_blocked")?
             .and_then(|s| serde_json::from_str::<u64>(&s).ok())
             .unwrap_or(0);
+        let filters_updated_ms = storage
+            .get_setting("filters_updated_ms")?
+            .and_then(|s| serde_json::from_str::<i64>(&s).ok())
+            .unwrap_or(0);
+        let filter_dir = std::path::Path::new(db_path)
+            .parent()
+            .map(|p| p.join("filters"));
         Ok(Self {
             storage,
             preset,
             live_tabs: HashSet::new(),
             tab_flags: HashMap::new(),
             active_tab_id: None,
+            private_tabs: HashMap::new(),
+            next_private_tab_id: -1,
+            closed_tabs: Vec::new(),
             adblock: AdblockEngine::new_default(),
+            filter_dir,
             shield_enabled,
             shield_whitelist,
             shield_total_blocked,
+            filters_updated_ms,
         })
     }
 
@@ -221,10 +279,15 @@ impl QuellCore {
             live_tabs: HashSet::new(),
             tab_flags: HashMap::new(),
             active_tab_id: None,
+            private_tabs: HashMap::new(),
+            next_private_tab_id: -1,
+            closed_tabs: Vec::new(),
             adblock: AdblockEngine::new_default(),
+            filter_dir: None,
             shield_enabled: true,
             shield_whitelist: HashSet::new(),
             shield_total_blocked: 0,
+            filters_updated_ms: 0,
         })
     }
 
@@ -259,8 +322,9 @@ impl QuellCore {
                 if active_tab.url.is_some() {
                     self.live_tabs.insert(active_tab.id);
                 }
-                let tab_count = self.storage.list_tabs(true)?.len();
+                let tab_count = self.all_tabs(true)?.len();
                 let theme = self.storage.get_theme()?;
+                let privacy = self.storage.get_privacy()?;
                 let gecko_config_yaml = generate_geckoview_config_yaml(
                     self.preset,
                     if self.shield_enabled { 1 } else { 0 },
@@ -272,11 +336,14 @@ impl QuellCore {
                     active_tab,
                     tab_count,
                     theme,
+                    privacy,
                     preset: self.preset,
                     gecko_config_yaml,
                     shield_enabled: self.shield_enabled,
                     shield_total_blocked: self.shield_total_blocked,
                     shield_rule_count: self.adblock.rule_count(),
+                    filters_updated_ms: self.filters_updated_ms,
+                    closed_tab_count: self.closed_tabs.len(),
                     shield_export: Box::new(shield_export),
                 })
             }
@@ -286,7 +353,15 @@ impl QuellCore {
                 if let ResolvedNavigation::OpenUrl { ref url }
                 | ResolvedNavigation::Search { ref url, .. } = resolved
                 {
-                    self.storage.update_tab_navigation(tab_id, url, "")?;
+                    if tab_id < 0 {
+                        if let Some(pt) = self.private_tabs.get_mut(&tab_id) {
+                            pt.url = Some(url.clone());
+                            pt.title.clear();
+                            pt.last_active_ms = core_storage::now_ms();
+                        }
+                    } else {
+                        self.storage.update_tab_navigation(tab_id, url, "")?;
+                    }
                     let metas = self.runtime_metas()?;
                     effects = plan_tab_switch(&metas, self.active_tab_id, tab_id, self.preset);
                     self.apply_effects(&effects);
@@ -296,16 +371,28 @@ impl QuellCore {
             }
             Command::RecordNavigation { tab_id, url, title } => {
                 let clean = omnibox_sec::strip_tracking_params(&url);
-                self.storage.update_tab_navigation(tab_id, &clean, &title)?;
-                if let Some(tab) = self.storage.get_tab(tab_id)? {
-                    if !tab.is_private {
-                        self.storage.record_history(&clean, &title)?;
+                if tab_id < 0 {
+                    if let Some(pt) = self.private_tabs.get_mut(&tab_id) {
+                        if !title.is_empty() {
+                            pt.title = title;
+                        } else if pt.url.as_deref() != Some(clean.as_str()) {
+                            pt.title.clear();
+                        }
+                        pt.url = Some(clean);
+                        pt.last_active_ms = core_storage::now_ms();
                     }
+                } else {
+                    self.storage.update_tab_navigation(tab_id, &clean, &title)?;
+                    self.storage.record_history(&clean, &title)?;
                 }
                 self.live_tabs.insert(tab_id);
                 Ok(ResponseData::Ok)
             }
-            Command::QuerySuggestions { prefix, limit } => {
+            Command::QuerySuggestions {
+                prefix,
+                limit,
+                include_history,
+            } => {
                 let cap = limit.unwrap_or(8);
                 let bookmarks: Vec<(String, String)> = self
                     .storage
@@ -313,18 +400,44 @@ impl QuellCore {
                     .into_iter()
                     .map(|b| (b.url, b.title))
                     .collect();
-                let history: Vec<(String, String)> = self
-                    .storage
-                    .list_history(&prefix, 50)?
-                    .into_iter()
-                    .map(|h| (h.url, h.title))
-                    .collect();
+                let history: Vec<(String, String)> = if include_history.unwrap_or(true) {
+                    self.storage
+                        .list_history(&prefix, 50)?
+                        .into_iter()
+                        .map(|h| (h.url, h.title))
+                        .collect()
+                } else {
+                    Vec::new()
+                };
                 let items = rank_suggestions(&prefix, &bookmarks, &history, cap);
                 Ok(ResponseData::Suggestions { items })
             }
             Command::CreateTab { is_private } => {
-                let tab = self.storage.create_tab(None, is_private)?;
                 let prev = self.active_tab_id;
+                let tab = if is_private {
+                    let id = self.next_private_tab_id;
+                    self.next_private_tab_id -= 1;
+                    for pt in self.private_tabs.values_mut() {
+                        pt.is_active = false;
+                    }
+                    let rec = TabRecord {
+                        id,
+                        url: None,
+                        title: String::new(),
+                        is_private: true,
+                        is_active: true,
+                        session_state: None,
+                        scroll_y: 0.0,
+                        last_active_ms: core_storage::now_ms(),
+                    };
+                    self.private_tabs.insert(id, rec.clone());
+                    rec
+                } else {
+                    for pt in self.private_tabs.values_mut() {
+                        pt.is_active = false;
+                    }
+                    self.storage.create_tab(None, false)?
+                };
                 self.active_tab_id = Some(tab.id);
                 let mut effects = Vec::new();
                 if let Some(prev_id) = prev {
@@ -332,7 +445,7 @@ impl QuellCore {
                         effects.push(EngineEffect::Deactivate { tab_id: prev_id });
                     }
                 }
-                let tab_count = self.storage.list_tabs(true)?.len();
+                let tab_count = self.all_tabs(true)?.len();
                 Ok(ResponseData::TabChanged {
                     active_tab: Some(tab),
                     tab_count,
@@ -341,8 +454,22 @@ impl QuellCore {
             }
             Command::SelectTab { tab_id } => {
                 let prev = self.active_tab_id;
-                self.storage.set_active_tab(tab_id)?;
-                let tab = self.storage.get_tab(tab_id)?;
+                let tab = if tab_id < 0 {
+                    let ts = core_storage::now_ms();
+                    for (id, pt) in self.private_tabs.iter_mut() {
+                        pt.is_active = *id == tab_id;
+                        if pt.is_active {
+                            pt.last_active_ms = ts;
+                        }
+                    }
+                    self.private_tabs.get(&tab_id).cloned()
+                } else {
+                    for pt in self.private_tabs.values_mut() {
+                        pt.is_active = false;
+                    }
+                    self.storage.set_active_tab(tab_id)?;
+                    self.storage.get_tab(tab_id)?
+                };
                 let metas = self.runtime_metas()?;
                 let effects = if tab.as_ref().and_then(|t| t.url.as_ref()).is_some() {
                     let e = plan_tab_switch(&metas, prev, tab_id, self.preset);
@@ -354,7 +481,7 @@ impl QuellCore {
                     Vec::new()
                 };
                 self.active_tab_id = Some(tab_id);
-                let tab_count = self.storage.list_tabs(true)?.len();
+                let tab_count = self.all_tabs(true)?.len();
                 Ok(ResponseData::TabChanged {
                     active_tab: tab,
                     tab_count,
@@ -364,7 +491,25 @@ impl QuellCore {
             Command::CloseTab { tab_id } => {
                 self.live_tabs.remove(&tab_id);
                 self.tab_flags.remove(&tab_id);
-                let next_active = self.storage.close_tab(tab_id)?;
+                let next_active = if tab_id < 0 {
+                    self.private_tabs.remove(&tab_id);
+                    if let Some(next_priv) = self.private_tabs.values().max_by_key(|t| t.last_active_ms).map(|t| t.id) {
+                        for (id, pt) in self.private_tabs.iter_mut() {
+                            pt.is_active = *id == next_priv;
+                        }
+                        self.private_tabs.get(&next_priv).cloned()
+                    } else {
+                        Some(self.storage.ensure_initial_tab()?)
+                    }
+                } else {
+                    if let Some(existing) = self.storage.get_tab(tab_id)? {
+                        if existing.url.as_ref().is_some_and(|u| !u.is_empty()) {
+                            self.closed_tabs.insert(0, existing);
+                            self.closed_tabs.truncate(15);
+                        }
+                    }
+                    self.storage.close_tab(tab_id)?
+                };
                 self.active_tab_id = next_active.as_ref().map(|t| t.id);
                 let mut effects = vec![EngineEffect::EvictAndClose { tab_id }];
                 if let Some(ref next) = next_active {
@@ -373,7 +518,7 @@ impl QuellCore {
                         self.live_tabs.insert(next.id);
                     }
                 }
-                let tab_count = self.storage.list_tabs(true)?.len();
+                let tab_count = self.all_tabs(true)?.len();
                 Ok(ResponseData::TabChanged {
                     active_tab: next_active,
                     tab_count,
@@ -381,15 +526,23 @@ impl QuellCore {
                 })
             }
             Command::ListTabs { include_private } => Ok(ResponseData::Tabs {
-                items: self.storage.list_tabs(include_private)?,
+                items: self.all_tabs(include_private)?,
             }),
             Command::SaveTabState {
                 tab_id,
                 session_state,
                 scroll_y,
             } => {
-                self.storage
-                    .save_tab_state(tab_id, session_state.as_deref(), scroll_y)?;
+                if tab_id < 0 {
+                    // Private tab session state stays strictly in RAM
+                    if let Some(pt) = self.private_tabs.get_mut(&tab_id) {
+                        pt.session_state = session_state;
+                        pt.scroll_y = scroll_y;
+                    }
+                } else {
+                    self.storage
+                        .save_tab_state(tab_id, session_state.as_deref(), scroll_y)?;
+                }
                 Ok(ResponseData::Ok)
             }
             Command::OnTrimMemory => {
@@ -510,7 +663,150 @@ impl QuellCore {
                 self.storage.clear_history()?;
                 Ok(ResponseData::Ok)
             }
+            Command::GetPrivacy => Ok(ResponseData::Privacy {
+                config: self.storage.get_privacy()?,
+            }),
+            Command::UpdatePrivacy { config } => {
+                self.storage.set_privacy(&config)?;
+                Ok(ResponseData::Privacy { config })
+            }
+            Command::CloseAllPrivateTabs => {
+                let mut ids: Vec<i64> = self.private_tabs.keys().copied().collect();
+                ids.sort();
+                let mut effects: Vec<EngineEffect> = Vec::new();
+                for id in ids {
+                    self.live_tabs.remove(&id);
+                    self.tab_flags.remove(&id);
+                    self.private_tabs.remove(&id);
+                    effects.push(EngineEffect::EvictAndClose { tab_id: id });
+                }
+                let next_active = self.storage.ensure_initial_tab()?;
+                self.active_tab_id = Some(next_active.id);
+                if next_active.url.is_some() || next_active.session_state.is_some() {
+                    effects.push(EngineEffect::ActivateOrRestore {
+                        tab_id: next_active.id,
+                    });
+                    self.live_tabs.insert(next_active.id);
+                }
+                let tab_count = self.all_tabs(true)?.len();
+                Ok(ResponseData::TabChanged {
+                    active_tab: Some(next_active),
+                    tab_count,
+                    effects,
+                })
+            }
+            Command::ListClosedTabs => Ok(ResponseData::Tabs {
+                items: self.closed_tabs.clone(),
+            }),
+            Command::RestoreClosedTab { tab_id } => {
+                let pos = self.closed_tabs.iter().position(|t| t.id == tab_id);
+                let restored_src = match pos {
+                    Some(idx) => self.closed_tabs.remove(idx),
+                    None => return Ok(ResponseData::TabChanged {
+                        active_tab: None,
+                        tab_count: self.all_tabs(true)?.len(),
+                        effects: Vec::new(),
+                    }),
+                };
+                for pt in self.private_tabs.values_mut() {
+                    pt.is_active = false;
+                }
+                let tab = self
+                    .storage
+                    .create_tab(restored_src.url.as_deref(), false)?;
+                if let Some(ref u) = restored_src.url {
+                    self.storage
+                        .update_tab_navigation(tab.id, u, &restored_src.title)?;
+                }
+                let full_tab = self.storage.get_tab(tab.id)?.unwrap_or(tab);
+                let prev = self.active_tab_id;
+                let metas = self.runtime_metas()?;
+                let effects = plan_tab_switch(&metas, prev, full_tab.id, self.preset);
+                self.apply_effects(&effects);
+                self.active_tab_id = Some(full_tab.id);
+                let tab_count = self.all_tabs(true)?.len();
+                Ok(ResponseData::TabChanged {
+                    active_tab: Some(full_tab),
+                    tab_count,
+                    effects,
+                })
+            }
+            Command::AddDownload {
+                url,
+                filename,
+                mime_type,
+                size_bytes,
+                status,
+            } => Ok(ResponseData::Download {
+                item: self
+                    .storage
+                    .add_download(&url, &filename, &mime_type, size_bytes, &status, None)?,
+            }),
+            Command::ListDownloads { limit } => Ok(ResponseData::Downloads {
+                items: self.storage.list_downloads(limit.unwrap_or(50))?,
+            }),
+            Command::ClearDownloads => {
+                self.storage.clear_downloads()?;
+                Ok(ResponseData::Ok)
+            }
+            Command::ClearAllBrowserData => {
+                self.storage.clear_history()?;
+                self.storage.clear_downloads()?;
+                self.closed_tabs.clear();
+                Ok(ResponseData::Ok)
+            }
+            Command::ReloadFilterLists { paths } => {
+                use std::io::Read;
+                const MAX_FILTER_BYTES: u64 = 6 * 1024 * 1024;
+                let canon_dir = self
+                    .filter_dir
+                    .as_ref()
+                    .and_then(|d| std::fs::canonicalize(d).ok());
+                let mut texts = Vec::new();
+                for p in paths.into_iter().take(10) {
+                    let canon_path = match std::fs::canonicalize(&p) {
+                        Ok(c) => c,
+                        Err(_) => continue,
+                    };
+                    if let Some(ref base) = canon_dir {
+                        if !canon_path.starts_with(base) {
+                            continue;
+                        }
+                    } else {
+                        continue;
+                    }
+                    let Ok(file) = std::fs::File::open(&canon_path) else {
+                        continue;
+                    };
+                    let mut buf = Vec::new();
+                    if file.take(MAX_FILTER_BYTES + 1).read_to_end(&mut buf).is_err() {
+                        continue;
+                    }
+                    if buf.len() as u64 > MAX_FILTER_BYTES {
+                        continue;
+                    }
+                    if let Ok(content) = String::from_utf8(buf) {
+                        texts.push(content);
+                    }
+                }
+                let refs: Vec<&str> = texts.iter().map(String::as_str).collect();
+                self.adblock = AdblockEngine::from_default_and_extra(&refs);
+                self.filters_updated_ms = core_storage::now_ms();
+                self.storage
+                    .set_setting("filters_updated_ms", &self.filters_updated_ms.to_string())?;
+                Ok(self.build_shield_state(None))
+            }
         }
+    }
+
+    fn all_tabs(&self, include_private: bool) -> Result<Vec<TabRecord>> {
+        let mut items = self.storage.list_tabs(false)?;
+        if include_private {
+            let mut privs: Vec<TabRecord> = self.private_tabs.values().cloned().collect();
+            privs.sort_by_key(|t| std::cmp::Reverse(t.id)); // -1, -2, ...
+            items.extend(privs);
+        }
+        Ok(items)
     }
 
     fn build_shield_state(&self, host: Option<&str>) -> ResponseData {
@@ -531,7 +827,7 @@ impl QuellCore {
     }
 
     fn runtime_metas(&self) -> Result<Vec<TabRuntimeMeta>> {
-        let tabs = self.storage.list_tabs(true)?;
+        let tabs = self.all_tabs(true)?;
         Ok(tabs
             .into_iter()
             .map(|t| {
@@ -744,6 +1040,32 @@ mod tests {
             r#"{"cmd":"toggle_shield_site","host":"m.habr.com"}"#,
         ))?;
         assert_eq!(sub_toggle["data"]["host_whitelisted"], false);
+
+        // Private tabs must live strictly in RAM (zero SQLite rows & zero history)
+        let priv_tab: serde_json::Value =
+            serde_json::from_str(&core.dispatch_json(r#"{"cmd":"create_tab","is_private":true}"#))?;
+        let priv_id = priv_tab["data"]["active_tab"]["id"].as_i64().unwrap();
+        assert!(priv_id < 0);
+        core.dispatch_json(&format!(
+            r#"{{"cmd":"record_navigation","tab_id":{priv_id},"url":"https://secret.example.org/","title":"Secret Page"}}"#
+        ));
+        let db_tabs = core.storage.list_tabs(true)?;
+        assert!(db_tabs.iter().all(|t| !t.is_private));
+        let hist_secret = core.storage.list_history("secret", 10)?;
+        assert!(hist_secret.is_empty());
+
+        // include_history: false hides normal history from suggestions in private mode
+        let sug_no_hist: serde_json::Value = serde_json::from_str(&core.dispatch_json(
+            r#"{"cmd":"query_suggestions","prefix":"вики","limit":5,"include_history":false}"#,
+        ))?;
+        assert!(sug_no_hist["data"]["items"].as_array().unwrap().is_empty());
+
+        let closed_priv: serde_json::Value = serde_json::from_str(&core.dispatch_json(
+            r#"{"cmd":"close_all_private_tabs"}"#,
+        ))?;
+        assert_eq!(closed_priv["ok"], true);
+        assert!(core.private_tabs.is_empty());
+        assert!(core.closed_tabs.is_empty());
         Ok(())
     }
 }

@@ -12,8 +12,10 @@ import org.mozilla.geckoview.GeckoSession
 import org.mozilla.geckoview.GeckoSessionSettings
 import org.mozilla.geckoview.GeckoView
 import org.mozilla.geckoview.MediaSession
+import org.mozilla.geckoview.StorageController
 import org.mozilla.geckoview.WebExtension
 import org.mozilla.geckoview.WebRequestError
+import org.mozilla.geckoview.WebResponse
 import org.quell.browser.core.EngineEffect
 import org.quell.browser.core.TabRecord
 import java.io.File
@@ -43,6 +45,19 @@ class GeckoHost(
         fun shouldBlockSubframe(tabId: Long, url: String, triggerUri: String?): Boolean
         fun onShieldBlocked(count: Long, source: String)
         fun isProtectionEnabledForUrl(url: String?): Boolean
+        fun onDownloadRequest(
+            url: String,
+            mimeType: String,
+            contentDisposition: String?,
+            contentLength: Long,
+            isPrivate: Boolean
+        )
+        fun onRequestContentPermission(
+            origin: String,
+            permissionLabel: String,
+            onDecision: (Boolean) -> Unit
+        )
+        fun onRequestAndroidPermissions(permissions: Array<String>, onResult: (Boolean) -> Unit)
     }
 
     private val appContext = context.applicationContext
@@ -101,6 +116,86 @@ class GeckoHost(
 
     fun setTrackingProtection(tabId: Long, enabled: Boolean) {
         sessions[tabId]?.settings?.useTrackingProtection = enabled
+    }
+
+    fun isDesktopMode(tabId: Long): Boolean =
+        sessions[tabId]?.settings?.userAgentMode == GeckoSessionSettings.USER_AGENT_MODE_DESKTOP
+
+    fun setDesktopMode(tabId: Long, desktop: Boolean) {
+        val s = sessions[tabId] ?: return
+        s.settings.userAgentMode = if (desktop) {
+            GeckoSessionSettings.USER_AGENT_MODE_DESKTOP
+        } else {
+            GeckoSessionSettings.USER_AGENT_MODE_MOBILE
+        }
+        s.reload()
+    }
+
+    fun findInPage(tabId: Long, query: String, backwards: Boolean = false, onResult: (Int, Int) -> Unit) {
+        val s = sessions[tabId] ?: return
+        val flags = if (backwards) GeckoSession.FINDER_FIND_BACKWARDS else 0
+        s.finder.find(query, flags).accept(
+            { res ->
+                if (res != null) {
+                    onResult(res.current, res.total)
+                }
+            },
+            { err ->
+                android.util.Log.w("QuellDiag", "finder failed: ${err?.message}")
+            }
+        )
+    }
+
+    fun clearFind(tabId: Long) {
+        sessions[tabId]?.finder?.clear()
+    }
+
+    fun applyPrivacySettings(httpsOnly: Boolean, resistFingerprinting: Boolean) {
+        latestHttpsOnly = httpsOnly
+        latestResistFp = resistFingerprinting
+        val rt = sharedRuntime ?: return
+        rt.settings.setAllowInsecureConnections(
+            if (httpsOnly) GeckoRuntimeSettings.HTTPS_ONLY else GeckoRuntimeSettings.ALLOW_ALL
+        )
+        rt.settings.setFingerprintingProtection(resistFingerprinting)
+        rt.settings.setFingerprintingProtectionPrivateBrowsing(resistFingerprinting)
+        rt.settings.setBaselineFingerprintingProtection(true)
+    }
+
+    fun setPreferredColorScheme(isLight: Boolean) {
+        latestIsLight = isLight
+        val rt = sharedRuntime ?: return
+        rt.settings.setPreferredColorScheme(
+            if (isLight) GeckoRuntimeSettings.COLOR_SCHEME_LIGHT else GeckoRuntimeSettings.COLOR_SCHEME_DARK
+        )
+    }
+
+    fun clearAllBrowserData(onDone: () -> Unit) {
+        val rt = sharedRuntime
+        if (rt == null) {
+            onDone()
+            return
+        }
+        val flags = StorageController.ClearFlags.COOKIES or
+            StorageController.ClearFlags.ALL_CACHES or
+            StorageController.ClearFlags.DOM_STORAGES or
+            StorageController.ClearFlags.AUTH_SESSIONS or
+            StorageController.ClearFlags.PERMISSIONS or
+            StorageController.ClearFlags.SITE_SETTINGS
+        rt.storageController.clearData(flags).accept(
+            { onDone() },
+            { err ->
+                android.util.Log.e("QuellDiag", "clearData failed: ${err?.message}", err)
+                onDone()
+            }
+        )
+    }
+
+    fun closePrivateSessions() {
+        val privIds = sessions.keys.filter { it < 0L }
+        for (id in privIds) {
+            evictSession(id)
+        }
     }
 
     fun persistConfigYaml(geckoConfigYaml: String) {
@@ -403,6 +498,92 @@ class GeckoHost(
                 callbacks.onAudioStateChanged(tabId, false)
                 callbacks.onContentProcessKilled(tabId)
             }
+
+            override fun onExternalResponse(s: GeckoSession, response: WebResponse) {
+                val uri = response.uri
+                if (uri.startsWith("http://") || uri.startsWith("https://")) {
+                    val mime = response.headers["content-type"] ?: response.headers["Content-Type"] ?: ""
+                    val disp = response.headers["content-disposition"] ?: response.headers["Content-Disposition"]
+                    val len = (response.headers["content-length"] ?: response.headers["Content-Length"])
+                        ?.toLongOrNull() ?: 0L
+                    callbacks.onDownloadRequest(uri, mime, disp, len, s.settings.usePrivateMode)
+                }
+            }
+        }
+
+        session.permissionDelegate = object : GeckoSession.PermissionDelegate {
+            override fun onAndroidPermissionsRequest(
+                s: GeckoSession,
+                permissions: Array<out String>?,
+                callback: GeckoSession.PermissionDelegate.Callback
+            ) {
+                if (permissions.isNullOrEmpty()) {
+                    callback.grant()
+                    return
+                }
+                @Suppress("UNCHECKED_CAST")
+                callbacks.onRequestAndroidPermissions(permissions as Array<String>) { granted ->
+                    if (granted) callback.grant() else callback.reject()
+                }
+            }
+
+            override fun onContentPermissionRequest(
+                s: GeckoSession,
+                perm: GeckoSession.PermissionDelegate.ContentPermission
+            ): GeckoResult<Int> {
+                val label = when (perm.permission) {
+                    GeckoSession.PermissionDelegate.PERMISSION_GEOLOCATION -> "геолокацию"
+                    GeckoSession.PermissionDelegate.PERMISSION_DESKTOP_NOTIFICATION -> "уведомления"
+                    GeckoSession.PermissionDelegate.PERMISSION_AUTOPLAY_INAUDIBLE -> return GeckoResult.fromValue(
+                        GeckoSession.PermissionDelegate.ContentPermission.VALUE_ALLOW
+                    )
+                    GeckoSession.PermissionDelegate.PERMISSION_AUTOPLAY_AUDIBLE -> return GeckoResult.fromValue(
+                        GeckoSession.PermissionDelegate.ContentPermission.VALUE_DENY
+                    )
+                    GeckoSession.PermissionDelegate.PERMISSION_PERSISTENT_STORAGE -> "постоянное хранилище"
+                    GeckoSession.PermissionDelegate.PERMISSION_MEDIA_KEY_SYSTEM_ACCESS -> "защищённый медиаконтент (DRM)"
+                    else -> "специальное разрешение"
+                }
+                val origin = formatOrigin(perm.uri)
+                val result = GeckoResult<Int>()
+                val answered = java.util.concurrent.atomic.AtomicBoolean(false)
+                callbacks.onRequestContentPermission(origin, label) { allow ->
+                    if (answered.compareAndSet(false, true)) {
+                        result.complete(
+                            if (allow) GeckoSession.PermissionDelegate.ContentPermission.VALUE_ALLOW
+                            else GeckoSession.PermissionDelegate.ContentPermission.VALUE_DENY
+                        )
+                    }
+                }
+                return result
+            }
+
+            override fun onMediaPermissionRequest(
+                s: GeckoSession,
+                uri: String,
+                video: Array<out GeckoSession.PermissionDelegate.MediaSource>?,
+                audio: Array<out GeckoSession.PermissionDelegate.MediaSource>?,
+                callback: GeckoSession.PermissionDelegate.MediaCallback
+            ) {
+                val parts = ArrayList<String>()
+                if (!video.isNullOrEmpty()) parts.add("камеру")
+                if (!audio.isNullOrEmpty()) parts.add("микрофон")
+                if (parts.isEmpty()) {
+                    callback.reject()
+                    return
+                }
+                val origin = formatOrigin(uri)
+                val answered = java.util.concurrent.atomic.AtomicBoolean(false)
+                callbacks.onRequestContentPermission(origin, parts.joinToString(" и ")) { allow ->
+                    if (answered.compareAndSet(false, true)) {
+                        if (allow) {
+                            callback.grant(video?.firstOrNull(), audio?.firstOrNull())
+                        } else {
+                            callback.reject()
+                        }
+                    }
+                }
+            }
         }
 
         session.progressDelegate = object : GeckoSession.ProgressDelegate {
@@ -465,6 +646,22 @@ class GeckoHost(
         return session
     }
 
+    private fun formatOrigin(raw: String): String {
+        return try {
+            val u = Uri.parse(raw)
+            val scheme = u.scheme
+            val host = u.host
+            if (!scheme.isNullOrBlank() && !host.isNullOrBlank()) {
+                val port = if (u.port > 0) ":${u.port}" else ""
+                "$scheme://$host$port"
+            } else {
+                raw
+            }
+        } catch (_: Exception) {
+            raw
+        }
+    }
+
     private fun escapeHtml(raw: String): String =
         raw.replace("&", "&amp;")
             .replace("<", "&lt;")
@@ -485,6 +682,12 @@ class GeckoHost(
         private var latestShieldConfig: JSONObject = JSONObject()
         @Volatile
         private var activeCallbacks: Callbacks? = null
+        @Volatile
+        private var latestHttpsOnly: Boolean = true
+        @Volatile
+        private var latestResistFp: Boolean = false
+        @Volatile
+        private var latestIsLight: Boolean = false
 
         @Synchronized
         private fun obtainRuntime(
@@ -514,7 +717,12 @@ class GeckoHost(
 
             val settings = GeckoRuntimeSettings.Builder()
                 .configFilePath(configFile.absolutePath)
-                .preferredColorScheme(GeckoRuntimeSettings.COLOR_SCHEME_DARK)
+                .preferredColorScheme(
+                    if (latestIsLight) GeckoRuntimeSettings.COLOR_SCHEME_LIGHT else GeckoRuntimeSettings.COLOR_SCHEME_DARK
+                )
+                .allowInsecureConnections(
+                    if (latestHttpsOnly) GeckoRuntimeSettings.HTTPS_ONLY else GeckoRuntimeSettings.ALLOW_ALL
+                )
                 .contentBlocking(contentBlocking)
                 .fissionEnabled(fissionEnabled)
                 .lowMemoryDetection(true)
@@ -522,6 +730,9 @@ class GeckoHost(
                 .consoleOutput(false)
                 .debugLogging(false)
                 .build()
+            settings.setFingerprintingProtection(latestResistFp)
+            settings.setFingerprintingProtectionPrivateBrowsing(latestResistFp)
+            settings.setBaselineFingerprintingProtection(true)
             if (!fissionEnabled) {
                 settings.setWebContentIsolationStrategy(GeckoRuntimeSettings.STRATEGY_ISOLATE_NOTHING)
             }

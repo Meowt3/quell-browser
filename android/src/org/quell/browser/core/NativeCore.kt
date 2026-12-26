@@ -69,19 +69,46 @@ sealed class EngineEffect {
     data class EvictAndClose(val tabId: Long) : EngineEffect()
 }
 
+data class ThemeConfig(
+    val theme: String = "dark",
+    val accent: String = "#ffffff",
+    val barPosition: String = "top",
+    val uiAlpha: Float = 0.70f,
+    val wpDim: Float = 0.0f,
+    val wallpaperPath: String? = null,
+    val speedDialMode: String = "off",
+    val tabsView: String = "list"
+)
+
+data class PrivacyConfig(
+    val httpsOnly: Boolean = true,
+    val resistFingerprinting: Boolean = false,
+    val privateHideHistorySuggestions: Boolean = true
+)
+
+data class DownloadRecord(
+    val id: Long,
+    val url: String,
+    val filename: String,
+    val mimeType: String,
+    val sizeBytes: Long,
+    val status: String,
+    val localPath: String?,
+    val createdMs: Long
+)
+
 data class BootstrapState(
     val activeTab: TabRecord,
     val tabCount: Int,
     val preset: String,
     val geckoConfigYaml: String,
-    val themeMode: String,
-    val barPosition: String,
-    val uiAlpha: Float,
-    val wpDim: Float,
-    val wallpaperPath: String?,
+    val theme: ThemeConfig,
+    val privacy: PrivacyConfig,
     val shieldEnabled: Boolean,
     val shieldTotalBlocked: Long,
     val shieldRuleCount: Int,
+    val filtersUpdatedMs: Long,
+    val closedTabCount: Int,
     val shieldExportJson: JSONObject
 )
 
@@ -119,19 +146,19 @@ class BrowserCore(dbPath: String) {
     fun bootstrap(): BootstrapState {
         val data = dispatch(JSONObject().put("cmd", "bootstrap"))
         val theme = data.getJSONObject("theme")
+        val privacy = data.optJSONObject("privacy") ?: JSONObject()
         return BootstrapState(
             activeTab = parseTab(data.getJSONObject("active_tab")),
             tabCount = data.optInt("tab_count", 1),
             preset = data.optString("preset", "min_ram"),
             geckoConfigYaml = data.getString("gecko_config_yaml"),
-            themeMode = theme.optString("theme", "dark"),
-            barPosition = theme.optString("bar_position", "top"),
-            uiAlpha = theme.optDouble("ui_alpha", 0.70).toFloat(),
-            wpDim = theme.optDouble("wp_dim", 0.0).toFloat(),
-            wallpaperPath = if (theme.isNull("wallpaper_path")) null else theme.optString("wallpaper_path"),
+            theme = parseTheme(theme),
+            privacy = parsePrivacy(privacy),
             shieldEnabled = data.optBoolean("shield_enabled", true),
             shieldTotalBlocked = data.optLong("shield_total_blocked", 0L),
             shieldRuleCount = data.optInt("shield_rule_count", 0),
+            filtersUpdatedMs = data.optLong("filters_updated_ms", 0L),
+            closedTabCount = data.optInt("closed_tab_count", 0),
             shieldExportJson = data.optJSONObject("shield_export") ?: JSONObject()
         )
     }
@@ -162,12 +189,13 @@ class BrowserCore(dbPath: String) {
         )
     }
 
-    fun querySuggestions(prefix: String, limit: Int = 8): List<SuggestionItem> {
+    fun querySuggestions(prefix: String, limit: Int = 8, includeHistory: Boolean = true): List<SuggestionItem> {
         val data = dispatch(
             JSONObject()
                 .put("cmd", "query_suggestions")
                 .put("prefix", prefix)
                 .put("limit", limit)
+                .put("include_history", includeHistory)
         )
         val arr = data.optJSONArray("items") ?: return emptyList()
         val out = ArrayList<SuggestionItem>(arr.length())
@@ -329,6 +357,93 @@ class BrowserCore(dbPath: String) {
         dispatch(JSONObject().put("cmd", "clear_history"))
     }
 
+    fun updateTheme(cfg: ThemeConfig): ThemeConfig {
+        val body = JSONObject()
+            .put("theme", cfg.theme)
+            .put("accent", cfg.accent)
+            .put("bar_position", cfg.barPosition)
+            .put("ui_alpha", cfg.uiAlpha.toDouble())
+            .put("wp_dim", cfg.wpDim.toDouble())
+            .put("speed_dial_mode", cfg.speedDialMode)
+            .put("tabs_view", cfg.tabsView)
+        if (cfg.wallpaperPath != null) body.put("wallpaper_path", cfg.wallpaperPath) else body.put("wallpaper_path", JSONObject.NULL)
+        val data = dispatch(JSONObject().put("cmd", "update_theme").put("config", body))
+        return parseTheme(data.getJSONObject("config"))
+    }
+
+    fun getPrivacy(): PrivacyConfig {
+        val data = dispatch(JSONObject().put("cmd", "get_privacy"))
+        return parsePrivacy(data.getJSONObject("config"))
+    }
+
+    fun updatePrivacy(cfg: PrivacyConfig): PrivacyConfig {
+        val body = JSONObject()
+            .put("https_only", cfg.httpsOnly)
+            .put("resist_fingerprinting", cfg.resistFingerprinting)
+            .put("private_hide_history_suggestions", cfg.privateHideHistorySuggestions)
+        val data = dispatch(JSONObject().put("cmd", "update_privacy").put("config", body))
+        return parsePrivacy(data.getJSONObject("config"))
+    }
+
+    fun closeAllPrivateTabs(): Pair<TabRecord?, List<EngineEffect>> {
+        val data = dispatch(JSONObject().put("cmd", "close_all_private_tabs"))
+        val tab = if (data.isNull("active_tab")) null else parseTab(data.getJSONObject("active_tab"))
+        return tab to parseEffects(data.optJSONArray("effects"))
+    }
+
+    fun listClosedTabs(): List<TabRecord> {
+        val data = dispatch(JSONObject().put("cmd", "list_closed_tabs"))
+        val arr = data.optJSONArray("items") ?: return emptyList()
+        val out = ArrayList<TabRecord>(arr.length())
+        for (i in 0 until arr.length()) {
+            out.add(parseTab(arr.getJSONObject(i)))
+        }
+        return out
+    }
+
+    fun restoreClosedTab(tabId: Long): Pair<TabRecord?, List<EngineEffect>> {
+        val data = dispatch(JSONObject().put("cmd", "restore_closed_tab").put("tab_id", tabId))
+        val tab = if (data.isNull("active_tab")) null else parseTab(data.getJSONObject("active_tab"))
+        return tab to parseEffects(data.optJSONArray("effects"))
+    }
+
+    fun addDownload(url: String, filename: String, mimeType: String, sizeBytes: Long, status: String): DownloadRecord {
+        val data = dispatch(
+            JSONObject()
+                .put("cmd", "add_download")
+                .put("url", url)
+                .put("filename", filename)
+                .put("mime_type", mimeType)
+                .put("size_bytes", sizeBytes)
+                .put("status", status)
+        )
+        return parseDownload(data.getJSONObject("item"))
+    }
+
+    fun listDownloads(limit: Int = 50): List<DownloadRecord> {
+        val data = dispatch(JSONObject().put("cmd", "list_downloads").put("limit", limit))
+        val arr = data.optJSONArray("items") ?: return emptyList()
+        val out = ArrayList<DownloadRecord>(arr.length())
+        for (i in 0 until arr.length()) {
+            out.add(parseDownload(arr.getJSONObject(i)))
+        }
+        return out
+    }
+
+    fun clearDownloads() {
+        dispatch(JSONObject().put("cmd", "clear_downloads"))
+    }
+
+    fun clearAllBrowserData() {
+        dispatch(JSONObject().put("cmd", "clear_all_browser_data"))
+    }
+
+    fun reloadFilterLists(paths: List<String>): ShieldState {
+        val arr = JSONArray()
+        for (p in paths) arr.put(p)
+        return parseShieldState(dispatch(JSONObject().put("cmd", "reload_filter_lists").put("paths", arr)))
+    }
+
     @Synchronized
     fun close() {
         val h = handle
@@ -337,6 +452,34 @@ class BrowserCore(dbPath: String) {
             NativeCore.nativeClose(h)
         }
     }
+
+    private fun parseTheme(o: JSONObject): ThemeConfig = ThemeConfig(
+        theme = o.optString("theme", "dark"),
+        accent = o.optString("accent", "#ffffff"),
+        barPosition = o.optString("bar_position", "top"),
+        uiAlpha = o.optDouble("ui_alpha", 0.70).toFloat(),
+        wpDim = o.optDouble("wp_dim", 0.0).toFloat(),
+        wallpaperPath = if (o.isNull("wallpaper_path")) null else o.optString("wallpaper_path"),
+        speedDialMode = o.optString("speed_dial_mode", "off"),
+        tabsView = o.optString("tabs_view", "list")
+    )
+
+    private fun parsePrivacy(o: JSONObject): PrivacyConfig = PrivacyConfig(
+        httpsOnly = o.optBoolean("https_only", true),
+        resistFingerprinting = o.optBoolean("resist_fingerprinting", false),
+        privateHideHistorySuggestions = o.optBoolean("private_hide_history_suggestions", true)
+    )
+
+    private fun parseDownload(o: JSONObject): DownloadRecord = DownloadRecord(
+        id = o.getLong("id"),
+        url = o.getString("url"),
+        filename = o.optString("filename", "download"),
+        mimeType = o.optString("mime_type", ""),
+        sizeBytes = o.optLong("size_bytes", 0L),
+        status = o.optString("status", "queued"),
+        localPath = if (o.isNull("local_path")) null else o.optString("local_path"),
+        createdMs = o.optLong("created_ms", 0L)
+    )
 
     private fun parseShieldState(o: JSONObject): ShieldState = ShieldState(
         enabled = o.optBoolean("enabled", true),

@@ -1,13 +1,20 @@
 package org.quell.browser
 
 import android.app.Activity
+import android.app.AlertDialog
+import android.app.DownloadManager
 import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.graphics.BitmapFactory
 import android.graphics.Color
 import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Environment
 import android.text.Editable
+import android.text.InputType
 import android.text.TextUtils
 import android.text.TextWatcher
 import android.util.TypedValue
@@ -15,11 +22,14 @@ import android.view.Gravity
 import android.view.KeyEvent
 import android.view.View
 import android.view.WindowInsets
+import android.view.WindowManager
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
+import android.webkit.URLUtil
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.ImageButton
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.PopupMenu
 import android.widget.ProgressBar
@@ -28,36 +38,55 @@ import android.widget.TextView
 import android.widget.Toast
 import org.mozilla.geckoview.GeckoView
 import org.quell.browser.core.BrowserCore
+import org.quell.browser.core.EngineEffect
+import org.quell.browser.core.PrivacyConfig
 import org.quell.browser.core.ShieldState
 import org.quell.browser.core.SuggestionItem
 import org.quell.browser.core.TabRecord
+import org.quell.browser.core.ThemeConfig
 import org.quell.browser.gecko.GeckoHost
+import org.quell.browser.net.FilterUpdater
+import org.quell.browser.ui.AppearanceSheet
 import org.quell.browser.ui.QuellOverlays
+import org.quell.browser.ui.ThemePalette
 import java.io.File
+import java.util.concurrent.Executors
 
 /**
- * Quell Browser MainActivity — Phase 1 Vertical Slice.
+ * Quell Browser MainActivity — Phase 3.
  *
- * UI design strictly follows the approved Demo 5 specification:
- *  - Dark matte grey default wallpaper + centered translucent Orbit Plume watermark
- *  - Pure white (#FFFFFF) default accent
- *  - Transparent top capsule omnibox + 2 circular buttons (Modules, Menu) — zero third-party logos
- *  - Floating translucent 5-icon bottom capsule dock (no highlight bubble on Search)
- *  - Translucent search overlay with 52dp capsule + uniform 52dp segmented suggestion blocks (3dp gaps)
- *  - Zero demo/placeholder data: all state originates strictly from Rust SQLite core.
+ * Implements approved Demo 5 visual system with full customization, 5-section Panel,
+ * Tabs switcher (Обычные / Приватные / Закрытые, List 0 MB / Cards 2x2), Speed Dial
+ * strictly from real bookmarks, search capsule `×` clear-only UX, private-mode isolation
+ * (RAM-only tabs, FLAG_SECURE, IME_FLAG_NO_PERSONALIZED_LEARNING), PermissionDelegate,
+ * HTTPS-Only, optional resistFingerprinting, Downloads, Find-in-page, Desktop UA,
+ * and auto-updating filter subscriptions. Zero demo data anywhere.
  */
 class MainActivity : Activity(), GeckoHost.Callbacks {
+
+    companion object {
+        private const val REQ_PICK_WALLPAPER = 3001
+        private const val REQ_ANDROID_PERMS = 3002
+        private const val REQ_STORAGE_PERM = 3003
+    }
+
+    private val bgExecutor = Executors.newSingleThreadExecutor()
 
     private lateinit var core: BrowserCore
     private lateinit var geckoHost: GeckoHost
     private lateinit var overlays: QuellOverlays
+    private lateinit var appearance: AppearanceSheet
     private var geckoView: GeckoView? = null
 
     private lateinit var rootContainer: FrameLayout
+    private lateinit var wallpaperImage: ImageView
+    private lateinit var wallpaperScrim: View
     private lateinit var defaultLogoGroup: LinearLayout
+    private lateinit var speedDialContainer: LinearLayout
     private lateinit var geckoContainer: FrameLayout
     private lateinit var topBar: LinearLayout
     private lateinit var urlCapsule: LinearLayout
+    private lateinit var privateBadge: TextView
     private lateinit var urlDisplay: TextView
     private lateinit var btnModules: ImageButton
     private lateinit var btnMenu: ImageButton
@@ -71,15 +100,35 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
     private lateinit var tabCountBadge: TextView
 
     private lateinit var searchOverlay: LinearLayout
+    private lateinit var searchCapsule: LinearLayout
     private lateinit var searchInput: EditText
     private lateinit var btnCloseSearch: TextView
+    private lateinit var suggestionsScroll: ScrollView
     private lateinit var suggestionsList: LinearLayout
 
+    private var findBar: LinearLayout? = null
+    private var findInput: EditText? = null
+    private var findCounter: TextView? = null
+    private var cachedWallpaperPath: String? = null
+    private var cachedWallpaperMtime: Long = -1L
+    private var cachedWallpaperBitmap: android.graphics.Bitmap? = null
+    private val activeDialogs = ArrayList<AlertDialog>()
+    private var pendingDownloadAction: (() -> Unit)? = null
+
+    private enum class TabsCategory { NORMAL, PRIVATE, CLOSED }
+    private var tabsCategory: TabsCategory = TabsCategory.NORMAL
     private var tabsOverlay: FrameLayout? = null
     private var tabsContentCol: LinearLayout? = null
+    private var tabsTitleView: TextView? = null
+    private var tabsActionBtn: TextView? = null
+    private var tabsCloseBtn: TextView? = null
+    private var tabsSwitcher: LinearLayout? = null
+    private val tabsCatBtns = HashMap<TabsCategory, TextView>()
     private var tabsListContainer: LinearLayout? = null
 
     private var activeTab: TabRecord? = null
+    private var themeConfig: ThemeConfig = ThemeConfig()
+    private var privacyConfig: PrivacyConfig = PrivacyConfig()
     private var currentPreset: String = "min_ram"
     private var shieldEnabled: Boolean = true
     private var shieldWhitelist: Set<String> = emptySet()
@@ -89,6 +138,7 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
     private val tabUrls = HashMap<Long, String>()
     private val tabAudioPlaying = HashMap<Long, Boolean>()
     private val lastRecoveryMs = HashMap<Long, Long>()
+    private var pendingPermCallback: ((Boolean) -> Unit)? = null
     private var isDestroyedFlag: Boolean = false
     private var isFullScreen: Boolean = false
     private var statusBarInsetPx: Int = 0
@@ -106,12 +156,29 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
         core = BrowserCore(dbFile.absolutePath)
         val boot = core.bootstrap()
         activeTab = boot.activeTab
+        themeConfig = boot.theme
+        privacyConfig = boot.privacy
         currentPreset = boot.preset
         shieldEnabled = boot.shieldEnabled
         shieldWhitelist = parseWhitelist(boot.shieldExportJson)
         shieldTotalBlocked = boot.shieldTotalBlocked
 
         geckoHost = GeckoHost(this, boot.geckoConfigYaml, boot.shieldExportJson, this)
+        geckoHost.applyPrivacySettings(privacyConfig.httpsOnly, privacyConfig.resistFingerprinting)
+        geckoHost.setPreferredColorScheme(themeConfig.theme.equals("light", ignoreCase = true))
+
+        appearance = AppearanceSheet(this, rootContainer, object : AppearanceSheet.Callbacks {
+            override fun currentTheme(): ThemeConfig = themeConfig
+            override fun onThemeChanged(next: ThemeConfig) = applyAndPersistTheme(next)
+            override fun onPickWallpaper() = launchWallpaperPicker()
+            override fun onResetWallpaper() {
+                File(filesDir, "wallpaper.webp").delete()
+                applyAndPersistTheme(themeConfig.copy(wallpaperPath = null))
+                appearance.refreshIfVisible()
+            }
+            override fun onVisibilityChanged() = syncChromeVisibility()
+        })
+
         overlays = QuellOverlays(this, rootContainer, core, object : QuellOverlays.Callbacks {
             override fun onOpenUrl(url: String) = navigateInput(url)
             override fun onShieldStateChanged(state: ShieldState, reloadActivePage: Boolean) {
@@ -127,6 +194,10 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
                     }
                 }
             }
+            override fun onPrivacyChanged(cfg: PrivacyConfig) {
+                privacyConfig = core.updatePrivacy(cfg)
+                geckoHost.applyPrivacySettings(privacyConfig.httpsOnly, privacyConfig.resistFingerprinting)
+            }
             override fun onRamPresetSelected(preset: String) {
                 currentPreset = preset
                 val yaml = core.setRamPreset(preset)
@@ -137,31 +208,41 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
                     Toast.LENGTH_SHORT
                 ).show()
             }
+            override fun onUpdateFilterLists(onComplete: (String) -> Unit) = updateFilterSubscriptions(onComplete)
+            override fun onClearAllBrowserData() = performClearAllData()
+            override fun onOpenAppearance() = openAppearanceSheet()
+            override fun onBookmarksChanged() = refreshSpeedDial()
+            override fun trackDialog(dlg: AlertDialog) {
+                activeDialogs.removeAll { !it.isShowing }
+                activeDialogs.add(dlg)
+            }
             override fun currentHost(): String? = activeTab?.url?.let { extractCleanHost(it) }
+            override fun currentUrl(): String? = activeTab?.url?.takeIf { it.isNotBlank() }
             override fun activeSessionCount(): Int = geckoHost.activeSessionCount()
             override fun totalTabCount(): Int = core.listTabs(true).size
             override fun currentPreset(): String = currentPreset
+            override fun currentTheme(): ThemeConfig = themeConfig
+            override fun currentPrivacy(): PrivacyConfig = privacyConfig
             override fun isCoreOpen(): Boolean = !isDestroyedFlag && core.isOpen()
             override fun onVisibilityChanged(anyVisible: Boolean) = syncChromeVisibility()
         })
 
         wireControls()
         registerBackNavigation()
+        applyThemeVisuals()
         renderActiveTab(boot.activeTab, boot.tabCount)
-
-        // Handle incoming ACTION_VIEW intent if launched from an external link,
-        // otherwise restore active tab lazily ONLY if it has a URL (zero Gecko on blank New Tab).
         handleIntentNavigation(intent, isLaunch = true, boot = boot)
+        preloadCachedFilterListsAsync()
     }
 
-    override fun onNewIntent(intent: android.content.Intent?) {
+    override fun onNewIntent(intent: Intent?) {
         super.onNewIntent(intent)
         setIntent(intent)
         handleIntentNavigation(intent, isLaunch = false, boot = null)
     }
 
     private fun handleIntentNavigation(
-        intent: android.content.Intent?,
+        intent: Intent?,
         isLaunch: Boolean,
         boot: org.quell.browser.core.BootstrapState?
     ) {
@@ -170,6 +251,7 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
             if (searchOverlay.visibility == View.VISIBLE) closeSearchOverlay()
             if (tabsOverlay?.visibility == View.VISIBLE) closeTabsOverlay()
             if (overlays.isAnyVisible()) overlays.closeAll()
+            appearance.close()
             if (isFullScreen) {
                 activeTab?.let { geckoHost.exitFullScreen(it.id) }
             }
@@ -184,8 +266,71 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
             if (!boot.activeTab.url.isNullOrBlank() || !boot.activeTab.sessionState.isNullOrBlank()) {
                 ensureGeckoViewAttached()
                 geckoHost.applyEffects(
-                    listOf(org.quell.browser.core.EngineEffect.ActivateOrRestore(boot.activeTab.id))
+                    listOf(EngineEffect.ActivateOrRestore(boot.activeTab.id))
                 ) { id -> findTabById(id) }
+            }
+        }
+    }
+
+    private fun preloadCachedFilterListsAsync() {
+        val existing = FilterUpdater.existingFilterPaths(this)
+        if (existing.isEmpty()) return
+        bgExecutor.execute {
+            if (isDestroyedFlag || !core.isOpen()) return@execute
+            try {
+                val updated = core.reloadFilterLists(existing)
+                runOnUiThread {
+                    if (isDestroyedFlag || !core.isOpen()) return@runOnUiThread
+                    shieldWhitelist = parseWhitelist(updated.exportJson)
+                    geckoHost.updateShieldConfig(updated.exportJson)
+                    android.util.Log.i("QuellDiag", "cached filters loaded rules=${updated.ruleCount}")
+                }
+            } catch (_: Exception) {
+                // Core may have closed during fast Activity teardown
+            }
+        }
+    }
+
+    private fun updateFilterSubscriptions(onComplete: (String) -> Unit) {
+        bgExecutor.execute {
+            val (paths, err) = FilterUpdater.fetchAll(applicationContext)
+            val state = if (paths.isNotEmpty() && !isDestroyedFlag && core.isOpen()) {
+                try {
+                    core.reloadFilterLists(paths)
+                } catch (_: Exception) {
+                    null
+                }
+            } else {
+                null
+            }
+            runOnUiThread {
+                if (isDestroyedFlag || !core.isOpen()) return@runOnUiThread
+                if (state != null) {
+                    shieldWhitelist = parseWhitelist(state.exportJson)
+                    geckoHost.updateShieldConfig(state.exportJson)
+                    val msg = if (err == null) {
+                        "Фильтры обновлены: ${state.ruleCount} правил"
+                    } else {
+                        "Частично обновлено (${state.ruleCount}): $err"
+                    }
+                    Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
+                    onComplete(msg)
+                } else {
+                    val msg = err ?: "Не удалось загрузить фильтры"
+                    Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
+                    onComplete(msg)
+                }
+            }
+        }
+    }
+
+    private fun performClearAllData() {
+        core.clearAllBrowserData()
+        geckoHost.clearAllBrowserData {
+            runOnUiThread {
+                if (isDestroyedFlag) return@runOnUiThread
+                refreshSpeedDial()
+                Toast.makeText(this, "Данные браузера очищены", Toast.LENGTH_SHORT).show()
             }
         }
     }
@@ -197,7 +342,7 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.MATCH_PARENT
             )
-            setBackgroundColor(Color.parseColor("#FF090A0C"))
+            setBackgroundColor(ThemePalette.from(themeConfig).bg)
         }
         geckoContainer.addView(gv)
         geckoView = gv
@@ -212,10 +357,25 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
     override fun onDestroy() {
         isDestroyedFlag = true
         flushShieldCounter()
-        geckoHost.detachCallbacks()
-        geckoHost.detachView()
-        geckoHost.closeAllSessions()
-        core.close()
+        for (dlg in activeDialogs) {
+            if (dlg.isShowing) dlg.dismiss()
+        }
+        activeDialogs.clear()
+        if (isFinishing && ::core.isInitialized && core.isOpen()) {
+            if (::geckoHost.isInitialized) geckoHost.closePrivateSessions()
+            core.closeAllPrivateTabs()
+        }
+        pendingPermCallback?.invoke(false)
+        pendingPermCallback = null
+        pendingDownloadAction = null
+        if (::geckoHost.isInitialized) {
+            geckoHost.detachCallbacks()
+            geckoHost.detachView()
+            geckoHost.closeAllSessions()
+        }
+        if (::core.isInitialized) core.close()
+        cachedWallpaperBitmap = null
+        bgExecutor.shutdownNow()
         super.onDestroy()
     }
 
@@ -228,6 +388,77 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
         if (shouldTrim && !isDestroyedFlag && ::core.isInitialized && core.isOpen() && ::geckoHost.isInitialized) {
             val effects = core.onTrimMemory()
             geckoHost.applyEffects(effects) { id -> findTabById(id) }
+        }
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == REQ_PICK_WALLPAPER && resultCode == RESULT_OK) {
+            val uri = data?.data ?: return
+            bgExecutor.execute {
+                val saved = ThemePalette.saveDownscaledWallpaper(applicationContext, uri)
+                runOnUiThread {
+                    if (isDestroyedFlag || !core.isOpen()) return@runOnUiThread
+                    if (saved != null) {
+                        applyAndPersistTheme(themeConfig.copy(wallpaperPath = saved))
+                        appearance.refreshIfVisible()
+                    } else {
+                        Toast.makeText(this, "Не удалось загрузить изображение", Toast.LENGTH_SHORT).show()
+                    }
+                }
+            }
+        }
+    }
+
+    override fun onRequestPermissionsResult(
+        requestCode: Int,
+        permissions: Array<out String>,
+        grantResults: IntArray
+    ) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == REQ_STORAGE_PERM) {
+            val granted = grantResults.isNotEmpty() && grantResults.all { it == PackageManager.PERMISSION_GRANTED }
+            val dlAction = pendingDownloadAction
+            pendingDownloadAction = null
+            if (granted) dlAction?.invoke()
+            return
+        }
+        if (requestCode == REQ_ANDROID_PERMS) {
+            var hasLocationReq = false
+            var anyLocationGranted = false
+            var allNonLocationGranted = true
+            for (i in permissions.indices) {
+                val p = permissions[i]
+                val ok = grantResults.getOrNull(i) == PackageManager.PERMISSION_GRANTED
+                if (p == android.Manifest.permission.ACCESS_FINE_LOCATION ||
+                    p == android.Manifest.permission.ACCESS_COARSE_LOCATION
+                ) {
+                    hasLocationReq = true
+                    if (ok) anyLocationGranted = true
+                } else if (!ok) {
+                    allNonLocationGranted = false
+                }
+            }
+            val granted = grantResults.isNotEmpty() &&
+                allNonLocationGranted &&
+                (!hasLocationReq || anyLocationGranted)
+            val cb = pendingPermCallback
+            pendingPermCallback = null
+            cb?.invoke(granted)
+        }
+    }
+
+    private fun launchWallpaperPicker() {
+        try {
+            val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                addCategory(Intent.CATEGORY_OPENABLE)
+                type = "image/*"
+            }
+            @Suppress("DEPRECATION")
+            startActivityForResult(intent, REQ_PICK_WALLPAPER)
+        } catch (_: Exception) {
+            Toast.makeText(this, "Не найдена галерея для выбора обоев", Toast.LENGTH_SHORT).show()
         }
     }
 
@@ -248,12 +479,20 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
             geckoHost.exitFullScreen(activeTab!!.id)
             true
         }
+        findBar?.visibility == View.VISIBLE -> {
+            closeFindBar()
+            true
+        }
         searchOverlay.visibility == View.VISIBLE -> {
             closeSearchOverlay()
             true
         }
         tabsOverlay?.visibility == View.VISIBLE -> {
             closeTabsOverlay()
+            true
+        }
+        appearance.isVisible() -> {
+            appearance.close()
             true
         }
         overlays.isAnyVisible() -> {
@@ -264,35 +503,47 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
         else -> false
     }
 
-    @Deprecated("Fallback for API < 33")
-    @Suppress("DEPRECATION")
+    @Deprecated("Deprecated in Java")
     override fun onBackPressed() {
         if (!handleBackAction()) {
+            @Suppress("DEPRECATION")
             super.onBackPressed()
         }
     }
 
     private fun configureEdgeToEdge() {
-        @Suppress("DEPRECATION")
+        window.statusBarColor = Color.TRANSPARENT
+        window.navigationBarColor = Color.TRANSPARENT
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             window.setDecorFitsSystemWindows(false)
         } else {
-            window.decorView.systemUiVisibility = (
+            @Suppress("DEPRECATION")
+            window.decorView.systemUiVisibility =
                 View.SYSTEM_UI_FLAG_LAYOUT_STABLE or
                     View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN or
                     View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
-                )
         }
-        window.statusBarColor = Color.TRANSPARENT
-        window.navigationBarColor = Color.TRANSPARENT
+    }
+
+    private fun applySystemBarIcons(isLight: Boolean) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val ctrl = window.insetsController ?: return
+            val mask = android.view.WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or
+                android.view.WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS
+            ctrl.setSystemBarsAppearance(if (isLight) mask else 0, mask)
+        }
     }
 
     private fun bindViews() {
         rootContainer = findViewById(R.id.rootContainer)
+        wallpaperImage = findViewById(R.id.wallpaperImage)
+        wallpaperScrim = findViewById(R.id.wallpaperScrim)
         defaultLogoGroup = findViewById(R.id.defaultLogoGroup)
+        speedDialContainer = findViewById(R.id.speedDialContainer)
         geckoContainer = findViewById(R.id.geckoContainer)
         topBar = findViewById(R.id.topBar)
         urlCapsule = findViewById(R.id.urlCapsule)
+        privateBadge = findViewById(R.id.privateBadge)
         urlDisplay = findViewById(R.id.urlDisplay)
         btnModules = findViewById(R.id.btnModules)
         btnMenu = findViewById(R.id.btnMenu)
@@ -306,8 +557,10 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
         tabCountBadge = findViewById(R.id.tabCountBadge)
 
         searchOverlay = findViewById(R.id.searchOverlay)
+        searchCapsule = searchOverlay.getChildAt(0) as LinearLayout
         searchInput = findViewById(R.id.searchInput)
         btnCloseSearch = findViewById(R.id.btnCloseSearch)
+        suggestionsScroll = searchOverlay.getChildAt(1) as ScrollView
         suggestionsList = findViewById(R.id.suggestionsList)
     }
 
@@ -331,57 +584,255 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
     private fun applyChromeInsets() {
         val pad12 = dp(12)
         val pad8 = dp(8)
-        topBar.setPadding(pad12, statusBarInsetPx + pad8, pad12, pad8)
+        val isBottomBar = themeConfig.barPosition == "bottom"
+
+        val topLp = topBar.layoutParams as FrameLayout.LayoutParams
+        val progLp = pageProgress.layoutParams as FrameLayout.LayoutParams
+        val dockLp = bottomDock.layoutParams as FrameLayout.LayoutParams
+        val geckoLp = geckoContainer.layoutParams as FrameLayout.LayoutParams
+
+        if (isBottomBar) {
+            topLp.gravity = Gravity.BOTTOM
+            topLp.bottomMargin = navBarInsetPx + dp(70)
+            topLp.topMargin = 0
+            topBar.setPadding(pad12, pad8, pad12, pad8)
+            dockLp.bottomMargin = navBarInsetPx + dp(12)
+            progLp.gravity = Gravity.TOP
+            progLp.topMargin = statusBarInsetPx
+            geckoLp.topMargin = if (isFullScreen) 0 else statusBarInsetPx
+            geckoLp.bottomMargin = if (isFullScreen) 0 else navBarInsetPx + dp(132)
+        } else {
+            topLp.gravity = Gravity.TOP
+            topLp.topMargin = 0
+            topLp.bottomMargin = 0
+            topBar.setPadding(pad12, statusBarInsetPx + pad8, pad12, pad8)
+            dockLp.bottomMargin = navBarInsetPx + dp(12)
+            progLp.gravity = Gravity.TOP
+            progLp.topMargin = statusBarInsetPx + dp(60)
+            geckoLp.topMargin = if (isFullScreen) 0 else statusBarInsetPx + dp(62)
+            geckoLp.bottomMargin = if (isFullScreen) 0 else navBarInsetPx + dp(74)
+        }
+        topBar.layoutParams = topLp
+        pageProgress.layoutParams = progLp
+        bottomDock.layoutParams = dockLp
+        geckoContainer.layoutParams = geckoLp
+
         searchOverlay.setPadding(pad12, statusBarInsetPx + pad8, pad12, navBarInsetPx + pad8)
         tabsContentCol?.setPadding(dp(16), statusBarInsetPx + dp(16), dp(16), navBarInsetPx + dp(16))
-        if (::overlays.isInitialized) {
-            overlays.updateInsets(statusBarInsetPx, navBarInsetPx)
+        (findBar?.layoutParams as? FrameLayout.LayoutParams)?.let { flp ->
+            flp.topMargin = statusBarInsetPx + dp(8)
+            findBar?.layoutParams = flp
         }
+        if (::overlays.isInitialized) overlays.updateInsets(statusBarInsetPx, navBarInsetPx)
+        if (::appearance.isInitialized) appearance.updateInsets(statusBarInsetPx, navBarInsetPx)
+    }
 
-        val progressLp = pageProgress.layoutParams as FrameLayout.LayoutParams
-        progressLp.topMargin = statusBarInsetPx + dp(60)
-        pageProgress.layoutParams = progressLp
+    private fun applyAndPersistTheme(next: ThemeConfig) {
+        themeConfig = core.updateTheme(next)
+        geckoHost.setPreferredColorScheme(themeConfig.theme.equals("light", ignoreCase = true))
+        applyThemeVisuals()
+        applyChromeInsets()
+        if (::overlays.isInitialized) overlays.refreshThemeIfVisible()
+    }
 
-        val dockLp = bottomDock.layoutParams as FrameLayout.LayoutParams
-        dockLp.bottomMargin = navBarInsetPx + dp(12)
-        bottomDock.layoutParams = dockLp
+    private fun applyThemeVisuals() {
+        val pal = ThemePalette.from(themeConfig)
+        applySystemBarIcons(pal.isLight)
 
-        // Keep GeckoView content clear of top capsule and bottom floating dock (unless fullscreen video)
-        val geckoLp = geckoContainer.layoutParams as FrameLayout.LayoutParams
-        if (isFullScreen) {
-            geckoLp.topMargin = 0
-            geckoLp.bottomMargin = 0
+        rootContainer.background = GradientDrawable(
+            GradientDrawable.Orientation.TL_BR,
+            intArrayOf(pal.wpCenter, pal.wpMid, pal.wpEdge)
+        )
+        geckoView?.setBackgroundColor(pal.bg)
+
+        val wpPath = themeConfig.wallpaperPath
+        val wpFile = if (!wpPath.isNullOrBlank()) File(wpPath) else null
+        if (wpFile != null && wpFile.isFile) {
+            val mtime = wpFile.lastModified()
+            if (cachedWallpaperPath != wpPath || cachedWallpaperMtime != mtime || cachedWallpaperBitmap == null) {
+                cachedWallpaperBitmap = BitmapFactory.decodeFile(wpPath)
+                cachedWallpaperPath = wpPath
+                cachedWallpaperMtime = mtime
+            }
+            if (cachedWallpaperBitmap != null) {
+                wallpaperImage.setImageBitmap(cachedWallpaperBitmap)
+                wallpaperImage.visibility = View.VISIBLE
+            } else {
+                wallpaperImage.setImageDrawable(null)
+                wallpaperImage.visibility = View.GONE
+            }
         } else {
-            geckoLp.topMargin = statusBarInsetPx + dp(62)
-            geckoLp.bottomMargin = navBarInsetPx + dp(74)
+            cachedWallpaperBitmap = null
+            cachedWallpaperPath = null
+            cachedWallpaperMtime = -1L
+            wallpaperImage.setImageDrawable(null)
+            wallpaperImage.visibility = View.GONE
         }
-        geckoContainer.layoutParams = geckoLp
+        val dimAlpha = (themeConfig.wpDim.coerceIn(0f, 0.7f) * 255f).toInt()
+        wallpaperScrim.setBackgroundColor(Color.argb(dimAlpha, 0, 0, 0))
+
+        val capsuleBg = GradientDrawable().apply {
+            setColor(pal.chromeFill)
+            cornerRadius = dp(999).toFloat()
+            setStroke(dp(1), pal.dividerStrong)
+        }
+        urlCapsule.background = capsuleBg
+        bottomDock.background = GradientDrawable().apply {
+            setColor(pal.chromeFill)
+            cornerRadius = dp(999).toFloat()
+            setStroke(dp(1), pal.dividerStrong)
+        }
+        val circleBg = GradientDrawable().apply {
+            shape = GradientDrawable.OVAL
+            setColor(pal.withAlpha(pal.chromeBase, (pal.uiAlpha * 0.92f).coerceIn(0.25f, 1.0f)))
+            setStroke(dp(1), pal.dividerStrong)
+        }
+        btnModules.background = circleBg
+        btnMenu.background = GradientDrawable().apply {
+            shape = GradientDrawable.OVAL
+            setColor(pal.withAlpha(pal.chromeBase, (pal.uiAlpha * 0.92f).coerceIn(0.25f, 1.0f)))
+            setStroke(dp(1), pal.dividerStrong)
+        }
+
+        val iconTint = pal.textPrimary
+        btnModules.setColorFilter(iconTint)
+        btnMenu.setColorFilter(iconTint)
+        navPanel.setColorFilter(iconTint)
+        navBack.setColorFilter(iconTint)
+        navSearch.setColorFilter(iconTint)
+        navForward.setColorFilter(iconTint)
+        tabCountBadge.setTextColor(iconTint)
+        tabCountBadge.background = GradientDrawable().apply {
+            setColor(Color.TRANSPARENT)
+            cornerRadius = dp(7).toFloat()
+            setStroke(dp(2), iconTint)
+        }
+        pageProgress.progressTintList = android.content.res.ColorStateList.valueOf(pal.accent)
+
+        searchOverlay.setBackgroundColor(pal.sheetFill)
+        searchCapsule.background = GradientDrawable().apply {
+            setColor(pal.cardFill)
+            cornerRadius = dp(999).toFloat()
+            setStroke(dp(1), pal.dividerStrong)
+        }
+        searchInput.setTextColor(pal.textPrimary)
+        searchInput.setHintTextColor(pal.textMuted)
+        btnCloseSearch.setTextColor(pal.textMuted)
+        findBar?.background = GradientDrawable().apply {
+            setColor(pal.cardFill)
+            cornerRadius = dp(999).toFloat()
+            setStroke(dp(1), pal.dividerStrong)
+        }
+        findInput?.setTextColor(pal.textPrimary)
+        findInput?.setHintTextColor(pal.textMuted)
+        findCounter?.setTextColor(pal.textMuted)
+
+        // Keep Orbit Plume watermark visible only when no custom wallpaper is active
+        defaultLogoGroup.alpha = if (wallpaperImage.visibility == View.VISIBLE) 0f else if (pal.isLight) 0.28f else 0.34f
+        refreshSpeedDial()
+    }
+
+    private fun refreshSpeedDial() {
+        val mode = themeConfig.speedDialMode
+        speedDialContainer.removeAllViews()
+        val isBlankNewTab = activeTab?.let { it.url.isNullOrEmpty() && it.sessionState.isNullOrEmpty() } ?: true
+        if (!isBlankNewTab || mode == "off") {
+            speedDialContainer.visibility = View.GONE
+            defaultLogoGroup.translationY = 0f
+            return
+        }
+        val bookmarks = core.listBookmarks(if (mode == "row") 4 else 8)
+        if (bookmarks.isEmpty()) {
+            speedDialContainer.visibility = View.GONE
+            defaultLogoGroup.translationY = 0f
+            return
+        }
+        val pal = ThemePalette.from(themeConfig)
+        val perRow = 4
+        defaultLogoGroup.translationY = -dp(92).toFloat()
+        speedDialContainer.translationY = dp(56).toFloat()
+        speedDialContainer.visibility = View.VISIBLE
+        var idx = 0
+        while (idx < bookmarks.size) {
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { if (idx > 0) topMargin = dp(10) }
+            }
+            for (c in 0 until perRow) {
+                val b = bookmarks.getOrNull(idx + c) ?: break
+                val host = extractCleanHost(b.url) ?: b.url
+                val tile = LinearLayout(this).apply {
+                    orientation = LinearLayout.VERTICAL
+                    gravity = Gravity.CENTER
+                    setPadding(dp(8), dp(10), dp(8), dp(8))
+                    background = GradientDrawable().apply {
+                        setColor(pal.cardFill)
+                        cornerRadius = dp(16).toFloat()
+                        setStroke(dp(1), pal.divider)
+                    }
+                    layoutParams = LinearLayout.LayoutParams(dp(74), dp(74)).apply {
+                        if (c > 0) marginStart = dp(8)
+                    }
+                    setOnClickListener { navigateInput(b.url) }
+                    addView(TextView(context).apply {
+                        text = host.firstOrNull()?.uppercase() ?: "•"
+                        setTextColor(pal.accent)
+                        setTextSize(TypedValue.COMPLEX_UNIT_SP, 20f)
+                        gravity = Gravity.CENTER
+                    })
+                    addView(TextView(context).apply {
+                        text = b.title.ifBlank { host }
+                        setTextColor(pal.textPrimary)
+                        setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
+                        maxLines = 1
+                        ellipsize = TextUtils.TruncateAt.END
+                        gravity = Gravity.CENTER
+                        setPadding(0, dp(4), 0, 0)
+                    })
+                }
+                row.addView(tile)
+            }
+            speedDialContainer.addView(row)
+            idx += perRow
+        }
     }
 
     private fun wireControls() {
         urlCapsule.setOnClickListener { openSearchOverlay() }
         navSearch.setOnClickListener { openSearchOverlay() }
-        btnCloseSearch.setOnClickListener { closeSearchOverlay() }
 
-        navBack.setOnClickListener {
-            activeTab?.let { geckoHost.goBack(it.id) }
+        // User-requested UX: `×` clears all input text without closing search overlay
+        btnCloseSearch.setOnClickListener {
+            searchInput.text?.clear()
+            searchInput.requestFocus()
+            refreshSuggestions("")
         }
-        navForward.setOnClickListener {
-            activeTab?.let { geckoHost.goForward(it.id) }
-        }
+        // Tapping empty dimmed area below suggestions closes search overlay
+        searchOverlay.setOnClickListener { closeSearchOverlay() }
+        suggestionsScroll.setOnClickListener { closeSearchOverlay() }
+
+        navBack.setOnClickListener { activeTab?.let { geckoHost.goBack(it.id) } }
+        navForward.setOnClickListener { activeTab?.let { geckoHost.goForward(it.id) } }
         navPanel.setOnClickListener {
             closeSearchOverlay()
             closeTabsOverlay()
-            overlays.openPanel(startOnHistory = false)
+            appearance.close()
+            overlays.openPanel(QuellOverlays.PanelTab.BOOKMARKS)
         }
         btnModules.setOnClickListener {
             closeSearchOverlay()
             closeTabsOverlay()
+            appearance.close()
             overlays.openShieldSheet()
         }
         navTabs.setOnClickListener {
             closeSearchOverlay()
             overlays.closeAll()
+            appearance.close()
             openTabsOverlay()
         }
         btnMenu.setOnClickListener { showQuickMenu(it) }
@@ -411,30 +862,37 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
         }
     }
 
+    private fun openAppearanceSheet() {
+        closeSearchOverlay()
+        closeTabsOverlay()
+        overlays.closeAll()
+        appearance.open()
+    }
+
     private fun showQuickMenu(anchor: View) {
         val popup = PopupMenu(this, anchor)
+        val tab = activeTab
+        val isDesktop = tab != null && geckoHost.isDesktopMode(tab.id)
         popup.menu.add(0, 1, 0, "Новая вкладка")
         popup.menu.add(0, 5, 1, "Приватная вкладка")
         popup.menu.add(0, 6, 2, "В закладки / убрать")
-        popup.menu.add(0, 7, 3, "Щит Quell ($shieldTotalBlocked) и ОЗУ")
-        popup.menu.add(0, 2, 4, "Обновить страницу")
-        popup.menu.add(0, 3, 5, "Освободить ОЗУ (Trim)")
-        popup.menu.add(0, 4, 6, "О Quell")
+        popup.menu.add(0, 8, 3, "Найти на странице")
+        popup.menu.add(0, 9, 4, if (isDesktop) "✓ Версия для ПК" else "Версия для ПК")
+        popup.menu.add(0, 10, 5, "Поделиться")
+        popup.menu.add(0, 11, 6, "Внешний вид")
+        popup.menu.add(0, 7, 7, "Щит Quell ($shieldTotalBlocked), защита и ОЗУ")
+        popup.menu.add(0, 2, 8, "Обновить страницу")
+        popup.menu.add(0, 3, 9, "Освободить ОЗУ (Trim)")
+        popup.menu.add(0, 4, 10, "О Quell")
         popup.setOnMenuItemClickListener { item ->
             when (item.itemId) {
-                1 -> {
-                    createAndSwitchNewTab(isPrivate = false)
-                    true
-                }
-                5 -> {
-                    createAndSwitchNewTab(isPrivate = true)
-                    true
-                }
+                1 -> { createAndSwitchNewTab(isPrivate = false); true }
+                5 -> { createAndSwitchNewTab(isPrivate = true); true }
                 6 -> {
-                    val tab = activeTab
                     val url = tab?.url
                     if (!url.isNullOrBlank()) {
                         val saved = core.toggleBookmark(url, tab.title.ifBlank { displayHost(url) })
+                        refreshSpeedDial()
                         Toast.makeText(
                             this,
                             if (saved) "Добавлено в закладки" else "Удалено из закладок",
@@ -445,14 +903,29 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
                     }
                     true
                 }
-                7 -> {
-                    overlays.openShieldSheet()
+                8 -> { openFindBar(); true }
+                9 -> {
+                    if (tab != null && !tab.url.isNullOrBlank()) {
+                        geckoHost.setDesktopMode(tab.id, !isDesktop)
+                    } else {
+                        Toast.makeText(this, "Сначала откройте сайт", Toast.LENGTH_SHORT).show()
+                    }
                     true
                 }
-                2 -> {
-                    activeTab?.let { geckoHost.reload(it.id) }
+                10 -> {
+                    val url = tab?.url
+                    if (!url.isNullOrBlank()) {
+                        val send = Intent(Intent.ACTION_SEND).apply {
+                            type = "text/plain"
+                            putExtra(Intent.EXTRA_TEXT, url)
+                        }
+                        startActivity(Intent.createChooser(send, "Поделиться ссылкой"))
+                    }
                     true
                 }
+                11 -> { openAppearanceSheet(); true }
+                7 -> { overlays.openShieldSheet(); true }
+                2 -> { tab?.let { geckoHost.reload(it.id) }; true }
                 3 -> {
                     val effects = core.onTrimMemory()
                     geckoHost.applyEffects(effects) { id -> findTabById(id) }
@@ -467,7 +940,7 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
                     val tabs = core.listTabs(true)
                     Toast.makeText(
                         this,
-                        "Quell 0.2 • Вкладок: ${tabs.size}, сессий: ${geckoHost.activeSessionCount()}, заблокировано: $shieldTotalBlocked",
+                        "Quell 0.3 • Вкладок: ${tabs.size}, сессий: ${geckoHost.activeSessionCount()}, заблокировано: $shieldTotalBlocked",
                         Toast.LENGTH_LONG
                     ).show()
                     true
@@ -478,10 +951,141 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
         popup.show()
     }
 
+    // --- Find in Page Bar ---
+
+    private fun openFindBar() {
+        val tab = activeTab ?: return
+        if (tab.url.isNullOrBlank()) {
+            Toast.makeText(this, "Сначала откройте сайт", Toast.LENGTH_SHORT).show()
+            return
+        }
+        if (findBar == null) {
+            val pal = ThemePalette.from(themeConfig)
+            val bar = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(12), dp(4), dp(8), dp(4))
+                background = GradientDrawable().apply {
+                    setColor(pal.cardFill)
+                    cornerRadius = dp(999).toFloat()
+                    setStroke(dp(1), pal.dividerStrong)
+                }
+            }
+            val inp = EditText(this).apply {
+                hint = "Поиск на странице"
+                setSingleLine(true)
+                background = null
+                setTextColor(pal.textPrimary)
+                setHintTextColor(pal.textMuted)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+                layoutParams = LinearLayout.LayoutParams(0, dp(40), 1f)
+                addTextChangedListener(object : TextWatcher {
+                    override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) = Unit
+                    override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {
+                        val q = s?.toString().orEmpty()
+                        activeTab?.let { t ->
+                            if (q.isEmpty()) {
+                                geckoHost.clearFind(t.id)
+                                findCounter?.text = ""
+                            } else {
+                                geckoHost.findInPage(t.id, q) { cur, total ->
+                                    runOnUiThread { findCounter?.text = "$cur/$total" }
+                                }
+                            }
+                        }
+                    }
+                    override fun afterTextChanged(s: Editable?) = Unit
+                })
+            }
+            val counter = TextView(this).apply {
+                setTextColor(pal.textMuted)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                setPadding(dp(6), 0, dp(6), 0)
+            }
+            val prev = TextView(this).apply {
+                text = "↑"
+                setTextColor(pal.textPrimary)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 18f)
+                setPadding(dp(10), dp(6), dp(10), dp(6))
+                setOnClickListener {
+                    val q = inp.text?.toString().orEmpty()
+                    activeTab?.let { t ->
+                        if (q.isNotEmpty()) geckoHost.findInPage(t.id, q, backwards = true) { cur, total ->
+                            runOnUiThread { counter.text = "$cur/$total" }
+                        }
+                    }
+                }
+            }
+            val next = TextView(this).apply {
+                text = "↓"
+                setTextColor(pal.textPrimary)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 18f)
+                setPadding(dp(10), dp(6), dp(10), dp(6))
+                setOnClickListener {
+                    val q = inp.text?.toString().orEmpty()
+                    activeTab?.let { t ->
+                        if (q.isNotEmpty()) geckoHost.findInPage(t.id, q, backwards = false) { cur, total ->
+                            runOnUiThread { counter.text = "$cur/$total" }
+                        }
+                    }
+                }
+            }
+            val close = TextView(this).apply {
+                text = "×"
+                setTextColor(pal.textMuted)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 22f)
+                setPadding(dp(10), dp(4), dp(8), dp(4))
+                setOnClickListener { closeFindBar() }
+            }
+            bar.addView(inp)
+            bar.addView(counter)
+            bar.addView(prev)
+            bar.addView(next)
+            bar.addView(close)
+            rootContainer.addView(
+                bar,
+                FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.MATCH_PARENT,
+                    dp(48),
+                    Gravity.TOP
+                ).apply {
+                    leftMargin = dp(12)
+                    rightMargin = dp(12)
+                    topMargin = statusBarInsetPx + dp(8)
+                }
+            )
+            findBar = bar
+            findInput = inp
+            findCounter = counter
+        }
+        val isPriv = activeTab?.isPrivate == true
+        findInput?.imeOptions = if (isPriv && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            EditorInfo.IME_ACTION_SEARCH or EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING
+        } else {
+            EditorInfo.IME_ACTION_SEARCH
+        }
+        findBar?.visibility = View.VISIBLE
+        findInput?.requestFocus()
+        val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+        imm?.showSoftInput(findInput, InputMethodManager.SHOW_IMPLICIT)
+    }
+
+    private fun closeFindBar() {
+        findInput?.let { inp ->
+            val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+            imm?.hideSoftInputFromWindow(inp.windowToken, 0)
+            inp.text?.clear()
+        }
+        activeTab?.let { geckoHost.clearFind(it.id) }
+        findCounter?.text = ""
+        findBar?.visibility = View.GONE
+    }
+
     private fun syncChromeVisibility() {
         val overlayOpen = searchOverlay.visibility == View.VISIBLE ||
             tabsOverlay?.visibility == View.VISIBLE ||
-            (::overlays.isInitialized && overlays.isAnyVisible())
+            (::overlays.isInitialized && overlays.isAnyVisible()) ||
+            (::appearance.isInitialized && appearance.isVisible())
         when {
             isFullScreen -> {
                 topBar.visibility = View.GONE
@@ -502,6 +1106,16 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
     private fun openSearchOverlay() {
         closeTabsOverlay()
         overlays.closeAll()
+        appearance.close()
+        val isPriv = activeTab?.isPrivate == true
+        // Disable keyboard learning in private mode
+        val baseIme = EditorInfo.IME_ACTION_GO
+        searchInput.imeOptions = if (isPriv && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            baseIme or EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING
+        } else {
+            baseIme
+        }
+        searchInput.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
         searchOverlay.visibility = View.VISIBLE
         syncChromeVisibility()
         val currentUrl = activeTab?.url.orEmpty()
@@ -511,7 +1125,6 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
         refreshSuggestions(currentUrl)
         val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
         imm?.showSoftInput(searchInput, InputMethodManager.SHOW_IMPLICIT)
-        // Warm up GeckoRuntime after the overlay draws while user is typing (zero delay on Enter)
         searchOverlay.post { geckoHost.warmUp() }
     }
 
@@ -522,24 +1135,20 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
         syncChromeVisibility()
     }
 
-    /**
-     * Renders uniform 52dp segmented suggestion blocks (3dp gap, 18/4dp corners)
-     * strictly from Rust SQLite history/bookmarks — zero demo/hardcoded entries.
-     */
     private fun refreshSuggestions(prefix: String) {
-        val items = core.querySuggestions(prefix, 8)
+        val includeHistory = !(activeTab?.isPrivate == true && privacyConfig.privateHideHistorySuggestions)
+        val items = core.querySuggestions(prefix, 8, includeHistory = includeHistory)
         suggestionsList.removeAllViews()
         if (items.isEmpty()) return
 
         val total = items.size
         for (i in 0 until total) {
-            val item = items[i]
-            val row = buildSuggestionBlock(item, i, total)
-            suggestionsList.addView(row)
+            suggestionsList.addView(buildSuggestionBlock(items[i], i, total))
         }
     }
 
     private fun buildSuggestionBlock(item: SuggestionItem, index: Int, total: Int): View {
+        val pal = ThemePalette.from(themeConfig)
         val rBig = dp(18).toFloat()
         val rSmall = dp(4).toFloat()
         val radii = when {
@@ -548,13 +1157,11 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
             index == total - 1 -> floatArrayOf(rSmall, rSmall, rSmall, rSmall, rBig, rBig, rBig, rBig)
             else -> floatArrayOf(rSmall, rSmall, rSmall, rSmall, rSmall, rSmall, rSmall, rSmall)
         }
-
         val bg = GradientDrawable().apply {
-            setColor(Color.parseColor("#F21E2026"))
+            setColor(pal.cardFill)
             cornerRadii = radii
-            setStroke(dp(1), Color.parseColor("#24FFFFFF"))
+            setStroke(dp(1), pal.dividerStrong)
         }
-
         val row = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -563,51 +1170,41 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 dp(52)
-            ).apply {
-                if (index > 0) topMargin = dp(3)
-            }
+            ).apply { if (index > 0) topMargin = dp(3) }
             setOnClickListener {
                 closeSearchOverlay()
                 navigateInput(item.url)
             }
         }
-
         val textCol = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
         }
-
-        val primaryText = if (item.title.isNotBlank()) item.title else displayHost(item.url)
-        val titleView = TextView(this).apply {
-            text = primaryText
-            setTextColor(Color.parseColor("#FFEEF0F4"))
+        textCol.addView(TextView(this).apply {
+            text = if (item.title.isNotBlank()) item.title else displayHost(item.url)
+            setTextColor(pal.textPrimary)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f)
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
-        }
-        val urlView = TextView(this).apply {
+        })
+        textCol.addView(TextView(this).apply {
             text = item.url
-            setTextColor(Color.parseColor("#FF9397A3"))
+            setTextColor(pal.textMuted)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
-        }
-        textCol.addView(titleView)
-        textCol.addView(urlView)
+        })
         row.addView(textCol)
-
-        val arrowView = TextView(this).apply {
+        row.addView(TextView(this).apply {
             text = "↖"
-            setTextColor(Color.parseColor("#FF9397A3"))
+            setTextColor(pal.textMuted)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
             setPadding(dp(14), dp(12), dp(6), dp(12))
             setOnClickListener {
                 searchInput.setText(item.url)
                 searchInput.setSelection(item.url.length)
             }
-        }
-        row.addView(arrowView)
-
+        })
         return row
     }
 
@@ -622,22 +1219,19 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
             ).show()
             return
         }
-
         val targetUrl = result.url
         val updatedTab = tab.copy(url = targetUrl, title = "")
         activeTab = updatedTab
         tabTitles.remove(tab.id)
         tabUrls[tab.id] = targetUrl
-        // Instant visual feedback (<16ms) before Gecko finishes process/TLS startup
         pageProgress.visibility = View.VISIBLE
         pageProgress.progress = 12
         ensureGeckoViewAttached()
-        // Skip ActivateOrRestore for target tab so loadUrl() is called strictly ONCE (prevents double TLS/load abort)
         geckoHost.applyEffects(result.effects, skipActivateTabId = tab.id) { id -> findTabById(id) }
         geckoHost.loadUrl(tab.id, tab.isPrivate, targetUrl)
         val totalTabs = core.listTabs(true).size
         renderActiveTab(updatedTab, totalTabs)
-        android.util.Log.i("QuellDiag", "nav tabs=$totalTabs liveSessions=${geckoHost.activeSessionCount()} shieldBlocked=$shieldTotalBlocked")
+        android.util.Log.i("QuellDiag", "nav tabs=$totalTabs liveSessions=${geckoHost.activeSessionCount()} shieldBlocked=$shieldTotalBlocked private=${tab.isPrivate}")
     }
 
     private fun createAndSwitchNewTab(isPrivate: Boolean = false) {
@@ -673,23 +1267,30 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
             geckoHost.applyEffects(effects) { id -> findTabById(id) }
             renderActiveTab(nextActive, core.listTabs(true).size)
         }
-        if (tabsOverlay?.visibility == View.VISIBLE) {
-            refreshTabsOverlayList()
-        }
+        if (tabsOverlay?.visibility == View.VISIBLE) refreshTabsOverlayList()
     }
 
     private fun renderActiveTab(tab: TabRecord, tabCount: Int) {
+        val pal = ThemePalette.from(themeConfig)
         val isBlankNewTab = tab.url.isNullOrEmpty() && tab.sessionState.isNullOrEmpty()
         geckoContainer.visibility = if (isBlankNewTab) View.GONE else View.VISIBLE
         defaultLogoGroup.visibility = if (isBlankNewTab) View.VISIBLE else View.GONE
+        privateBadge.visibility = if (tab.isPrivate) View.VISIBLE else View.GONE
+
+        // FLAG_SECURE blocks screenshots & Recents previews while active tab is private
+        // OR while viewing the Приватные tab category in TabsOverlay.
+        syncWindowSecurityFlag()
 
         if (isBlankNewTab) {
-            urlDisplay.text = getString(R.string.omnibox_hint)
-            urlDisplay.setTextColor(getColor(R.color.quell_muted))
+            urlDisplay.text = if (tab.isPrivate) "Приватная вкладка" else getString(R.string.omnibox_hint)
+            urlDisplay.setTextColor(pal.textMuted)
             pageProgress.visibility = View.GONE
+            refreshSpeedDial()
         } else {
+            speedDialContainer.visibility = View.GONE
+            defaultLogoGroup.translationY = 0f
             urlDisplay.text = displayHost(tab.url.orEmpty())
-            urlDisplay.setTextColor(getColor(R.color.quell_text))
+            urlDisplay.setTextColor(pal.textPrimary)
         }
 
         tabCountBadge.text = tabCount.coerceAtLeast(1).toString()
@@ -701,30 +1302,38 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
         navForward.alpha = if (canForward) 1.0f else 0.34f
     }
 
-    // --- Minimal Translucent Tab Switcher (List 0MB Mode) ---
+    // --- Tabs Switcher (Обычные / Приватные / Закрытые; List 0 MB / Cards 2x2) ---
 
     private fun openTabsOverlay() {
-        if (tabsOverlay == null) {
-            buildTabsOverlay()
-        }
+        if (tabsOverlay == null) buildTabsOverlay()
+        tabsCategory = if (activeTab?.isPrivate == true) TabsCategory.PRIVATE else TabsCategory.NORMAL
         refreshTabsOverlayList()
         tabsOverlay?.visibility = View.VISIBLE
         syncChromeVisibility()
     }
 
+    private fun syncWindowSecurityFlag() {
+        val shouldSecure = activeTab?.isPrivate == true ||
+            (tabsOverlay?.visibility == View.VISIBLE && tabsCategory == TabsCategory.PRIVATE)
+        if (shouldSecure) {
+            window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        } else {
+            window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        }
+    }
+
     private fun closeTabsOverlay() {
         tabsOverlay?.visibility = View.GONE
+        syncWindowSecurityFlag()
         syncChromeVisibility()
     }
 
     private fun buildTabsOverlay() {
         val overlay = FrameLayout(this).apply {
-            setBackgroundColor(Color.parseColor("#FA111317"))
             isClickable = true
             isFocusable = true
             visibility = View.GONE
         }
-
         val col = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(16), statusBarInsetPx + dp(16), dp(16), navBarInsetPx + dp(16))
@@ -733,7 +1342,6 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
                 FrameLayout.LayoutParams.MATCH_PARENT
             )
         }
-
         val header = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -742,52 +1350,84 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
                 LinearLayout.LayoutParams.WRAP_CONTENT
             ).apply { bottomMargin = dp(12) }
         }
-
         val title = TextView(this).apply {
             text = "Вкладки"
-            setTextColor(Color.parseColor("#FFEEF0F4"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 19f)
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
         }
-
-        val newTabBtn = TextView(this).apply {
-            text = "+ Новая"
-            setTextColor(Color.parseColor("#FF0C0D10"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
+        val actionBtn = TextView(this).apply {
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
             setPadding(dp(14), dp(8), dp(14), dp(8))
-            background = GradientDrawable().apply {
-                setColor(Color.WHITE)
-                cornerRadius = dp(999).toFloat()
-            }
             setOnClickListener {
-                closeTabsOverlay()
-                createAndSwitchNewTab()
+                when (tabsCategory) {
+                    TabsCategory.NORMAL -> {
+                        closeTabsOverlay()
+                        createAndSwitchNewTab(isPrivate = false)
+                    }
+                    TabsCategory.PRIVATE -> {
+                        closeTabsOverlay()
+                        createAndSwitchNewTab(isPrivate = true)
+                    }
+                    TabsCategory.CLOSED -> {
+                        val closed = core.listClosedTabs().firstOrNull() ?: return@setOnClickListener
+                        val (restored, effects) = core.restoreClosedTab(closed.id)
+                        if (restored != null) {
+                            activeTab = restored
+                            ensureGeckoViewAttached()
+                            geckoHost.applyEffects(effects) { id -> findTabById(id) }
+                            renderActiveTab(restored, core.listTabs(true).size)
+                        }
+                        refreshTabsOverlayList()
+                    }
+                }
             }
         }
-
         val closeBtn = TextView(this).apply {
             text = "×"
-            setTextColor(Color.parseColor("#FF9397A3"))
+            contentDescription = "Закрыть вкладки"
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 24f)
-            setPadding(dp(16), dp(4), dp(4), dp(4))
+            gravity = Gravity.CENTER
+            layoutParams = LinearLayout.LayoutParams(dp(44), dp(44))
             setOnClickListener { closeTabsOverlay() }
         }
-
         header.addView(title)
-        header.addView(newTabBtn)
+        header.addView(actionBtn)
         header.addView(closeBtn)
         col.addView(header)
 
-        val scroll = ScrollView(this).apply {
+        // Category capsule switcher
+        val switcher = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(dp(3), dp(3), dp(3), dp(3))
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
-                0,
-                1f
-            )
+                dp(42)
+            ).apply { bottomMargin = dp(12) }
         }
-        val list = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
+        for ((cat, label) in listOf(
+            TabsCategory.NORMAL to "Обычные",
+            TabsCategory.PRIVATE to "Приватные",
+            TabsCategory.CLOSED to "Закрытые"
+        )) {
+            val btn = TextView(this).apply {
+                text = label
+                gravity = Gravity.CENTER
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f)
+                setOnClickListener {
+                    tabsCategory = cat
+                    refreshTabsOverlayList()
+                }
+            }
+            tabsCatBtns[cat] = btn
+            switcher.addView(btn)
         }
+        col.addView(switcher)
+
+        val scroll = ScrollView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f)
+        }
+        val list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         scroll.addView(list)
         col.addView(scroll)
 
@@ -801,82 +1441,274 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
         )
         tabsOverlay = overlay
         tabsContentCol = col
+        tabsTitleView = title
+        tabsActionBtn = actionBtn
+        tabsCloseBtn = closeBtn
+        tabsSwitcher = switcher
         tabsListContainer = list
     }
 
     private fun refreshTabsOverlayList() {
         val list = tabsListContainer ?: return
+        val pal = ThemePalette.from(themeConfig)
+        tabsOverlay?.setBackgroundColor(pal.sheetFill)
+        tabsTitleView?.setTextColor(pal.textPrimary)
+        tabsCloseBtn?.setTextColor(pal.textMuted)
+        tabsActionBtn?.apply {
+            text = when (tabsCategory) {
+                TabsCategory.NORMAL -> "+ Новая"
+                TabsCategory.PRIVATE -> "+ Приват."
+                TabsCategory.CLOSED -> "Вернуть"
+            }
+            setTextColor(pal.accentOn)
+            background = GradientDrawable().apply {
+                setColor(pal.accent)
+                cornerRadius = dp(999).toFloat()
+            }
+        }
+        tabsSwitcher?.background = GradientDrawable().apply {
+            setColor(pal.cardFill)
+            cornerRadius = dp(999).toFloat()
+            setStroke(dp(1), pal.dividerStrong)
+        }
+        for ((cat, btn) in tabsCatBtns) {
+            val active = cat == tabsCategory
+            btn.setTextColor(if (active) pal.accentOn else pal.textMuted)
+            btn.background = if (active) GradientDrawable().apply {
+                setColor(pal.accent)
+                cornerRadius = dp(999).toFloat()
+            } else null
+        }
+
         list.removeAllViews()
-        val tabs = core.listTabs(true)
-        for (tab in tabs) {
-            val isActive = tab.id == activeTab?.id
-            val isLive = geckoHost.hasLiveSession(tab.id)
-            val isAudio = tabAudioPlaying[tab.id] == true
-            val card = LinearLayout(this).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-                setPadding(dp(16), dp(10), dp(8), dp(10))
-                background = GradientDrawable().apply {
-                    setColor(Color.parseColor("#F21E2026"))
-                    cornerRadius = dp(16).toFloat()
-                    setStroke(
-                        dp(if (isActive) 2 else 1),
-                        if (isActive) Color.WHITE else Color.parseColor("#18FFFFFF")
-                    )
+        syncWindowSecurityFlag()
+        when (tabsCategory) {
+            TabsCategory.NORMAL -> {
+                val tabs = core.listTabs(false)
+                renderTabsCollection(pal, list, tabs)
+            }
+            TabsCategory.PRIVATE -> {
+                val privTabs = core.listTabs(true).filter { it.isPrivate }
+                if (privTabs.isNotEmpty()) {
+                    val wipeBtn = TextView(this).apply {
+                        text = "Закрыть все приватные (${privTabs.size})"
+                        gravity = Gravity.CENTER
+                        setTextColor(pal.textPrimary)
+                        setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+                        setPadding(dp(14), dp(10), dp(14), dp(10))
+                        background = GradientDrawable().apply {
+                            setColor(pal.cardFill)
+                            cornerRadius = dp(14).toFloat()
+                            setStroke(dp(1), Color.parseColor("#66C084FC"))
+                        }
+                        layoutParams = LinearLayout.LayoutParams(
+                            LinearLayout.LayoutParams.MATCH_PARENT,
+                            LinearLayout.LayoutParams.WRAP_CONTENT
+                        ).apply { bottomMargin = dp(10) }
+                        setOnClickListener {
+                            val (next, effects) = core.closeAllPrivateTabs()
+                            tabUrls.keys.removeAll { it < 0L }
+                            tabTitles.keys.removeAll { it < 0L }
+                            tabAudioPlaying.keys.removeAll { it < 0L }
+                            lastRecoveryMs.keys.removeAll { it < 0L }
+                            geckoHost.applyEffects(effects) { id -> findTabById(id) }
+                            if (next != null) {
+                                activeTab = next
+                                if (!next.url.isNullOrEmpty() || !next.sessionState.isNullOrEmpty()) {
+                                    ensureGeckoViewAttached()
+                                }
+                                renderActiveTab(next, core.listTabs(true).size)
+                            }
+                            refreshTabsOverlayList()
+                        }
+                    }
+                    list.addView(wipeBtn)
                 }
-                layoutParams = LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.MATCH_PARENT,
-                    LinearLayout.LayoutParams.WRAP_CONTENT
-                ).apply { bottomMargin = dp(8) }
-                setOnClickListener {
-                    closeTabsOverlay()
-                    selectTabById(tab.id)
+                if (privTabs.isEmpty()) {
+                    list.addView(TextView(this).apply {
+                        text = "Нет открытых приватных вкладок.\nОни живут только в ОЗУ и не сохраняются на диск."
+                        setTextColor(pal.textMuted)
+                        setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
+                        gravity = Gravity.CENTER
+                        setPadding(dp(20), dp(36), dp(20), dp(36))
+                    })
+                } else {
+                    renderTabsCollection(pal, list, privTabs)
                 }
             }
+            TabsCategory.CLOSED -> {
+                val closed = core.listClosedTabs()
+                if (closed.isEmpty()) {
+                    list.addView(TextView(this).apply {
+                        text = "Нет недавно закрытых вкладок"
+                        setTextColor(pal.textMuted)
+                        setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
+                        gravity = Gravity.CENTER
+                        setPadding(dp(20), dp(36), dp(20), dp(36))
+                    })
+                } else {
+                    for (t in closed) {
+                        val card = LinearLayout(this).apply {
+                            orientation = LinearLayout.VERTICAL
+                            setPadding(dp(16), dp(12), dp(16), dp(12))
+                            background = GradientDrawable().apply {
+                                setColor(pal.cardFill)
+                                cornerRadius = dp(16).toFloat()
+                                setStroke(dp(1), pal.dividerStrong)
+                            }
+                            layoutParams = LinearLayout.LayoutParams(
+                                LinearLayout.LayoutParams.MATCH_PARENT,
+                                LinearLayout.LayoutParams.WRAP_CONTENT
+                            ).apply { bottomMargin = dp(8) }
+                            setOnClickListener {
+                                val (restored, effects) = core.restoreClosedTab(t.id)
+                                if (restored != null) {
+                                    activeTab = restored
+                                    ensureGeckoViewAttached()
+                                    geckoHost.applyEffects(effects) { id -> findTabById(id) }
+                                    renderActiveTab(restored, core.listTabs(true).size)
+                                }
+                                closeTabsOverlay()
+                            }
+                            addView(TextView(context).apply {
+                                text = t.title.ifBlank { displayHost(t.url.orEmpty()) }
+                                setTextColor(pal.textPrimary)
+                                setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+                                maxLines = 1
+                                ellipsize = TextUtils.TruncateAt.END
+                            })
+                            addView(TextView(context).apply {
+                                text = t.url.orEmpty()
+                                setTextColor(pal.textMuted)
+                                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+                                maxLines = 1
+                                ellipsize = TextUtils.TruncateAt.END
+                            })
+                        }
+                        list.addView(card)
+                    }
+                }
+            }
+        }
+    }
 
-            val textCol = LinearLayout(this).apply {
+    private fun renderTabsCollection(pal: ThemePalette, list: LinearLayout, tabs: List<TabRecord>) {
+        if (themeConfig.tabsView == "grid") {
+            var i = 0
+            while (i < tabs.size) {
+                val row = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    layoutParams = LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.MATCH_PARENT,
+                        LinearLayout.LayoutParams.WRAP_CONTENT
+                    ).apply { bottomMargin = dp(8) }
+                }
+                for (c in 0..1) {
+                    val t = tabs.getOrNull(i + c)
+                    if (t != null) {
+                        val card = buildTabCard(pal, t, isGrid = true)
+                        (card.layoutParams as LinearLayout.LayoutParams).apply {
+                            width = 0
+                            weight = 1f
+                            bottomMargin = 0
+                            if (c == 1) marginStart = dp(8)
+                        }
+                        row.addView(card)
+                    } else {
+                        row.addView(View(this).apply {
+                            layoutParams = LinearLayout.LayoutParams(0, 1, 1f).apply { marginStart = dp(8) }
+                        })
+                    }
+                }
+                list.addView(row)
+                i += 2
+            }
+        } else {
+            for (t in tabs) {
+                list.addView(buildTabCard(pal, t, isGrid = false))
+            }
+        }
+    }
+
+    private fun buildTabCard(pal: ThemePalette, tab: TabRecord, isGrid: Boolean): LinearLayout {
+        val isActive = tab.id == activeTab?.id
+        val isLive = geckoHost.hasLiveSession(tab.id)
+        val isAudio = tabAudioPlaying[tab.id] == true
+        val statusLabel = when {
+            isAudio -> "звук"
+            isLive -> "в памяти"
+            else -> "выгружена (0 МБ)"
+        }
+        val titleText = when {
+            tab.title.isNotBlank() -> tab.title
+            !tab.url.isNullOrBlank() -> displayHost(tab.url)
+            tab.isPrivate -> "Приватная вкладка"
+            else -> "Новая вкладка"
+        }
+        val strokeColor = when {
+            isActive -> pal.accent
+            tab.isPrivate -> Color.parseColor("#66C084FC")
+            else -> pal.dividerStrong
+        }
+        return LinearLayout(this).apply {
+            orientation = if (isGrid) LinearLayout.VERTICAL else LinearLayout.HORIZONTAL
+            gravity = if (isGrid) Gravity.TOP else Gravity.CENTER_VERTICAL
+            setPadding(dp(14), dp(12), dp(10), dp(12))
+            minimumHeight = if (isGrid) dp(84) else 0
+            background = GradientDrawable().apply {
+                setColor(pal.cardFill)
+                cornerRadius = dp(16).toFloat()
+                setStroke(dp(if (isActive) 2 else 1), strokeColor)
+            }
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dp(8) }
+            setOnClickListener {
+                closeTabsOverlay()
+                selectTabById(tab.id)
+            }
+
+            val topRow = LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                layoutParams = if (isGrid) {
+                    LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT)
+                } else {
+                    LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                }
+            }
+            val textCol = LinearLayout(context).apply {
                 orientation = LinearLayout.VERTICAL
                 layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
             }
-            val label = TextView(this).apply {
-                val baseTitle = when {
-                    tab.title.isNotBlank() -> tab.title
-                    !tab.url.isNullOrBlank() -> displayHost(tab.url)
-                    else -> "Новая вкладка"
-                }
-                val prefix = buildString {
-                    if (tab.isPrivate) append("[Приватная] ")
-                    if (isAudio) append("🔊 ")
-                }
-                text = "$prefix$baseTitle"
-                setTextColor(Color.parseColor("#FFEEF0F4"))
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+            textCol.addView(TextView(context).apply {
+                text = if (tab.isPrivate) "● $titleText" else titleText
+                setTextColor(pal.textPrimary)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, if (isGrid) 13.5f else 14.5f)
+                maxLines = if (isGrid) 2 else 1
+                ellipsize = TextUtils.TruncateAt.END
+            })
+            textCol.addView(TextView(context).apply {
+                text = "${tab.url ?: "Пустая"} • $statusLabel"
+                setTextColor(pal.textMuted)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
                 maxLines = 1
                 ellipsize = TextUtils.TruncateAt.END
-            }
-            val sub = TextView(this).apply {
-                val stateTag = if (isLive) "активна в памяти" else "выгружена (0 МБ)"
-                text = if (!tab.url.isNullOrBlank()) "${tab.url} • $stateTag" else stateTag
-                setTextColor(Color.parseColor("#FF9397A3"))
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
-                maxLines = 1
-                ellipsize = TextUtils.TruncateAt.END
-            }
-            textCol.addView(label)
-            textCol.addView(sub)
-
-            val closeTabBtn = TextView(this).apply {
+                setPadding(0, dp(3), 0, 0)
+            })
+            val closeTab = TextView(context).apply {
                 text = "×"
-                setTextColor(Color.parseColor("#FF9397A3"))
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 22f)
+                contentDescription = "Закрыть вкладку"
+                setTextColor(pal.textMuted)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 20f)
                 gravity = Gravity.CENTER
                 layoutParams = LinearLayout.LayoutParams(dp(40), dp(40))
                 setOnClickListener { closeTabById(tab.id) }
             }
-
-            card.addView(textCol)
-            card.addView(closeTabBtn)
-            list.addView(card)
+            topRow.addView(textCol)
+            topRow.addView(closeTab)
+            addView(topRow)
         }
     }
 
@@ -885,10 +1717,10 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
     override fun onLocationChange(tabId: Long, url: String) {
         runOnUiThread {
             if (isDestroyedFlag || !core.isOpen()) return@runOnUiThread
-            // Clear cached title when navigating to a different URL in the same tab so
-            // the previous page's title never pollutes the new URL's history entry.
             val prevUrl = tabUrls[tabId]
-            val titleForUrl = if (prevUrl == url) tabTitles[tabId].orEmpty() else {
+            val titleForUrl = if (prevUrl == url) {
+                tabTitles[tabId].orEmpty()
+            } else {
                 tabTitles.remove(tabId)
                 ""
             }
@@ -896,10 +1728,10 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
             core.recordNavigation(tabId, url, titleForUrl)
             if (activeTab?.id == tabId) {
                 activeTab = activeTab?.copy(url = url, title = titleForUrl)
+                urlDisplay.text = displayHost(url)
+                urlDisplay.setTextColor(ThemePalette.from(themeConfig).textPrimary)
                 geckoContainer.visibility = View.VISIBLE
                 defaultLogoGroup.visibility = View.GONE
-                urlDisplay.text = displayHost(url)
-                urlDisplay.setTextColor(getColor(R.color.quell_text))
             }
         }
     }
@@ -908,10 +1740,9 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
         runOnUiThread {
             if (isDestroyedFlag || !core.isOpen()) return@runOnUiThread
             tabTitles[tabId] = title
-            val tab = findTabById(tabId)
-            val url = tab?.url
-            if (!url.isNullOrBlank()) {
-                core.recordNavigation(tabId, url, title)
+            val knownUrl = tabUrls[tabId] ?: if (activeTab?.id == tabId) activeTab?.url else null
+            if (!knownUrl.isNullOrEmpty()) {
+                core.recordNavigation(tabId, knownUrl, title)
             }
             if (activeTab?.id == tabId) {
                 activeTab = activeTab?.copy(title = title)
@@ -922,7 +1753,7 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
     override fun onProgressChange(tabId: Long, progress: Int) {
         runOnUiThread {
             if (isDestroyedFlag || activeTab?.id != tabId) return@runOnUiThread
-            if (progress in 1..99) {
+            if (progress in 1..99 && !isFullScreen) {
                 pageProgress.visibility = View.VISIBLE
                 pageProgress.progress = progress
             } else {
@@ -934,9 +1765,7 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
     override fun onNavigationStateChange(tabId: Long, canGoBack: Boolean, canGoForward: Boolean) {
         runOnUiThread {
             if (isDestroyedFlag) return@runOnUiThread
-            if (activeTab?.id == tabId) {
-                updateNavButtons(canGoBack, canGoForward)
-            }
+            if (activeTab?.id == tabId) updateNavButtons(canGoBack, canGoForward)
         }
     }
 
@@ -986,7 +1815,6 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
             if (activeTab?.id == tabId) {
                 val now = android.os.SystemClock.elapsedRealtime()
                 val prev = lastRecoveryMs[tabId] ?: 0L
-                // Guard against infinite crash-reload loops (at most 1 automatic recovery per 15s)
                 if (now - prev < 15_000L) {
                     Toast.makeText(
                         this,
@@ -999,23 +1827,20 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
                 val tab = findTabById(tabId)
                 if (tab != null && (!tab.url.isNullOrBlank() || !tab.sessionState.isNullOrBlank())) {
                     ensureGeckoViewAttached()
-                    geckoHost.applyEffects(
-                        listOf(org.quell.browser.core.EngineEffect.ActivateOrRestore(tabId))
-                    ) { id -> findTabById(id) }
+                    geckoHost.applyEffects(listOf(EngineEffect.ActivateOrRestore(tabId))) { id -> findTabById(id) }
                 }
             }
         }
     }
 
-    override fun onExternalScheme(uri: String): Boolean {
-        return try {
-            val intent = android.content.Intent(android.content.Intent.ACTION_VIEW, Uri.parse(uri))
-            intent.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
-            startActivity(intent)
-            true
-        } catch (_: Exception) {
-            false
+    override fun onExternalScheme(uri: String): Boolean = try {
+        val intent = Intent(Intent.ACTION_VIEW, Uri.parse(uri)).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
+        startActivity(intent)
+        true
+    } catch (_: Exception) {
+        false
     }
 
     override fun onAudioStateChanged(tabId: Long, isPlaying: Boolean) {
@@ -1062,6 +1887,105 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
         return true
     }
 
+    override fun onDownloadRequest(
+        url: String,
+        mimeType: String,
+        contentDisposition: String?,
+        contentLength: Long,
+        isPrivate: Boolean
+    ) {
+        runOnUiThread {
+            if (isDestroyedFlag || !core.isOpen()) return@runOnUiThread
+            val cleanMime = mimeType.substringBefore(';').trim()
+            val guessed = URLUtil.guessFileName(url, contentDisposition, cleanMime.ifBlank { null })
+            val filename = sanitizeFilename(guessed)
+            val origin = extractCleanHost(url) ?: url
+            val privacyNote = if (isPrivate) "\n(Приватная вкладка: не сохраняется в списке загрузок)" else ""
+            val dlg = AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+                .setTitle("Скачать файл?")
+                .setMessage("$filename\nИсточник: $origin$privacyNote")
+                .setPositiveButton("Скачать") { _, _ ->
+                    val startDl = {
+                        try {
+                            val dm = getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
+                            val req = DownloadManager.Request(Uri.parse(url))
+                                .setTitle(filename)
+                                .setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
+                                .setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, filename)
+                            if (cleanMime.isNotBlank()) req.setMimeType(cleanMime)
+                            dm.enqueue(req)
+                            if (!isPrivate && core.isOpen()) {
+                                core.addDownload(url, filename, cleanMime, contentLength, "queued")
+                            }
+                            Toast.makeText(this, "Загрузка: $filename", Toast.LENGTH_SHORT).show()
+                        } catch (e: Exception) {
+                            Toast.makeText(this, "Ошибка загрузки: ${e.message}", Toast.LENGTH_SHORT).show()
+                        }
+                    }
+                    if (Build.VERSION.SDK_INT <= Build.VERSION_CODES.P &&
+                        checkSelfPermission(android.Manifest.permission.WRITE_EXTERNAL_STORAGE) != PackageManager.PERMISSION_GRANTED
+                    ) {
+                        pendingDownloadAction = startDl
+                        requestPermissions(arrayOf(android.Manifest.permission.WRITE_EXTERNAL_STORAGE), REQ_STORAGE_PERM)
+                    } else {
+                        startDl()
+                    }
+                }
+                .setNegativeButton("Отмена", null)
+                .show()
+            activeDialogs.removeAll { !it.isShowing }
+            activeDialogs.add(dlg)
+        }
+    }
+
+    private fun sanitizeFilename(raw: String): String {
+        val cleaned = raw
+            .replace(Regex("[\\r\\n\\t\\u0000-\\u001F\\u202A-\\u202E/\\\\:*?\"<>|]"), "_")
+            .replace("..", "_")
+            .trim()
+            .trimStart('.')
+        return cleaned.ifEmpty { "download.bin" }.take(120)
+    }
+
+    override fun onRequestContentPermission(
+        origin: String,
+        permissionLabel: String,
+        onDecision: (Boolean) -> Unit
+    ) {
+        runOnUiThread {
+            if (isDestroyedFlag) {
+                onDecision(false)
+                return@runOnUiThread
+            }
+            val dlg = AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+                .setTitle("Запрос разрешения")
+                .setMessage("Сайт $origin запрашивает доступ к: $permissionLabel.")
+                .setPositiveButton("Разрешить") { _, _ -> onDecision(true) }
+                .setNegativeButton("Запретить") { _, _ -> onDecision(false) }
+                .setOnCancelListener { onDecision(false) }
+                .show()
+            activeDialogs.removeAll { !it.isShowing }
+            activeDialogs.add(dlg)
+        }
+    }
+
+    override fun onRequestAndroidPermissions(permissions: Array<String>, onResult: (Boolean) -> Unit) {
+        runOnUiThread {
+            if (isDestroyedFlag) {
+                onResult(false)
+                return@runOnUiThread
+            }
+            val missing = permissions.filter { checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }
+            if (missing.isEmpty()) {
+                onResult(true)
+                return@runOnUiThread
+            }
+            pendingPermCallback?.invoke(false)
+            pendingPermCallback = onResult
+            requestPermissions(missing.toTypedArray(), REQ_ANDROID_PERMS)
+        }
+    }
+
     private fun parseWhitelist(exportJson: org.json.JSONObject): Set<String> {
         val arr = exportJson.optJSONArray("whitelist") ?: return emptySet()
         val set = HashSet<String>(arr.length())
@@ -1075,7 +1999,6 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
     private fun flushShieldCounter() {
         if (shieldDirty && ::core.isInitialized && core.isOpen()) {
             shieldDirty = false
-            // Count=0 persists the already-incremented Rust counter without double-counting
             shieldTotalBlocked = core.recordShieldBlocked(0L).totalBlocked
         }
     }
@@ -1085,13 +2008,11 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
         return core.listTabs(true).firstOrNull { it.id == tabId }
     }
 
-    private fun extractCleanHost(url: String): String? {
-        return try {
-            val host = Uri.parse(url).host?.trim()?.trimEnd('.')?.lowercase()
-            if (!host.isNullOrBlank()) host.removePrefix("www.") else null
-        } catch (_: Exception) {
-            null
-        }
+    private fun extractCleanHost(url: String): String? = try {
+        val host = Uri.parse(url).host?.trim()?.trimEnd('.')?.lowercase()
+        if (!host.isNullOrBlank()) host.removePrefix("www.") else null
+    } catch (_: Exception) {
+        null
     }
 
     private fun displayHost(url: String): String = extractCleanHost(url) ?: url

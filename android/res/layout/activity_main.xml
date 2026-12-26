@@ -5,7 +5,7 @@
     android:layout_height="match_parent"
     android:background="@drawable/bg_default_wallpaper">
 
-    <!-- LAYER 0: Default Wallpaper + Centered Quell Orbit Plume Mark -->
+    <!-- LAYER 0: Default Wallpaper + Centered Quell Orbit Plume Mark + Optional Speed Dial -->
     <ImageView
         android:id="@+id/wallpaperImage"
         android:layout_width="match_parent"
@@ -45,6 +45,17 @@
             android:textSize="13sp" />
     </LinearLayout>
 
+    <LinearLayout
+        android:id="@+id/speedDialContainer"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_gravity="center"
+        android:gravity="center"
+        android:orientation="vertical"
+        android:paddingStart="20dp"
+        android:paddingEnd="20dp"
+        android:visibility="gone" />
+
     <!-- LAYER 1: GeckoView Web Content Host (GONE on New Tab, VISIBLE on web page) -->
     <FrameLayout
         android:id="@+id/geckoContainer"
@@ -75,6 +86,16 @@
             android:orientation="horizontal"
             android:paddingStart="14dp"
             android:paddingEnd="18dp">
+
+            <TextView
+                android:id="@+id/privateBadge"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginEnd="6dp"
+                android:text="●"
+                android:textColor="#FFC084FC"
+                android:textSize="12sp"
+                android:visibility="gone" />
 
             <ImageView
                 android:layout_width="18dp"
@@ -205,7 +226,7 @@
         </FrameLayout>
     </LinearLayout>
 
-    <!-- LAYER 4: Translucent Search Overlay with 52dp Capsule + Segmented 52dp Suggestion Blocks -->
+    <!-- LAYER 4: Search Overlay with 52dp Capsule (`×` clears text only) + Segmented 52dp Suggestions -->
     <LinearLayout
         android:id="@+id/searchOverlay"
         android:layout_width="match_parent"
@@ -253,7 +274,7 @@
                 android:id="@+id/btnCloseSearch"
                 android:layout_width="44dp"
                 android:layout_height="44dp"
-                android:contentDescription="Закрыть поиск"
+                android:contentDescription="Очистить строку поиска"
                 android:gravity="center"
                 android:text="×"
                 android:textColor="@color/quell_muted"

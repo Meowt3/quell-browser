@@ -3,6 +3,13 @@ use std::collections::{BTreeMap, HashSet};
 use url::Url;
 
 const DEFAULT_RULES: &str = include_str!("default_rules.txt");
+const MAX_EXPORT_DOMAINS: usize = 4_500;
+const MAX_EXPORT_TP_DOMAINS: usize = 1_500;
+const MAX_EXPORT_ALLOW_DOMAINS: usize = 500;
+const MAX_EXPORT_PATTERNS: usize = 150;
+const MAX_EXPORT_HOST_PATH: usize = 300;
+const MAX_EXPORT_COSMETIC: usize = 300;
+const MAX_EXPORT_DOMAIN_COSMETIC: usize = 500;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct MatchOutcome {
@@ -46,6 +53,15 @@ impl AdblockEngine {
         Self::from_filter_lists(&[DEFAULT_RULES])
     }
 
+    /// Merges the built-in default rule set with downloaded subscription filter lists
+    /// (e.g. Peter Lowe adservers, AdGuard Russian, EasyPrivacy).
+    pub fn from_default_and_extra(extra_lists: &[&str]) -> Self {
+        let mut combined = Vec::with_capacity(1 + extra_lists.len());
+        combined.push(DEFAULT_RULES);
+        combined.extend_from_slice(extra_lists);
+        Self::from_filter_lists(&combined)
+    }
+
     pub fn from_filter_lists(lists: &[&str]) -> Self {
         let mut domains = HashSet::new();
         let mut third_party_domains = HashSet::new();
@@ -59,13 +75,20 @@ impl AdblockEngine {
         for text in lists {
             for raw_line in text.lines() {
                 let line = raw_line.trim();
-                if line.is_empty() || line.starts_with('!') || line.starts_with('[') {
+                if line.is_empty()
+                    || line.starts_with('!')
+                    || line.starts_with('[')
+                    || line.contains("#@#")
+                    || line.contains("#?#")
+                    || line.contains("#$#")
+                    || line.contains("#%#")
+                {
                     continue;
                 }
                 // Cosmetic hiding rule: ##selector or domain1,domain2##selector
                 if let Some((host_part, sel_part)) = line.split_once("##") {
                     let s = sel_part.trim();
-                    if s.is_empty() || s.contains('{') || s.contains('}') {
+                    if !is_safe_css_selector(s) {
                         continue;
                     }
                     let hp = host_part.trim();
@@ -73,8 +96,12 @@ impl AdblockEngine {
                         cosmetic_selectors.push(s.to_string());
                     } else if !hp.starts_with("@@") && !hp.contains('#') && !hp.contains(' ') {
                         for d in hp.split(',') {
-                            let dom = d.trim().trim_start_matches("www.").to_ascii_lowercase();
-                            if dom.contains('.') && !dom.starts_with('~') {
+                            let dom = d
+                                .trim()
+                                .trim_start_matches("www.")
+                                .trim_end_matches('.')
+                                .to_ascii_lowercase();
+                            if dom.contains('.') && !dom.starts_with('~') && !dom.contains('*') {
                                 domain_cosmetic
                                     .entry(dom)
                                     .or_default()
@@ -84,8 +111,13 @@ impl AdblockEngine {
                     }
                     continue;
                 }
-                // Exception domain rule: @@||domain^
+                // Exception domain rule: @@||domain^ (only bare exception rules)
                 if let Some(rest) = line.strip_prefix("@@||") {
+                    if let Some((_, opts)) = rest.split_once('$') {
+                        if !opts.trim().is_empty() {
+                            continue;
+                        }
+                    }
                     if let Some(domain) = parse_abp_domain(rest) {
                         allow_domains.insert(domain);
                     }
@@ -93,26 +125,38 @@ impl AdblockEngine {
                 }
                 // Blocking rule: ||domain^, ||domain^$third-party, or anchored ||host/path
                 if let Some(rest) = line.strip_prefix("||") {
-                    let third_party = rest.contains("$third-party");
-                    if let Some(slash_idx) = rest.find('/') {
-                        let sep_idx = rest.find(['^', '$']).unwrap_or(rest.len());
+                    // Strictly parse `$` options: accept ONLY none or exact `third-party` / `3p`.
+                    // Never turn `$script,domain=foo.ru`, `$popup`, `$badfilter`, etc. into global blocks!
+                    let (body, third_party) = match rest.split_once('$') {
+                        Some((b, opts)) => match parse_supported_modifier(opts) {
+                            Some(tp) => (b, tp),
+                            None => continue,
+                        },
+                        None => (rest, false),
+                    };
+                    if let Some(slash_idx) = body.find('/') {
+                        let sep_idx = body.find('^').unwrap_or(body.len());
                         if slash_idx < sep_idx {
-                            let host_part = rest[..slash_idx]
+                            let host_part = body[..slash_idx]
                                 .trim()
                                 .trim_start_matches('.')
                                 .trim_end_matches('.')
                                 .to_ascii_lowercase();
-                            let path_part = rest[slash_idx..sep_idx]
+                            let path_part = body[slash_idx..sep_idx]
                                 .trim()
                                 .trim_end_matches('^')
                                 .to_ascii_lowercase();
-                            if host_part.contains('.') && !path_part.is_empty() {
+                            if host_part.contains('.')
+                                && !host_part.contains('*')
+                                && !path_part.is_empty()
+                                && !path_part.contains('*')
+                            {
                                 host_path_rules.push((host_part, path_part, third_party));
                             }
                             continue;
                         }
                     }
-                    if let Some(domain) = parse_abp_domain(rest) {
+                    if let Some(domain) = parse_abp_domain(body) {
                         if third_party {
                             third_party_domains.insert(domain);
                         } else {
@@ -121,8 +165,8 @@ impl AdblockEngine {
                     }
                     continue;
                 }
-                // URL path/token pattern
-                if line.starts_with('/') && line.len() >= 5 {
+                // URL path/token pattern (reject regex filters like /^https?:\/\/.../)
+                if line.starts_with('/') && line.len() >= 5 && is_safe_path_token(line) {
                     url_patterns.push(line.to_ascii_lowercase());
                 }
             }
@@ -281,22 +325,66 @@ impl AdblockEngine {
         allow_domains.sort();
         let mut whitelist: Vec<String> = whitelisted_sites.iter().cloned().collect();
         whitelist.sort();
-        let domain_cosmetic: BTreeMap<String, String> = self
-            .domain_cosmetic
-            .iter()
-            .filter(|(_, sels)| !sels.is_empty())
-            .map(|(dom, sels)| {
-                (
-                    dom.clone(),
+
+        // Always keep built-in default rules intact first when capping subscription exports
+        let base = if domains.len() > MAX_EXPORT_DOMAINS
+            || third_party_domains.len() > MAX_EXPORT_TP_DOMAINS
+            || allow_domains.len() > MAX_EXPORT_ALLOW_DOMAINS
+            || self.url_patterns.len() > MAX_EXPORT_PATTERNS
+            || self.host_path_rules.len() > MAX_EXPORT_HOST_PATH
+            || self.cosmetic_selectors.len() > MAX_EXPORT_COSMETIC
+            || self.domain_cosmetic.len() > MAX_EXPORT_DOMAIN_COSMETIC
+        {
+            Some(Self::new_default())
+        } else {
+            None
+        };
+
+        if let Some(ref b) = base {
+            domains = cap_preserving_base(domains, &b.domains, MAX_EXPORT_DOMAINS);
+            third_party_domains =
+                cap_preserving_base(third_party_domains, &b.third_party_domains, MAX_EXPORT_TP_DOMAINS);
+            allow_domains =
+                cap_preserving_base(allow_domains, &b.allow_domains, MAX_EXPORT_ALLOW_DOMAINS);
+        }
+
+        let mut domain_cosmetic: BTreeMap<String, String> = BTreeMap::new();
+        if let Some(ref b) = base {
+            let mut keys: Vec<&String> = b.domain_cosmetic.keys().collect();
+            keys.sort();
+            for k in keys {
+                if let Some(sels) = self.domain_cosmetic.get(k).filter(|s| !s.is_empty()) {
+                    domain_cosmetic.insert(
+                        k.clone(),
+                        format!(
+                            "{}{{display:none !important;visibility:hidden !important;}}",
+                            sels.join(",")
+                        ),
+                    );
+                }
+            }
+        }
+        let mut all_dcos_keys: Vec<&String> = self.domain_cosmetic.keys().collect();
+        all_dcos_keys.sort();
+        for k in all_dcos_keys {
+            if domain_cosmetic.len() >= MAX_EXPORT_DOMAIN_COSMETIC {
+                break;
+            }
+            if domain_cosmetic.contains_key(k) {
+                continue;
+            }
+            if let Some(sels) = self.domain_cosmetic.get(k).filter(|s| !s.is_empty()) {
+                domain_cosmetic.insert(
+                    k.clone(),
                     format!(
                         "{}{{display:none !important;visibility:hidden !important;}}",
                         sels.join(",")
                     ),
-                )
-            })
-            .collect();
+                );
+            }
+        }
 
-        let host_path_rules: Vec<String> = self
+        let mut host_path_rules: Vec<String> = self
             .host_path_rules
             .iter()
             .map(|(h, p, tp)| {
@@ -307,19 +395,99 @@ impl AdblockEngine {
                 }
             })
             .collect();
+        host_path_rules.truncate(MAX_EXPORT_HOST_PATH);
+
+        let mut url_patterns = self.url_patterns.clone();
+        url_patterns.truncate(MAX_EXPORT_PATTERNS);
+
+        let cosmetic_css = if self.cosmetic_selectors.len() > MAX_EXPORT_COSMETIC {
+            format!(
+                "{}{{display:none !important;visibility:hidden !important;}}",
+                self.cosmetic_selectors[..MAX_EXPORT_COSMETIC].join(",")
+            )
+        } else {
+            self.cosmetic_css()
+        };
 
         ShieldExport {
             enabled,
             domains,
             third_party_domains,
             allow_domains,
-            url_patterns: self.url_patterns.clone(),
+            url_patterns,
             host_path_rules,
-            cosmetic_css: self.cosmetic_css(),
+            cosmetic_css,
             domain_cosmetic,
             whitelist,
         }
     }
+}
+
+fn cap_preserving_base(
+    sorted_all: Vec<String>,
+    base_set: &HashSet<String>,
+    cap: usize,
+) -> Vec<String> {
+    if sorted_all.len() <= cap {
+        return sorted_all;
+    }
+    let mut out: Vec<String> = base_set.iter().cloned().collect();
+    out.sort();
+    for item in sorted_all {
+        if out.len() >= cap {
+            break;
+        }
+        if !base_set.contains(&item) {
+            out.push(item);
+        }
+    }
+    out
+}
+
+fn parse_supported_modifier(opts: &str) -> Option<bool> {
+    let clean = opts.trim().to_ascii_lowercase();
+    if clean.is_empty() {
+        return Some(false);
+    }
+    if clean == "third-party" || clean == "3p" {
+        return Some(true);
+    }
+    None
+}
+
+fn is_safe_path_token(line: &str) -> bool {
+    if line.starts_with("/^") || line.contains('$') {
+        return false;
+    }
+    line.bytes().all(|b| {
+        b.is_ascii_alphanumeric()
+            || matches!(b, b'/' | b'.' | b'-' | b'_' | b'?' | b'=' | b'&' | b'%' | b':')
+    })
+}
+
+fn is_safe_css_selector(sel: &str) -> bool {
+    if sel.is_empty() || sel.len() > 260 {
+        return false;
+    }
+    let lower = sel.to_ascii_lowercase();
+    let bad = [
+        "{",
+        "}",
+        ":has-text(",
+        ":style(",
+        ":upward(",
+        ":matches-css(",
+        ":matches-path(",
+        ":remove(",
+        ":nth-ancestor(",
+        ":xpath(",
+        ":-abp-",
+        "[-ext-",
+        "+js(",
+        "contains(",
+        "##",
+    ];
+    !bad.iter().any(|tok| lower.contains(tok))
 }
 
 fn parse_abp_domain(rest: &str) -> Option<String> {
@@ -329,7 +497,7 @@ fn parse_abp_domain(rest: &str) -> Option<String> {
         .trim_start_matches('.')
         .trim_end_matches('.')
         .to_ascii_lowercase();
-    if domain.is_empty() || !domain.contains('.') {
+    if domain.is_empty() || !domain.contains('.') || domain.contains('*') {
         return None;
     }
     Some(domain)
@@ -560,5 +728,60 @@ mod tests {
             avg_us < 100.0,
             "Adblock matching too slow: {avg_us:.2} us/URL (budget < 100 us)"
         );
+    }
+
+    #[test]
+    fn merges_extra_subscription_lists_cleanly() {
+        let engine = AdblockEngine::from_default_and_extra(&[
+            "||extra-tracker.example^\n||partner-ads.example^$third-party",
+        ]);
+        let empty = HashSet::new();
+        assert!(engine
+            .check("https://sub.extra-tracker.example/x.js", Some("https://news.site/"), &empty)
+            .blocked);
+        assert!(engine
+            .check("https://partner-ads.example/a.js", Some("https://news.site/"), &empty)
+            .blocked);
+        assert!(!engine
+            .check(
+                "https://partner-ads.example/a.js",
+                Some("https://partner-ads.example/"),
+                &empty
+            )
+            .blocked);
+    }
+
+    #[test]
+    fn rejects_unsupported_modifiers_extended_css_and_regex() {
+        let engine = AdblockEngine::from_filter_lists(&[
+            "||yandex.ru^$script,domain=foo.ru\n\
+             ||vk.com^$image,domain=bar.ru\n\
+             ||safe.example^$popup\n\
+             /^https?:\\/\\/regex\\.example/\n\
+             example.com##div:has-text(Promo)\n\
+             example.com##div:style(color:red)\n\
+             example.com##.real-ad-box\n",
+        ]);
+        let empty = HashSet::new();
+        assert!(!engine
+            .check("https://yandex.ru/", Some("https://other.ru/"), &empty)
+            .blocked);
+        assert!(!engine
+            .check("https://vk.com/", Some("https://other.ru/"), &empty)
+            .blocked);
+        assert!(!engine
+            .check("https://safe.example/", Some("https://other.ru/"), &empty)
+            .blocked);
+        assert_eq!(engine.url_patterns.len(), 0);
+        // Trailing-slash multi-segment path tokens in DEFAULT_RULES must remain active
+        assert!(AdblockEngine::new_default()
+            .url_patterns
+            .iter()
+            .any(|p| p == "/pcode/adfox/"));
+        let export = engine.export_for_extension(true, &empty);
+        let css = export.domain_cosmetic.get("example.com").unwrap();
+        assert!(css.contains(".real-ad-box"));
+        assert!(!css.contains("has-text"));
+        assert!(!css.contains(":style"));
     }
 }

@@ -35,6 +35,35 @@ pub struct BookmarkRecord {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct DownloadRecord {
+    pub id: i64,
+    pub url: String,
+    pub filename: String,
+    pub mime_type: String,
+    pub size_bytes: i64,
+    pub status: String,
+    pub local_path: Option<String>,
+    pub created_ms: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct PrivacyConfig {
+    pub https_only: bool,
+    pub resist_fingerprinting: bool,
+    pub private_hide_history_suggestions: bool,
+}
+
+impl Default for PrivacyConfig {
+    fn default() -> Self {
+        Self {
+            https_only: true,
+            resist_fingerprinting: false,
+            private_hide_history_suggestions: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ThemeConfig {
     /// "dark" | "oled" | "light"
     pub theme: String,
@@ -134,10 +163,23 @@ impl Storage {
                 created_ms INTEGER NOT NULL
             );
 
+            CREATE TABLE IF NOT EXISTS downloads (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                url TEXT NOT NULL,
+                filename TEXT NOT NULL,
+                mime_type TEXT NOT NULL DEFAULT '',
+                size_bytes INTEGER NOT NULL DEFAULT 0,
+                status TEXT NOT NULL DEFAULT 'queued',
+                local_path TEXT,
+                created_ms INTEGER NOT NULL
+            );
+
             CREATE TABLE IF NOT EXISTS kv_settings (
                 key TEXT PRIMARY KEY,
                 value_json TEXT NOT NULL
             );
+
+            DELETE FROM tabs WHERE is_private = 1;
             ",
         )?;
         Ok(())
@@ -329,6 +371,74 @@ impl Storage {
         Ok(())
     }
 
+    pub fn add_download(
+        &self,
+        url: &str,
+        filename: &str,
+        mime_type: &str,
+        size_bytes: i64,
+        status: &str,
+        local_path: Option<&str>,
+    ) -> Result<DownloadRecord> {
+        let ts = now_ms();
+        self.conn.execute(
+            "INSERT INTO downloads (url, filename, mime_type, size_bytes, status, local_path, created_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![url, filename, mime_type, size_bytes, status, local_path, ts],
+        )?;
+        let id = self.conn.last_insert_rowid();
+        Ok(DownloadRecord {
+            id,
+            url: url.to_string(),
+            filename: filename.to_string(),
+            mime_type: mime_type.to_string(),
+            size_bytes,
+            status: status.to_string(),
+            local_path: local_path.map(str::to_string),
+            created_ms: ts,
+        })
+    }
+
+    pub fn list_downloads(&self, limit: usize) -> Result<Vec<DownloadRecord>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, url, filename, mime_type, size_bytes, status, local_path, created_ms
+             FROM downloads ORDER BY created_ms DESC LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit as i64], |r| {
+            Ok(DownloadRecord {
+                id: r.get(0)?,
+                url: r.get(1)?,
+                filename: r.get(2)?,
+                mime_type: r.get(3)?,
+                size_bytes: r.get(4)?,
+                status: r.get(5)?,
+                local_path: r.get(6)?,
+                created_ms: r.get(7)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn clear_downloads(&self) -> Result<()> {
+        self.conn.execute("DELETE FROM downloads", [])?;
+        Ok(())
+    }
+
+    pub fn get_privacy(&self) -> Result<PrivacyConfig> {
+        match self.get_setting("privacy_config")? {
+            Some(s) => Ok(serde_json::from_str(&s).unwrap_or_default()),
+            None => Ok(PrivacyConfig::default()),
+        }
+    }
+
+    pub fn set_privacy(&self, cfg: &PrivacyConfig) -> Result<()> {
+        self.set_setting("privacy_config", &serde_json::to_string(cfg)?)
+    }
+
     pub fn toggle_bookmark(&self, url: &str, title: &str) -> Result<bool> {
         let exists: Option<i64> = self
             .conn
@@ -498,6 +608,36 @@ mod tests {
         let pct = db.list_history("100%", 10)?;
         assert_eq!(pct.len(), 1);
         assert_eq!(pct[0].url, "https://example.org/100%25");
+        Ok(())
+    }
+
+    #[test]
+    fn downloads_and_privacy_config_roundtrip() -> Result<()> {
+        let db = Storage::open_in_memory()?;
+        assert!(db.get_privacy()?.https_only);
+        assert!(!db.get_privacy()?.resist_fingerprinting);
+        assert!(db.get_privacy()?.private_hide_history_suggestions);
+
+        let updated = PrivacyConfig {
+            https_only: false,
+            resist_fingerprinting: true,
+            private_hide_history_suggestions: false,
+        };
+        db.set_privacy(&updated)?;
+        assert_eq!(db.get_privacy()?, updated);
+
+        let dl = db.add_download(
+            "https://example.org/file.pdf",
+            "file.pdf",
+            "application/pdf",
+            12345,
+            "queued",
+            None,
+        )?;
+        assert_eq!(dl.filename, "file.pdf");
+        assert_eq!(db.list_downloads(10)?.len(), 1);
+        db.clear_downloads()?;
+        assert!(db.list_downloads(10)?.is_empty());
         Ok(())
     }
 }
