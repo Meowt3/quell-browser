@@ -81,7 +81,10 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
 
     private var activeTab: TabRecord? = null
     private var currentPreset: String = "min_ram"
+    private var shieldEnabled: Boolean = true
+    private var shieldWhitelist: Set<String> = emptySet()
     private var shieldTotalBlocked: Long = 0L
+    private var shieldDirty: Boolean = false
     private val tabTitles = HashMap<Long, String>()
     private val tabUrls = HashMap<Long, String>()
     private val tabAudioPlaying = HashMap<Long, Boolean>()
@@ -104,17 +107,23 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
         val boot = core.bootstrap()
         activeTab = boot.activeTab
         currentPreset = boot.preset
+        shieldEnabled = boot.shieldEnabled
+        shieldWhitelist = parseWhitelist(boot.shieldExportJson)
         shieldTotalBlocked = boot.shieldTotalBlocked
 
         geckoHost = GeckoHost(this, boot.geckoConfigYaml, boot.shieldExportJson, this)
         overlays = QuellOverlays(this, rootContainer, core, object : QuellOverlays.Callbacks {
             override fun onOpenUrl(url: String) = navigateInput(url)
             override fun onShieldStateChanged(state: ShieldState, reloadActivePage: Boolean) {
+                shieldEnabled = state.enabled
+                shieldWhitelist = parseWhitelist(state.exportJson)
                 shieldTotalBlocked = state.totalBlocked
+                shieldDirty = false
                 geckoHost.updateShieldConfig(state.exportJson)
-                if (reloadActivePage) {
-                    activeTab?.let { tab ->
-                        if (!tab.url.isNullOrBlank()) geckoHost.reload(tab.id)
+                activeTab?.let { tab ->
+                    geckoHost.setTrackingProtection(tab.id, isProtectionEnabledForUrl(tab.url))
+                    if (reloadActivePage && !tab.url.isNullOrBlank()) {
+                        geckoHost.reload(tab.id)
                     }
                 }
             }
@@ -163,7 +172,10 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
                 activeTab?.let { geckoHost.exitFullScreen(it.id) }
             }
             if (intent.getBooleanExtra("org.quell.browser.OPEN_NEW_TAB", false)) {
-                createAndSwitchNewTab()
+                val cur = activeTab
+                if (cur != null && (!cur.url.isNullOrBlank() || !cur.sessionState.isNullOrBlank())) {
+                    createAndSwitchNewTab()
+                }
             }
             navigateInput(incoming)
         } else if (isLaunch && boot != null) {
@@ -190,8 +202,14 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
         geckoHost.attachView(gv)
     }
 
+    override fun onPause() {
+        flushShieldCounter()
+        super.onPause()
+    }
+
     override fun onDestroy() {
         isDestroyedFlag = true
+        flushShieldCounter()
         geckoHost.detachView()
         geckoHost.closeAllSessions()
         core.close()
@@ -200,7 +218,11 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
 
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
-        if (!isDestroyedFlag && ::core.isInitialized && core.isOpen() && ::geckoHost.isInitialized) {
+        @Suppress("DEPRECATION")
+        val shouldTrim = level >= android.content.ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN ||
+            level == android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW ||
+            level == android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL
+        if (shouldTrim && !isDestroyedFlag && ::core.isInitialized && core.isOpen() && ::geckoHost.isInitialized) {
             val effects = core.onTrimMemory()
             geckoHost.applyEffects(effects) { id -> findTabById(id) }
         }
@@ -345,12 +367,20 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
             activeTab?.let { geckoHost.goForward(it.id) }
         }
         navPanel.setOnClickListener {
+            closeSearchOverlay()
+            closeTabsOverlay()
             overlays.openPanel(startOnHistory = false)
         }
         btnModules.setOnClickListener {
+            closeSearchOverlay()
+            closeTabsOverlay()
             overlays.openShieldSheet()
         }
-        navTabs.setOnClickListener { openTabsOverlay() }
+        navTabs.setOnClickListener {
+            closeSearchOverlay()
+            overlays.closeAll()
+            openTabsOverlay()
+        }
         btnMenu.setOnClickListener { showQuickMenu(it) }
 
         searchInput.addTextChangedListener(object : TextWatcher {
@@ -446,6 +476,8 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
     }
 
     private fun openSearchOverlay() {
+        closeTabsOverlay()
+        overlays.closeAll()
         searchOverlay.visibility = View.VISIBLE
         val currentUrl = activeTab?.url.orEmpty()
         searchInput.setText(currentUrl)
@@ -969,22 +1001,57 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
         }
     }
 
-    override fun shouldBlockSubframe(tabId: Long, url: String): Boolean {
+    override fun shouldBlockSubframe(tabId: Long, url: String, triggerUri: String?): Boolean {
         if (isDestroyedFlag || !core.isOpen()) return false
-        val pageUrl = tabUrls[tabId] ?: activeTab?.url
+        val pageUrl = triggerUri?.takeIf { it.isNotBlank() } ?: tabUrls[tabId] ?: activeTab?.url
         val (blocked, total) = core.checkAdblock(url, pageUrl)
         if (blocked) {
             shieldTotalBlocked = total
+            shieldDirty = true
+            android.util.Log.i("QuellDiag", "shield +1 (subframe) total=$shieldTotalBlocked")
         }
         return blocked
     }
 
-    override fun onShieldBlocked(count: Long) {
+    override fun onShieldBlocked(count: Long, source: String) {
         runOnUiThread {
             if (isDestroyedFlag || !core.isOpen()) return@runOnUiThread
             val updated = core.recordShieldBlocked(count)
             shieldTotalBlocked = updated.totalBlocked
-            android.util.Log.i("QuellDiag", "shield +$count total=$shieldTotalBlocked")
+            shieldDirty = false
+            android.util.Log.i("QuellDiag", "shield +$count ($source) total=$shieldTotalBlocked")
+        }
+    }
+
+    override fun isProtectionEnabledForUrl(url: String?): Boolean {
+        if (!shieldEnabled) return false
+        if (url.isNullOrBlank()) return true
+        val host = displayHost(url).lowercase()
+        var cur = host
+        while (cur.isNotEmpty()) {
+            if (shieldWhitelist.contains(cur)) return false
+            val dot = cur.indexOf('.')
+            if (dot == -1) break
+            cur = cur.substring(dot + 1)
+        }
+        return true
+    }
+
+    private fun parseWhitelist(exportJson: org.json.JSONObject): Set<String> {
+        val arr = exportJson.optJSONArray("whitelist") ?: return emptySet()
+        val set = HashSet<String>(arr.length())
+        for (i in 0 until arr.length()) {
+            val h = arr.optString(i).trim().lowercase().removePrefix("www.")
+            if (h.isNotEmpty()) set.add(h)
+        }
+        return set
+    }
+
+    private fun flushShieldCounter() {
+        if (shieldDirty && ::core.isInitialized && core.isOpen()) {
+            shieldDirty = false
+            // Count=0 persists the already-incremented Rust counter without double-counting
+            shieldTotalBlocked = core.recordShieldBlocked(0L).totalBlocked
         }
     }
 

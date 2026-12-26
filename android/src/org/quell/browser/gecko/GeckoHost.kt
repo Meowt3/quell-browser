@@ -40,8 +40,9 @@ class GeckoHost(
         fun onContentProcessKilled(tabId: Long)
         fun onExternalScheme(uri: String): Boolean
         fun onAudioStateChanged(tabId: Long, isPlaying: Boolean)
-        fun shouldBlockSubframe(tabId: Long, url: String): Boolean
-        fun onShieldBlocked(count: Long)
+        fun shouldBlockSubframe(tabId: Long, url: String, triggerUri: String?): Boolean
+        fun onShieldBlocked(count: Long, source: String)
+        fun isProtectionEnabledForUrl(url: String?): Boolean
     }
 
     private val appContext = context.applicationContext
@@ -49,6 +50,8 @@ class GeckoHost(
     private var latestShieldConfig: JSONObject = initialShieldConfig
     @Volatile
     private var shieldPort: WebExtension.Port? = null
+    @Volatile
+    private var lastConfigPushedPort: WebExtension.Port? = null
 
     private val runtime: GeckoRuntime by lazy {
         obtainRuntime(appContext, geckoConfigYaml).also { rt ->
@@ -90,12 +93,18 @@ class GeckoHost(
         pushShieldConfigToPort(shieldPort, config)
     }
 
+    fun setTrackingProtection(tabId: Long, enabled: Boolean) {
+        sessions[tabId]?.settings?.useTrackingProtection = enabled
+    }
+
     fun persistConfigYaml(geckoConfigYaml: String) {
         File(appContext.filesDir, "geckoview-config.yaml").writeText(geckoConfigYaml)
     }
 
     fun loadUrl(tabId: Long, isPrivate: Boolean, url: String) {
-        val session = getOrCreateSession(tabId, isPrivate)
+        val protect = callbacks.isProtectionEnabledForUrl(url)
+        val session = getOrCreateSession(tabId, isPrivate, initialTrackingProtection = protect)
+        session.settings.useTrackingProtection = protect
         attachedTabId = tabId
         session.setActive(true)
         geckoView?.let { bindSessionToView(it, session) }
@@ -170,46 +179,67 @@ class GeckoHost(
     private fun installBuiltInShield(rt: GeckoRuntime) {
         rt.webExtensionController
             .ensureBuiltIn("resource://android/assets/extensions/quell_shield/", "quell-shield@quell.browser")
-            .accept { ext ->
-                if (ext == null) return@accept
-                ext.setMessageDelegate(
-                    object : WebExtension.MessageDelegate {
-                        override fun onConnect(port: WebExtension.Port) {
-                            shieldPort = port
-                            port.setDelegate(object : WebExtension.PortDelegate {
-                                override fun onPortMessage(message: Any, p: WebExtension.Port) {
-                                    val obj = message as? JSONObject ?: return
-                                    when (obj.optString("type")) {
-                                        "ready" -> pushShieldConfigToPort(p, latestShieldConfig)
-                                        "blocked" -> {
-                                            val count = obj.optLong("count", 0L)
-                                            if (count > 0L) {
-                                                callbacks.onShieldBlocked(count)
+            .accept(
+                { ext ->
+                    if (ext == null) {
+                        android.util.Log.e("QuellDiag", "ensureBuiltIn returned null extension")
+                        return@accept
+                    }
+                    android.util.Log.i("QuellDiag", "shield installed id=${ext.id} builtIn=${ext.isBuiltIn}")
+                    ext.setMessageDelegate(
+                        object : WebExtension.MessageDelegate {
+                            override fun onConnect(port: WebExtension.Port) {
+                                shieldPort = port
+                                android.util.Log.i("QuellDiag", "shield nativePort connected")
+                                port.setDelegate(object : WebExtension.PortDelegate {
+                                    override fun onPortMessage(message: Any, p: WebExtension.Port) {
+                                        val obj = message as? JSONObject ?: return
+                                        when (obj.optString("type")) {
+                                            "ready" -> {
+                                                if (lastConfigPushedPort !== p) {
+                                                    pushShieldConfigToPort(p, latestShieldConfig)
+                                                }
+                                            }
+                                            "debug" -> android.util.Log.i("QuellDiag", "ext: ${obj.optString("msg")}")
+                                            "blocked" -> {
+                                                val count = obj.optLong("count", 0L)
+                                                if (count > 0L) {
+                                                    callbacks.onShieldBlocked(count, "ext")
+                                                }
                                             }
                                         }
                                     }
-                                }
 
-                                override fun onDisconnect(p: WebExtension.Port) {
-                                    if (shieldPort === p) {
-                                        shieldPort = null
+                                    override fun onDisconnect(p: WebExtension.Port) {
+                                        if (shieldPort === p) {
+                                            shieldPort = null
+                                        }
+                                        if (lastConfigPushedPort === p) {
+                                            lastConfigPushedPort = null
+                                        }
                                     }
-                                }
-                            })
-                            pushShieldConfigToPort(port, latestShieldConfig)
-                        }
-                    },
-                    "quell_shield"
-                )
-            }
+                                })
+                                pushShieldConfigToPort(port, latestShieldConfig)
+                            }
+                        },
+                        "quell_shield"
+                    )
+                },
+                { err ->
+                    android.util.Log.e("QuellDiag", "ensureBuiltIn failed: ${err?.message}", err)
+                }
+            )
     }
 
     private fun pushShieldConfigToPort(port: WebExtension.Port?, config: JSONObject) {
         if (port == null) return
         try {
-            port.postMessage(JSONObject().put("type", "config").put("config", config))
-        } catch (_: Exception) {
-            // Port may be disconnecting during shutdown
+            val payload = JSONObject().put("type", "config").put("config", config)
+            port.postMessage(payload)
+            lastConfigPushedPort = port
+            android.util.Log.i("QuellDiag", "pushShieldConfig ok chars=${payload.toString().length}")
+        } catch (e: Exception) {
+            android.util.Log.e("QuellDiag", "pushShieldConfig failed: ${e.message}", e)
         }
     }
 
@@ -228,7 +258,11 @@ class GeckoHost(
             return
         }
 
-        val restored = getOrCreateSession(tabId, tab.isPrivate)
+        val restored = getOrCreateSession(
+            tabId,
+            tab.isPrivate,
+            initialTrackingProtection = callbacks.isProtectionEnabledForUrl(tab.url)
+        )
         restored.setActive(true)
         geckoView?.let { bindSessionToView(it, restored) }
 
@@ -271,12 +305,14 @@ class GeckoHost(
     private fun getOrCreateSession(
         tabId: Long,
         isPrivate: Boolean,
-        openImmediately: Boolean = true
+        openImmediately: Boolean = true,
+        initialTrackingProtection: Boolean = true
     ): GeckoSession {
         sessions[tabId]?.let { return it }
 
         val settings = GeckoSessionSettings.Builder()
             .usePrivateMode(isPrivate)
+            .useTrackingProtection(initialTrackingProtection)
             .build()
         val session = GeckoSession(settings)
 
@@ -291,6 +327,9 @@ class GeckoHost(
                         return GeckoResult.fromValue(AllowOrDeny.DENY)
                     }
                 }
+                if (uri.startsWith("http://") || uri.startsWith("https://")) {
+                    s.settings.useTrackingProtection = callbacks.isProtectionEnabledForUrl(uri)
+                }
                 return GeckoResult.fromValue(AllowOrDeny.ALLOW)
             }
 
@@ -300,7 +339,7 @@ class GeckoHost(
             ): GeckoResult<AllowOrDeny> {
                 val uri = request.uri
                 if (uri.startsWith("http://") || uri.startsWith("https://")) {
-                    if (callbacks.shouldBlockSubframe(tabId, uri)) {
+                    if (callbacks.shouldBlockSubframe(tabId, uri, request.triggerUri)) {
                         return GeckoResult.fromValue(AllowOrDeny.DENY)
                     }
                 }
@@ -332,7 +371,12 @@ class GeckoHost(
                 val newId = callbacks.onOpenNewTabRequest(uri)
                 // GeckoView requires onNewSession to return an UNOPENED GeckoSession;
                 // GeckoView calls newSession.open(runtime, newSessionId) itself right after.
-                val newSession = getOrCreateSession(newId, isPrivate, openImmediately = false)
+                val newSession = getOrCreateSession(
+                    newId,
+                    isPrivate,
+                    openImmediately = false,
+                    initialTrackingProtection = callbacks.isProtectionEnabledForUrl(uri)
+                )
                 attachedTabId = newId
                 geckoView?.post {
                     if (sessions[newId] === newSession) {
@@ -457,7 +501,7 @@ class GeckoHost(
                 s: GeckoSession,
                 event: ContentBlocking.BlockEvent
             ) {
-                callbacks.onShieldBlocked(1L)
+                callbacks.onShieldBlocked(1L, "cb")
             }
         }
 

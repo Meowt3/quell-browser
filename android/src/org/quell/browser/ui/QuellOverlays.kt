@@ -1,5 +1,6 @@
 package org.quell.browser.ui
 
+import android.app.AlertDialog
 import android.content.Context
 import android.graphics.Color
 import android.graphics.drawable.GradientDrawable
@@ -17,7 +18,7 @@ import org.quell.browser.core.ShieldState
 /**
  * Translucent Panel Overlay (Bookmarks / History) and Shield & RAM Sheet,
  * matching Quell's approved Demo 5 design tokens (pure white #FFFFFF active pills,
- * #DB141518 backdrop, #CC22242A cards, zero demo data).
+ * #F0121418 backdrop, #EB1E2026 cards, zero demo data).
  */
 class QuellOverlays(
     private val context: Context,
@@ -68,6 +69,7 @@ class QuellOverlays(
     // --- Bookmarks & History Panel ---
 
     fun openPanel(startOnHistory: Boolean = false) {
+        shieldOverlay?.visibility = View.GONE
         if (panelOverlay == null) {
             buildPanelOverlay()
         }
@@ -78,7 +80,7 @@ class QuellOverlays(
 
     private fun buildPanelOverlay() {
         val overlay = FrameLayout(context).apply {
-            setBackgroundColor(Color.parseColor("#DB141518"))
+            setBackgroundColor(Color.parseColor("#F0121418"))
             isClickable = true
             isFocusable = true
             visibility = View.GONE
@@ -111,21 +113,31 @@ class QuellOverlays(
 
         val clearBtn = TextView(context).apply {
             text = "Очистить"
+            contentDescription = "Очистить историю посещений"
             setTextColor(Color.parseColor("#FF9397A3"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
-            setPadding(dp(12), dp(8), dp(12), dp(8))
+            setPadding(dp(12), dp(10), dp(12), dp(10))
             visibility = View.GONE
             setOnClickListener {
-                core.clearHistory()
-                refreshPanel()
+                AlertDialog.Builder(context, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+                    .setTitle("Очистить историю?")
+                    .setMessage("Все записи истории посещений будут удалены.")
+                    .setPositiveButton("Очистить") { _, _ ->
+                        core.clearHistory()
+                        refreshPanel()
+                    }
+                    .setNegativeButton("Отмена", null)
+                    .show()
             }
         }
 
         val closeBtn = TextView(context).apply {
             text = "×"
+            contentDescription = "Закрыть панель"
             setTextColor(Color.parseColor("#FF9397A3"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 24f)
-            setPadding(dp(14), dp(4), dp(4), dp(4))
+            gravity = Gravity.CENTER
+            layoutParams = LinearLayout.LayoutParams(dp(44), dp(44))
             setOnClickListener { overlay.visibility = View.GONE }
         }
 
@@ -138,9 +150,9 @@ class QuellOverlays(
         val switcher = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             background = GradientDrawable().apply {
-                setColor(Color.parseColor("#CC22242A"))
+                setColor(Color.parseColor("#EB1E2026"))
                 cornerRadius = dp(999).toFloat()
-                setStroke(dp(1), Color.parseColor("#18FFFFFF"))
+                setStroke(dp(1), Color.parseColor("#24FFFFFF"))
             }
             setPadding(dp(4), dp(4), dp(4), dp(4))
             layoutParams = LinearLayout.LayoutParams(
@@ -251,6 +263,7 @@ class QuellOverlays(
     // --- Shield & RAM Preset Sheet ---
 
     fun openShieldSheet() {
+        panelOverlay?.visibility = View.GONE
         if (shieldOverlay == null) {
             buildShieldOverlay()
         }
@@ -260,7 +273,7 @@ class QuellOverlays(
 
     private fun buildShieldOverlay() {
         val overlay = FrameLayout(context).apply {
-            setBackgroundColor(Color.parseColor("#DB141518"))
+            setBackgroundColor(Color.parseColor("#F0121418"))
             isClickable = true
             isFocusable = true
             visibility = View.GONE
@@ -291,9 +304,11 @@ class QuellOverlays(
         }
         val closeBtn = TextView(context).apply {
             text = "×"
+            contentDescription = "Закрыть окно защиты"
             setTextColor(Color.parseColor("#FF9397A3"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 24f)
-            setPadding(dp(14), dp(4), dp(4), dp(4))
+            gravity = Gravity.CENTER
+            layoutParams = LinearLayout.LayoutParams(dp(44), dp(44))
             setOnClickListener { overlay.visibility = View.GONE }
         }
         header.addView(title)
@@ -377,6 +392,7 @@ class QuellOverlays(
                     "До 3 живых вкладок, Fission вкл (изоляция сайтов). Нажмите для «Минимум ОЗУ»"
                 },
                 isActive = isMinRam,
+                pillLabel = if (isMinRam) "МИН" else "БАЛАНС",
                 onClick = {
                     val next = if (isMinRam) "balance" else "min_ram"
                     callbacks.onRamPresetSelected(next)
@@ -423,6 +439,7 @@ class QuellOverlays(
         title: String,
         subtitle: String,
         isActive: Boolean,
+        pillLabel: String? = null,
         onClick: () -> Unit
     ): View = LinearLayout(context).apply {
         orientation = LinearLayout.HORIZONTAL
@@ -448,13 +465,14 @@ class QuellOverlays(
             setPadding(0, dp(2), dp(8), 0)
         })
 
+        val showWhitePill = pillLabel != null || isActive
         val pill = TextView(context).apply {
-            text = if (isActive) "ВКЛ" else "ВЫКЛ"
-            setTextColor(if (isActive) Color.parseColor("#FF0C0D10") else Color.parseColor("#FF9397A3"))
+            text = pillLabel ?: if (isActive) "ВКЛ" else "ВЫКЛ"
+            setTextColor(if (showWhitePill) Color.parseColor("#FF0C0D10") else Color.parseColor("#FF9397A3"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
             setPadding(dp(12), dp(6), dp(12), dp(6))
             background = GradientDrawable().apply {
-                setColor(if (isActive) Color.WHITE else Color.parseColor("#33FFFFFF"))
+                setColor(if (showWhitePill) Color.WHITE else Color.parseColor("#33FFFFFF"))
                 cornerRadius = dp(999).toFloat()
             }
         }
@@ -498,10 +516,11 @@ class QuellOverlays(
         if (onRemove != null) {
             addView(TextView(context).apply {
                 text = "×"
+                contentDescription = "Удалить закладку"
                 setTextColor(Color.parseColor("#FF9397A3"))
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 20f)
                 gravity = Gravity.CENTER
-                layoutParams = LinearLayout.LayoutParams(dp(40), dp(40))
+                layoutParams = LinearLayout.LayoutParams(dp(44), dp(44))
                 setOnClickListener { onRemove() }
             })
         }
@@ -516,9 +535,9 @@ class QuellOverlays(
     }
 
     private fun cardDrawable(highlighted: Boolean): GradientDrawable = GradientDrawable().apply {
-        setColor(Color.parseColor("#CC22242A"))
+        setColor(Color.parseColor("#EB1E2026"))
         cornerRadius = dp(16).toFloat()
-        setStroke(dp(1), if (highlighted) Color.WHITE else Color.parseColor("#18FFFFFF"))
+        setStroke(dp(1), if (highlighted) Color.WHITE else Color.parseColor("#24FFFFFF"))
     }
 
     private fun cardLayoutParams(): LinearLayout.LayoutParams = LinearLayout.LayoutParams(

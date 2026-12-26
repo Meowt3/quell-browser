@@ -261,7 +261,10 @@ impl QuellCore {
                 }
                 let tab_count = self.storage.list_tabs(false)?.len();
                 let theme = self.storage.get_theme()?;
-                let gecko_config_yaml = generate_geckoview_config_yaml(self.preset, 0);
+                let gecko_config_yaml = generate_geckoview_config_yaml(
+                    self.preset,
+                    if self.shield_enabled { 1 } else { 0 },
+                );
                 let shield_export = self
                     .adblock
                     .export_for_extension(self.shield_enabled, &self.shield_whitelist);
@@ -407,7 +410,10 @@ impl QuellCore {
                 self.storage
                     .set_setting("ram_preset", &serde_json::to_string(&preset)?)?;
                 Ok(ResponseData::GeckoConfig {
-                    yaml: generate_geckoview_config_yaml(preset, 0),
+                    yaml: generate_geckoview_config_yaml(
+                        preset,
+                        if self.shield_enabled { 1 } else { 0 },
+                    ),
                 })
             }
             Command::ToggleBookmark { url, title } => Ok(ResponseData::BookmarkToggled {
@@ -452,10 +458,6 @@ impl QuellCore {
                 };
                 if outcome.blocked {
                     self.shield_total_blocked = self.shield_total_blocked.saturating_add(1);
-                    let _ = self.storage.set_setting(
-                        "shield_total_blocked",
-                        &self.shield_total_blocked.to_string(),
-                    );
                 }
                 Ok(ResponseData::AdblockCheck {
                     outcome,
@@ -469,6 +471,10 @@ impl QuellCore {
                     "shield_enabled",
                     if self.shield_enabled { "true" } else { "false" },
                 )?;
+                let _ = self.storage.set_setting(
+                    "shield_total_blocked",
+                    &self.shield_total_blocked.to_string(),
+                );
                 Ok(self.build_shield_state(None))
             }
             Command::ToggleShieldSite { host } => {
@@ -487,11 +493,11 @@ impl QuellCore {
             Command::RecordShieldBlocked { count } => {
                 if count > 0 {
                     self.shield_total_blocked = self.shield_total_blocked.saturating_add(count);
-                    self.storage.set_setting(
-                        "shield_total_blocked",
-                        &self.shield_total_blocked.to_string(),
-                    )?;
                 }
+                self.storage.set_setting(
+                    "shield_total_blocked",
+                    &self.shield_total_blocked.to_string(),
+                )?;
                 Ok(self.build_shield_state(None))
             }
             Command::ClearHistory => {
@@ -652,7 +658,7 @@ mod tests {
         assert!(boot["data"]["gecko_config_yaml"]
             .as_str()
             .unwrap()
-            .contains("dom.ipc.keepProcessesAlive.extension: 0"));
+            .contains("dom.ipc.keepProcessesAlive.extension: 1"));
 
         let nav: serde_json::Value = serde_json::from_str(&core.dispatch_json(&format!(
             r#"{{"cmd":"resolve_and_navigate","tab_id":{tab_id},"raw_input":"example.org/?utm_source=x&q=1"}}"#

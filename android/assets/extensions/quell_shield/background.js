@@ -7,10 +7,20 @@ let allowDomains = new Set();
 let whitelist = new Set();
 let urlPatterns = [];
 let cosmeticCss = "";
+let domainCosmetic = new Map();
+let configLoaded = false;
+let configWaiters = [];
 
 let pendingBlocked = 0;
 let flushTimer = null;
 let nativePort = null;
+
+function sendDebug(msg) {
+  if (!nativePort) return;
+  try {
+    nativePort.postMessage({ type: "debug", msg: String(msg) });
+  } catch (_) {}
+}
 
 function normalizeHost(raw) {
   if (!raw) return "";
@@ -50,29 +60,52 @@ function extractHost(urlStr) {
 }
 
 function applyConfig(cfg) {
-  if (!cfg || typeof cfg !== "object") return;
-  enabled = Boolean(cfg.enabled);
-  domains = new Set(Array.isArray(cfg.domains) ? cfg.domains : []);
-  thirdPartyDomains = new Set(Array.isArray(cfg.third_party_domains) ? cfg.third_party_domains : []);
-  allowDomains = new Set(Array.isArray(cfg.allow_domains) ? cfg.allow_domains : []);
-  whitelist = new Set(Array.isArray(cfg.whitelist) ? cfg.whitelist.map(normalizeHost) : []);
-  urlPatterns = Array.isArray(cfg.url_patterns) ? cfg.url_patterns : [];
-  cosmeticCss = typeof cfg.cosmetic_css === "string" ? cfg.cosmetic_css : "";
+  try {
+    if (!cfg || typeof cfg !== "object") return;
+    enabled = Boolean(cfg.enabled);
+    domains = new Set(Array.isArray(cfg.domains) ? cfg.domains : []);
+    thirdPartyDomains = new Set(Array.isArray(cfg.third_party_domains) ? cfg.third_party_domains : []);
+    allowDomains = new Set(Array.isArray(cfg.allow_domains) ? cfg.allow_domains : []);
+    whitelist = new Set(Array.isArray(cfg.whitelist) ? cfg.whitelist.map(normalizeHost) : []);
+    urlPatterns = Array.isArray(cfg.url_patterns) ? cfg.url_patterns : [];
+    cosmeticCss = typeof cfg.cosmetic_css === "string" ? cfg.cosmetic_css : "";
+    domainCosmetic = new Map();
+    if (cfg.domain_cosmetic && typeof cfg.domain_cosmetic === "object" && !Array.isArray(cfg.domain_cosmetic)) {
+      for (const [host, css] of Object.entries(cfg.domain_cosmetic)) {
+        if (host && typeof css === "string" && css.length > 0) {
+          domainCosmetic.set(normalizeHost(host), css);
+        }
+      }
+    }
+    configLoaded = true;
+    if (configWaiters.length > 0) {
+      const pending = configWaiters;
+      configWaiters = [];
+      for (const resolve of pending) resolve();
+    }
+    sendDebug(
+      `cfg ok en=${enabled} dom=${domains.size} tp=${thirdPartyDomains.size} pat=${urlPatterns.length} dcos=${domainCosmetic.size}`
+    );
+  } catch (e) {
+    sendDebug(`cfg err: ${e && e.message ? e.message : e}`);
+  }
+}
+
+function flushBlocked() {
+  const count = pendingBlocked;
+  pendingBlocked = 0;
+  flushTimer = null;
+  if (count > 0 && nativePort) {
+    try {
+      nativePort.postMessage({ type: "blocked", count });
+    } catch (_) {}
+  }
 }
 
 function reportBlocked() {
   pendingBlocked += 1;
   if (!flushTimer) {
-    flushTimer = setTimeout(() => {
-      const count = pendingBlocked;
-      pendingBlocked = 0;
-      flushTimer = null;
-      if (count > 0 && nativePort) {
-        try {
-          nativePort.postMessage({ type: "blocked", count });
-        } catch (_) {}
-      }
-    }, 600);
+    flushTimer = setTimeout(flushBlocked, 400);
   }
 }
 
@@ -82,7 +115,7 @@ function shouldBlockRequest(details) {
   const reqHost = extractHost(details.url);
   if (!reqHost) return false;
 
-  const pageUrl = details.documentUrl || details.originUrl || "";
+  const pageUrl = details.documentUrl || details.originUrl || details.initiator || "";
   const pageHost = extractHost(pageUrl);
   if (pageHost && hostMatchesSet(normalizeHost(pageHost), whitelist)) {
     return false;
@@ -109,26 +142,62 @@ function shouldBlockRequest(details) {
 
 browser.webRequest.onBeforeRequest.addListener(
   (details) => {
-    if (shouldBlockRequest(details)) {
-      reportBlocked();
-      return { cancel: true };
+    try {
+      if (shouldBlockRequest(details)) {
+        reportBlocked();
+        return { cancel: true };
+      }
+    } catch (e) {
+      sendDebug(`req err: ${e && e.message ? e.message : e}`);
     }
     return {};
   },
   {
     urls: ["http://*/*", "https://*/*"],
-    types: ["script", "xmlhttprequest", "image", "sub_frame", "beacon", "ping", "object", "media", "other"]
+    types: ["script", "stylesheet", "xmlhttprequest", "image", "sub_frame", "beacon", "ping", "object", "media", "other"]
   },
   ["blocking"]
 );
 
+function waitForConfig() {
+  if (configLoaded) return Promise.resolve();
+  return new Promise((resolve) => {
+    let done = false;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      resolve();
+    };
+    configWaiters.push(finish);
+    setTimeout(finish, 1500);
+  });
+}
+
+function buildCosmeticResponse(rawHost) {
+  const host = normalizeHost(rawHost || "");
+  if (!enabled || (host && hostMatchesSet(host, whitelist))) {
+    return { css: "" };
+  }
+  let css = cosmeticCss;
+  let cur = host;
+  while (cur) {
+    const extra = domainCosmetic.get(cur);
+    if (extra) css += extra;
+    const dot = cur.indexOf(".");
+    if (dot === -1) break;
+    cur = cur.slice(dot + 1);
+  }
+  return { css };
+}
+
 browser.runtime.onMessage.addListener((msg) => {
-  if (msg && msg.type === "get_cosmetic") {
-    const host = normalizeHost(msg.host || "");
-    if (!enabled || !cosmeticCss || (host && hostMatchesSet(host, whitelist))) {
-      return Promise.resolve({ css: "" });
-    }
-    return Promise.resolve({ css: cosmeticCss });
+  if (!msg) return undefined;
+  if (msg.type === "debug" && msg.msg) {
+    sendDebug(`cs: ${msg.msg}`);
+    return undefined;
+  }
+  if (msg.type === "get_cosmetic") {
+    return waitForConfig().then(() => buildCosmeticResponse(msg.host));
   }
   return undefined;
 });

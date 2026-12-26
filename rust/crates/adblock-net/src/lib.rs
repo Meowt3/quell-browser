@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use url::Url;
 
 const DEFAULT_RULES: &str = include_str!("default_rules.txt");
@@ -18,6 +18,7 @@ pub struct ShieldExport {
     pub allow_domains: Vec<String>,
     pub url_patterns: Vec<String>,
     pub cosmetic_css: String,
+    pub domain_cosmetic: BTreeMap<String, String>,
     pub whitelist: Vec<String>,
 }
 
@@ -29,6 +30,7 @@ pub struct AdblockEngine {
     allow_domains: HashSet<String>,
     url_patterns: Vec<String>,
     cosmetic_selectors: Vec<String>,
+    domain_cosmetic: std::collections::HashMap<String, Vec<String>>,
 }
 
 impl Default for AdblockEngine {
@@ -48,6 +50,8 @@ impl AdblockEngine {
         let mut allow_domains = HashSet::new();
         let mut url_patterns = Vec::new();
         let mut cosmetic_selectors = Vec::new();
+        let mut domain_cosmetic: std::collections::HashMap<String, Vec<String>> =
+            std::collections::HashMap::new();
 
         for text in lists {
             for raw_line in text.lines() {
@@ -55,11 +59,25 @@ impl AdblockEngine {
                 if line.is_empty() || line.starts_with('!') || line.starts_with('[') {
                     continue;
                 }
-                // Cosmetic hiding rule: ##selector
-                if let Some(sel) = line.strip_prefix("##") {
-                    let s = sel.trim();
-                    if !s.is_empty() && !s.contains('{') && !s.contains('}') {
+                // Cosmetic hiding rule: ##selector or domain1,domain2##selector
+                if let Some((host_part, sel_part)) = line.split_once("##") {
+                    let s = sel_part.trim();
+                    if s.is_empty() || s.contains('{') || s.contains('}') {
+                        continue;
+                    }
+                    let hp = host_part.trim();
+                    if hp.is_empty() {
                         cosmetic_selectors.push(s.to_string());
+                    } else if !hp.starts_with("@@") && !hp.contains('#') && !hp.contains(' ') {
+                        for d in hp.split(',') {
+                            let dom = d.trim().trim_start_matches("www.").to_ascii_lowercase();
+                            if dom.contains('.') && !dom.starts_with('~') {
+                                domain_cosmetic
+                                    .entry(dom)
+                                    .or_default()
+                                    .push(s.to_string());
+                            }
+                        }
                     }
                     continue;
                 }
@@ -70,8 +88,18 @@ impl AdblockEngine {
                     }
                     continue;
                 }
-                // Blocking domain rule: ||domain^ or ||domain^$third-party
+                // Blocking rule: ||domain^, ||domain^$third-party, or path-scoped ||host/path
                 if let Some(rest) = line.strip_prefix("||") {
+                    if let Some(slash_idx) = rest.find('/') {
+                        let sep_idx = rest.find(['^', '$']).unwrap_or(rest.len());
+                        if slash_idx < sep_idx {
+                            let path_rule = rest[..sep_idx].trim().trim_end_matches('^').to_ascii_lowercase();
+                            if path_rule.len() >= 6 {
+                                url_patterns.push(path_rule);
+                            }
+                            continue;
+                        }
+                    }
                     let third_party = rest.contains("$third-party");
                     if let Some(domain) = parse_abp_domain(rest) {
                         if third_party {
@@ -95,14 +123,17 @@ impl AdblockEngine {
             allow_domains,
             url_patterns,
             cosmetic_selectors,
+            domain_cosmetic,
         }
     }
 
     pub fn rule_count(&self) -> usize {
+        let domain_cosmetic_count: usize = self.domain_cosmetic.values().map(Vec::len).sum();
         self.domains.len()
             + self.third_party_domains.len()
             + self.url_patterns.len()
             + self.cosmetic_selectors.len()
+            + domain_cosmetic_count
     }
 
     /// Checks whether `request_url` loaded from `page_url` should be blocked.
@@ -216,6 +247,20 @@ impl AdblockEngine {
         allow_domains.sort();
         let mut whitelist: Vec<String> = whitelisted_sites.iter().cloned().collect();
         whitelist.sort();
+        let domain_cosmetic: BTreeMap<String, String> = self
+            .domain_cosmetic
+            .iter()
+            .filter(|(_, sels)| !sels.is_empty())
+            .map(|(dom, sels)| {
+                (
+                    dom.clone(),
+                    format!(
+                        "{}{{display:none !important;visibility:hidden !important;}}",
+                        sels.join(",")
+                    ),
+                )
+            })
+            .collect();
 
         ShieldExport {
             enabled,
@@ -224,6 +269,7 @@ impl AdblockEngine {
             allow_domains,
             url_patterns: self.url_patterns.clone(),
             cosmetic_css: self.cosmetic_css(),
+            domain_cosmetic,
             whitelist,
         }
     }
@@ -253,25 +299,24 @@ fn find_matching_domain<'a>(host: &'a str, set: &HashSet<String>) -> Option<&'a 
     }
 }
 
-/// Simple eTLD+1 approximation (handles common two-part public suffixes like .co.uk, .com.ru).
+/// Zero-allocation eTLD+1 approximation (handles common two-part public suffixes like .co.uk, .com.ru).
 fn registrable_domain(host: &str) -> &str {
-    let parts: Vec<&str> = host.split('.').collect();
-    if parts.len() <= 2 {
+    let mut parts = host.rsplit('.');
+    let Some(last1) = parts.next() else {
         return host;
-    }
-    let last2 = parts[parts.len() - 2];
-    let last1 = parts[parts.len() - 1];
-    let take = if last1.len() == 2 && matches!(last2, "co" | "com" | "org" | "net" | "gov" | "ac") {
-        3
-    } else {
-        2
     };
-    let drop_prefix = parts.len().saturating_sub(take);
-    let mut byte_offset = 0;
-    for p in parts.iter().take(drop_prefix) {
-        byte_offset += p.len() + 1;
-    }
-    &host[byte_offset..]
+    let Some(last2) = parts.next() else {
+        return host;
+    };
+    let Some(last3) = parts.next() else {
+        return host;
+    };
+    let keep_len = if last1.len() == 2 && matches!(last2, "co" | "com" | "org" | "net" | "gov" | "ac") {
+        last3.len() + 1 + last2.len() + 1 + last1.len()
+    } else {
+        last2.len() + 1 + last1.len()
+    };
+    &host[host.len() - keep_len..]
 }
 
 fn same_site(a: &str, b: &str) -> bool {
@@ -369,6 +414,39 @@ mod tests {
             )
             .blocked);
         assert!(engine.cosmetic_css().contains(".ad-box"));
+    }
+
+    #[test]
+    fn path_scoped_abp_rule_does_not_block_entire_domain() {
+        let engine = AdblockEngine::from_filter_lists(&["||yandex.ru/ads/^\n||yastatic.net/pcode/"]);
+        let empty = HashSet::new();
+        assert!(engine
+            .check("https://yandex.ru/ads/system/context.js", Some("https://habr.com/"), &empty)
+            .blocked);
+        assert!(!engine
+            .check("https://yandex.ru/search/?text=rust", Some("https://yandex.ru/"), &empty)
+            .blocked);
+        assert!(engine
+            .check("https://yastatic.net/pcode/adfox/loader.js", Some("https://lenta.ru/"), &empty)
+            .blocked);
+        assert!(!engine
+            .check("https://yastatic.net/s3/static/app.js", Some("https://yandex.ru/"), &empty)
+            .blocked);
+    }
+
+    #[test]
+    fn exports_domain_scoped_cosmetic_css_cleanly() {
+        let engine = AdblockEngine::from_filter_lists(&[
+            "habr.com##.header-banner-wrapper\nhabr.com##.my-feed-filter__banner",
+        ]);
+        let export = engine.export_for_extension(true, &HashSet::new());
+        assert_eq!(export.domain_cosmetic.len(), 1);
+        let css = export
+            .domain_cosmetic
+            .get("habr.com")
+            .expect("habr.com domain cosmetic entry");
+        assert!(css.contains(".header-banner-wrapper"));
+        assert!(css.contains(".my-feed-filter__banner"));
     }
 
     #[test]
