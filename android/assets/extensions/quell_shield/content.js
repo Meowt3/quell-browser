@@ -7,14 +7,6 @@
     .then((res) => {
       if (!res || !res.css) return;
       try {
-        if ("adoptedStyleSheets" in document && typeof CSSStyleSheet === "function") {
-          const sheet = new CSSStyleSheet();
-          sheet.replaceSync(res.css);
-          document.adoptedStyleSheets = [...document.adoptedStyleSheets, sheet];
-          return;
-        }
-      } catch (_) {}
-      try {
         const style = document.createElement("style");
         style.setAttribute("data-quell-shield", "1");
         style.textContent = res.css;

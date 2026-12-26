@@ -8,8 +8,8 @@
 
     <color name="quell_chrome_translucent">#B31B1C20</color>
     <color name="quell_chrome_btn">#9E1B1C20</color>
-    <color name="quell_sheet_translucent">#DB141518</color>
-    <color name="quell_card_translucent">#CC22242A</color>
+    <color name="quell_sheet_translucent">#FA111317</color>
+    <color name="quell_card_translucent">#F21E2026</color>
     <color name="quell_card_inner">#FF131418</color>
 
     <color name="quell_text">#FFEEF0F4</color>

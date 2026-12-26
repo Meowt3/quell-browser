@@ -137,10 +137,12 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
                     Toast.LENGTH_SHORT
                 ).show()
             }
-            override fun currentHost(): String? = activeTab?.url?.let { displayHost(it) }
+            override fun currentHost(): String? = activeTab?.url?.let { extractCleanHost(it) }
             override fun activeSessionCount(): Int = geckoHost.activeSessionCount()
             override fun totalTabCount(): Int = core.listTabs(true).size
             override fun currentPreset(): String = currentPreset
+            override fun isCoreOpen(): Boolean = !isDestroyedFlag && core.isOpen()
+            override fun onVisibilityChanged(anyVisible: Boolean) = syncChromeVisibility()
         })
 
         wireControls()
@@ -210,6 +212,7 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
     override fun onDestroy() {
         isDestroyedFlag = true
         flushShieldCounter()
+        geckoHost.detachCallbacks()
         geckoHost.detachView()
         geckoHost.closeAllSessions()
         core.close()
@@ -475,10 +478,32 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
         popup.show()
     }
 
+    private fun syncChromeVisibility() {
+        val overlayOpen = searchOverlay.visibility == View.VISIBLE ||
+            tabsOverlay?.visibility == View.VISIBLE ||
+            (::overlays.isInitialized && overlays.isAnyVisible())
+        when {
+            isFullScreen -> {
+                topBar.visibility = View.GONE
+                bottomDock.visibility = View.GONE
+                pageProgress.visibility = View.GONE
+            }
+            overlayOpen -> {
+                topBar.visibility = View.INVISIBLE
+                bottomDock.visibility = View.INVISIBLE
+            }
+            else -> {
+                topBar.visibility = View.VISIBLE
+                bottomDock.visibility = View.VISIBLE
+            }
+        }
+    }
+
     private fun openSearchOverlay() {
         closeTabsOverlay()
         overlays.closeAll()
         searchOverlay.visibility = View.VISIBLE
+        syncChromeVisibility()
         val currentUrl = activeTab?.url.orEmpty()
         searchInput.setText(currentUrl)
         searchInput.setSelection(currentUrl.length)
@@ -494,6 +519,7 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
         val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
         imm?.hideSoftInputFromWindow(searchInput.windowToken, 0)
         searchOverlay.visibility = View.GONE
+        syncChromeVisibility()
     }
 
     /**
@@ -524,9 +550,9 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
         }
 
         val bg = GradientDrawable().apply {
-            setColor(Color.parseColor("#CC22242A"))
+            setColor(Color.parseColor("#F21E2026"))
             cornerRadii = radii
-            setStroke(dp(1), Color.parseColor("#18FFFFFF"))
+            setStroke(dp(1), Color.parseColor("#24FFFFFF"))
         }
 
         val row = LinearLayout(this).apply {
@@ -683,15 +709,17 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
         }
         refreshTabsOverlayList()
         tabsOverlay?.visibility = View.VISIBLE
+        syncChromeVisibility()
     }
 
     private fun closeTabsOverlay() {
         tabsOverlay?.visibility = View.GONE
+        syncChromeVisibility()
     }
 
     private fun buildTabsOverlay() {
         val overlay = FrameLayout(this).apply {
-            setBackgroundColor(Color.parseColor("#DB141518"))
+            setBackgroundColor(Color.parseColor("#FA111317"))
             isClickable = true
             isFocusable = true
             visibility = View.GONE
@@ -789,7 +817,7 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
                 gravity = Gravity.CENTER_VERTICAL
                 setPadding(dp(16), dp(10), dp(8), dp(10))
                 background = GradientDrawable().apply {
-                    setColor(Color.parseColor("#CC22242A"))
+                    setColor(Color.parseColor("#F21E2026"))
                     cornerRadius = dp(16).toFloat()
                     setStroke(
                         dp(if (isActive) 2 else 1),
@@ -919,15 +947,16 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
         }
     }
 
-    override fun onOpenNewTabRequest(url: String): Long {
-        if (isDestroyedFlag || !core.isOpen()) return activeTab?.id ?: -1L
-        val (newTab, effects) = core.createTab(false)
-        activeTab = newTab.copy(url = url)
+    override fun onOpenNewTabRequest(url: String, isPrivate: Boolean): Long {
+        if (isDestroyedFlag || !core.isOpen()) return -1L
+        val (newTab, effects) = core.createTab(isPrivate)
+        val createdTab = newTab.copy(url = url)
+        activeTab = createdTab
         geckoHost.applyEffects(effects, skipActivateTabId = newTab.id) { id -> findTabById(id) }
         runOnUiThread {
             if (isDestroyedFlag || !core.isOpen()) return@runOnUiThread
             ensureGeckoViewAttached()
-            renderActiveTab(activeTab!!, core.listTabs().size)
+            renderActiveTab(createdTab, core.listTabs(true).size)
         }
         return newTab.id
     }
@@ -936,11 +965,7 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
         runOnUiThread {
             if (isDestroyedFlag) return@runOnUiThread
             isFullScreen = fullScreen
-            topBar.visibility = if (fullScreen) View.GONE else View.VISIBLE
-            bottomDock.visibility = if (fullScreen) View.GONE else View.VISIBLE
-            if (fullScreen) {
-                pageProgress.visibility = View.GONE
-            }
+            syncChromeVisibility()
             applyChromeInsets()
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                 val controller = window.insetsController
@@ -1003,7 +1028,7 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
 
     override fun shouldBlockSubframe(tabId: Long, url: String, triggerUri: String?): Boolean {
         if (isDestroyedFlag || !core.isOpen()) return false
-        val pageUrl = triggerUri?.takeIf { it.isNotBlank() } ?: tabUrls[tabId] ?: activeTab?.url
+        val pageUrl = triggerUri?.takeIf { it.isNotBlank() } ?: tabUrls[tabId]
         val (blocked, total) = core.checkAdblock(url, pageUrl)
         if (blocked) {
             shieldTotalBlocked = total
@@ -1026,7 +1051,7 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
     override fun isProtectionEnabledForUrl(url: String?): Boolean {
         if (!shieldEnabled) return false
         if (url.isNullOrBlank()) return true
-        val host = displayHost(url).lowercase()
+        val host = extractCleanHost(url) ?: return true
         var cur = host
         while (cur.isNotEmpty()) {
             if (shieldWhitelist.contains(cur)) return false
@@ -1041,7 +1066,7 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
         val arr = exportJson.optJSONArray("whitelist") ?: return emptySet()
         val set = HashSet<String>(arr.length())
         for (i in 0 until arr.length()) {
-            val h = arr.optString(i).trim().lowercase().removePrefix("www.")
+            val h = arr.optString(i).trim().trimEnd('.').lowercase().removePrefix("www.")
             if (h.isNotEmpty()) set.add(h)
         }
         return set
@@ -1060,14 +1085,16 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
         return core.listTabs(true).firstOrNull { it.id == tabId }
     }
 
-    private fun displayHost(url: String): String {
+    private fun extractCleanHost(url: String): String? {
         return try {
-            val host = Uri.parse(url).host
-            if (!host.isNullOrBlank()) host.removePrefix("www.") else url
+            val host = Uri.parse(url).host?.trim()?.trimEnd('.')?.lowercase()
+            if (!host.isNullOrBlank()) host.removePrefix("www.") else null
         } catch (_: Exception) {
-            url
+            null
         }
     }
+
+    private fun displayHost(url: String): String = extractCleanHost(url) ?: url
 
     private fun dp(value: Int): Int =
         TypedValue.applyDimension(

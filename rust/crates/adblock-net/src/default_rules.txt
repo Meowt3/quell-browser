@@ -277,9 +277,6 @@
 /pcode/rtb/
 /metrika/tag.js
 /metrika/watch.js
-/gtm.js?id=
-/gtag/js?id=
-/fbevents.js
 /prebid.js
 /pbjs.min.js
 /gpt/pubads_impl

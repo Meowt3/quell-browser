@@ -165,10 +165,6 @@ pub fn generate_geckoview_config_yaml(preset: RamPreset, active_extensions: usiz
          \x20\x20extensions.formautofill.addresses.capture.enabled: false\n\
          \x20\x20devtools.console.stdout.chrome: false\n\
          \x20\x20browser.dom.window.dump.enabled: false\n\
-         \x20\x20browser.safebrowsing.features.trackingAnnotation.update: false\n\
-         \x20\x20browser.safebrowsing.features.trackingProtection.update: false\n\
-         \x20\x20browser.safebrowsing.features.fingerprinting.update: false\n\
-         \x20\x20browser.safebrowsing.features.cryptomining.update: false\n\
          \x20\x20browser.safebrowsing.features.harmfuladdon.update: false\n\
          \x20\x20toolkit.telemetry.enabled: false\n\
          \x20\x20datareporting.healthreport.uploadEnabled: false\n"

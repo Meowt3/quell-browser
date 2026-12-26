@@ -35,7 +35,7 @@ class GeckoHost(
         fun onProgressChange(tabId: Long, progress: Int)
         fun onNavigationStateChange(tabId: Long, canGoBack: Boolean, canGoForward: Boolean)
         fun onSessionStateChange(tabId: Long, serializedState: String, scrollY: Double)
-        fun onOpenNewTabRequest(url: String): Long
+        fun onOpenNewTabRequest(url: String, isPrivate: Boolean): Long
         fun onFullScreen(tabId: Long, fullScreen: Boolean)
         fun onContentProcessKilled(tabId: Long)
         fun onExternalScheme(uri: String): Boolean
@@ -46,16 +46,22 @@ class GeckoHost(
     }
 
     private val appContext = context.applicationContext
-    @Volatile
-    private var latestShieldConfig: JSONObject = initialShieldConfig
-    @Volatile
-    private var shieldPort: WebExtension.Port? = null
-    @Volatile
-    private var lastConfigPushedPort: WebExtension.Port? = null
 
     private val runtime: GeckoRuntime by lazy {
-        obtainRuntime(appContext, geckoConfigYaml).also { rt ->
-            installBuiltInShield(rt)
+        obtainRuntime(appContext, geckoConfigYaml)
+    }
+
+    init {
+        activeCallbacks = callbacks
+        latestShieldConfig = initialShieldConfig
+        if (sharedRuntime != null) {
+            pushShieldConfigToPort(shieldPort, initialShieldConfig)
+        }
+    }
+
+    fun detachCallbacks() {
+        if (activeCallbacks === callbacks) {
+            activeCallbacks = null
         }
     }
     private val sessions = HashMap<Long, GeckoSession>()
@@ -176,72 +182,6 @@ class GeckoHost(
         attachedTabId = -1L
     }
 
-    private fun installBuiltInShield(rt: GeckoRuntime) {
-        rt.webExtensionController
-            .ensureBuiltIn("resource://android/assets/extensions/quell_shield/", "quell-shield@quell.browser")
-            .accept(
-                { ext ->
-                    if (ext == null) {
-                        android.util.Log.e("QuellDiag", "ensureBuiltIn returned null extension")
-                        return@accept
-                    }
-                    android.util.Log.i("QuellDiag", "shield installed id=${ext.id} builtIn=${ext.isBuiltIn}")
-                    ext.setMessageDelegate(
-                        object : WebExtension.MessageDelegate {
-                            override fun onConnect(port: WebExtension.Port) {
-                                shieldPort = port
-                                android.util.Log.i("QuellDiag", "shield nativePort connected")
-                                port.setDelegate(object : WebExtension.PortDelegate {
-                                    override fun onPortMessage(message: Any, p: WebExtension.Port) {
-                                        val obj = message as? JSONObject ?: return
-                                        when (obj.optString("type")) {
-                                            "ready" -> {
-                                                if (lastConfigPushedPort !== p) {
-                                                    pushShieldConfigToPort(p, latestShieldConfig)
-                                                }
-                                            }
-                                            "debug" -> android.util.Log.i("QuellDiag", "ext: ${obj.optString("msg")}")
-                                            "blocked" -> {
-                                                val count = obj.optLong("count", 0L)
-                                                if (count > 0L) {
-                                                    callbacks.onShieldBlocked(count, "ext")
-                                                }
-                                            }
-                                        }
-                                    }
-
-                                    override fun onDisconnect(p: WebExtension.Port) {
-                                        if (shieldPort === p) {
-                                            shieldPort = null
-                                        }
-                                        if (lastConfigPushedPort === p) {
-                                            lastConfigPushedPort = null
-                                        }
-                                    }
-                                })
-                                pushShieldConfigToPort(port, latestShieldConfig)
-                            }
-                        },
-                        "quell_shield"
-                    )
-                },
-                { err ->
-                    android.util.Log.e("QuellDiag", "ensureBuiltIn failed: ${err?.message}", err)
-                }
-            )
-    }
-
-    private fun pushShieldConfigToPort(port: WebExtension.Port?, config: JSONObject) {
-        if (port == null) return
-        try {
-            val payload = JSONObject().put("type", "config").put("config", config)
-            port.postMessage(payload)
-            lastConfigPushedPort = port
-            android.util.Log.i("QuellDiag", "pushShieldConfig ok chars=${payload.toString().length}")
-        } catch (e: Exception) {
-            android.util.Log.e("QuellDiag", "pushShieldConfig failed: ${e.message}", e)
-        }
-    }
 
     private fun activateTab(tabId: Long, tab: TabRecord?) {
         attachedTabId = tabId
@@ -368,7 +308,10 @@ class GeckoHost(
             }
 
             override fun onNewSession(s: GeckoSession, uri: String): GeckoResult<GeckoSession> {
-                val newId = callbacks.onOpenNewTabRequest(uri)
+                val newId = callbacks.onOpenNewTabRequest(uri, isPrivate)
+                if (newId < 0L) {
+                    return GeckoResult.fromValue(null)
+                }
                 // GeckoView requires onNewSession to return an UNOPENED GeckoSession;
                 // GeckoView calls newSession.open(runtime, newSessionId) itself right after.
                 val newSession = getOrCreateSession(
@@ -434,20 +377,30 @@ class GeckoHost(
             }
 
             override fun onKill(s: GeckoSession) {
+                if (sessions[tabId] !== s) return
                 if (attachedTabId == tabId) {
                     geckoView?.releaseSession()
                     attachedTabId = -1L
                 }
                 sessions.remove(tabId)
+                canGoBackMap.remove(tabId)
+                canGoForwardMap.remove(tabId)
+                scrollYMap.remove(tabId)
+                callbacks.onAudioStateChanged(tabId, false)
                 callbacks.onContentProcessKilled(tabId)
             }
 
             override fun onCrash(s: GeckoSession) {
+                if (sessions[tabId] !== s) return
                 if (attachedTabId == tabId) {
                     geckoView?.releaseSession()
                     attachedTabId = -1L
                 }
                 sessions.remove(tabId)
+                canGoBackMap.remove(tabId)
+                canGoForwardMap.remove(tabId)
+                scrollYMap.remove(tabId)
+                callbacks.onAudioStateChanged(tabId, false)
                 callbacks.onContentProcessKilled(tabId)
             }
         }
@@ -522,10 +475,30 @@ class GeckoHost(
     companion object {
         @Volatile
         private var sharedRuntime: GeckoRuntime? = null
+        @Volatile
+        private var shieldInstalled: Boolean = false
+        @Volatile
+        private var shieldPort: WebExtension.Port? = null
+        @Volatile
+        private var lastConfigPushedPort: WebExtension.Port? = null
+        @Volatile
+        private var latestShieldConfig: JSONObject = JSONObject()
+        @Volatile
+        private var activeCallbacks: Callbacks? = null
 
         @Synchronized
-        private fun obtainRuntime(appContext: Context, geckoConfigYaml: String): GeckoRuntime {
-            sharedRuntime?.let { return it }
+        private fun obtainRuntime(
+            appContext: Context,
+            geckoConfigYaml: String
+        ): GeckoRuntime {
+            sharedRuntime?.let { rt ->
+                if (!shieldInstalled) {
+                    installBuiltInShield(rt)
+                } else {
+                    pushShieldConfigToPort(shieldPort, latestShieldConfig)
+                }
+                return rt
+            }
 
             val configFile = File(appContext.filesDir, "geckoview-config.yaml")
             configFile.writeText(geckoConfigYaml)
@@ -555,6 +528,77 @@ class GeckoHost(
 
             return GeckoRuntime.create(appContext, settings).also {
                 sharedRuntime = it
+                installBuiltInShield(it)
+            }
+        }
+
+        private fun installBuiltInShield(rt: GeckoRuntime) {
+            shieldInstalled = true
+            rt.webExtensionController
+                .ensureBuiltIn("resource://android/assets/extensions/quell_shield/", "quell-shield@quell.browser")
+                .accept(
+                    { ext ->
+                        if (ext == null) {
+                            shieldInstalled = false
+                            android.util.Log.e("QuellDiag", "ensureBuiltIn returned null extension")
+                            return@accept
+                        }
+                        android.util.Log.i("QuellDiag", "shield installed id=${ext.id} builtIn=${ext.isBuiltIn}")
+                        ext.setMessageDelegate(
+                            object : WebExtension.MessageDelegate {
+                                override fun onConnect(port: WebExtension.Port) {
+                                    shieldPort = port
+                                    android.util.Log.i("QuellDiag", "shield nativePort connected")
+                                    port.setDelegate(object : WebExtension.PortDelegate {
+                                        override fun onPortMessage(message: Any, p: WebExtension.Port) {
+                                            val obj = message as? JSONObject ?: return
+                                            when (obj.optString("type")) {
+                                                "ready" -> {
+                                                    if (lastConfigPushedPort !== p) {
+                                                        pushShieldConfigToPort(p, latestShieldConfig)
+                                                    }
+                                                }
+                                                "debug" -> android.util.Log.i("QuellDiag", "ext: ${obj.optString("msg")}")
+                                                "blocked" -> {
+                                                    val count = obj.optLong("count", 0L)
+                                                    if (count > 0L) {
+                                                        activeCallbacks?.onShieldBlocked(count, "ext")
+                                                    }
+                                                }
+                                            }
+                                        }
+
+                                        override fun onDisconnect(p: WebExtension.Port) {
+                                            if (shieldPort === p) {
+                                                shieldPort = null
+                                            }
+                                            if (lastConfigPushedPort === p) {
+                                                lastConfigPushedPort = null
+                                            }
+                                        }
+                                    })
+                                    pushShieldConfigToPort(port, latestShieldConfig)
+                                }
+                            },
+                            "quell_shield"
+                        )
+                    },
+                    { err ->
+                        shieldInstalled = false
+                        android.util.Log.e("QuellDiag", "ensureBuiltIn failed: ${err?.message}", err)
+                    }
+                )
+        }
+
+        private fun pushShieldConfigToPort(port: WebExtension.Port?, config: JSONObject) {
+            if (port == null) return
+            try {
+                val payload = JSONObject().put("type", "config").put("config", config)
+                port.postMessage(payload)
+                lastConfigPushedPort = port
+                android.util.Log.i("QuellDiag", "pushShieldConfig ok chars=${payload.toString().length}")
+            } catch (e: Exception) {
+                android.util.Log.e("QuellDiag", "pushShieldConfig failed: ${e.message}", e)
             }
         }
     }

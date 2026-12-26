@@ -6,6 +6,7 @@ let thirdPartyDomains = new Set();
 let allowDomains = new Set();
 let whitelist = new Set();
 let urlPatterns = [];
+let hostPathRules = [];
 let cosmeticCss = "";
 let domainCosmetic = new Map();
 let configLoaded = false;
@@ -14,6 +15,8 @@ let configWaiters = [];
 let pendingBlocked = 0;
 let flushTimer = null;
 let nativePort = null;
+let reconnectTimer = null;
+let reconnectDelayMs = 500;
 
 function sendDebug(msg) {
   if (!nativePort) return;
@@ -24,11 +27,11 @@ function sendDebug(msg) {
 
 function normalizeHost(raw) {
   if (!raw) return "";
-  return raw.toLowerCase().replace(/^www\./, "");
+  return raw.toLowerCase().replace(/\.+$/, "").replace(/^www\./, "");
 }
 
 function hostMatchesSet(host, set) {
-  let cur = host;
+  let cur = host.replace(/\.+$/, "");
   while (cur) {
     if (set.has(cur)) return true;
     const dot = cur.indexOf(".");
@@ -38,9 +41,20 @@ function hostMatchesSet(host, set) {
   return false;
 }
 
+function hostMatchesSuffix(host, ruleHost) {
+  const h = host.replace(/\.+$/, "");
+  return h === ruleHost || h.endsWith("." + ruleHost);
+}
+
+function isIpv4(host) {
+  return /^\d{1,3}(\.\d{1,3}){3}$/.test(host);
+}
+
 function registrableDomain(host) {
-  const parts = host.split(".");
-  if (parts.length <= 2) return host;
+  const clean = host.replace(/\.+$/, "");
+  if (isIpv4(clean)) return clean;
+  const parts = clean.split(".");
+  if (parts.length <= 2) return clean;
   const last1 = parts[parts.length - 1];
   const last2 = parts[parts.length - 2];
   const take =
@@ -68,6 +82,22 @@ function applyConfig(cfg) {
     allowDomains = new Set(Array.isArray(cfg.allow_domains) ? cfg.allow_domains : []);
     whitelist = new Set(Array.isArray(cfg.whitelist) ? cfg.whitelist.map(normalizeHost) : []);
     urlPatterns = Array.isArray(cfg.url_patterns) ? cfg.url_patterns : [];
+    hostPathRules = [];
+    if (Array.isArray(cfg.host_path_rules)) {
+      for (const raw of cfg.host_path_rules) {
+        if (typeof raw !== "string") continue;
+        const tpOnly = raw.startsWith("tp|");
+        const body = tpOnly ? raw.slice(3) : raw;
+        const slash = body.indexOf("/");
+        if (slash > 0) {
+          hostPathRules.push({
+            host: body.slice(0, slash).toLowerCase(),
+            path: body.slice(slash).toLowerCase(),
+            tpOnly
+          });
+        }
+      }
+    }
     cosmeticCss = typeof cfg.cosmetic_css === "string" ? cfg.cosmetic_css : "";
     domainCosmetic = new Map();
     if (cfg.domain_cosmetic && typeof cfg.domain_cosmetic === "object" && !Array.isArray(cfg.domain_cosmetic)) {
@@ -112,11 +142,17 @@ function reportBlocked() {
 function shouldBlockRequest(details) {
   if (!enabled) return false;
   if (details.type === "main_frame") return false;
-  const reqHost = extractHost(details.url);
+  let parsedUrl = null;
+  try {
+    parsedUrl = new URL(details.url);
+  } catch (_) {
+    return false;
+  }
+  const reqHost = parsedUrl.hostname.toLowerCase().replace(/\.+$/, "");
   if (!reqHost) return false;
 
   const pageUrl = details.documentUrl || details.originUrl || details.initiator || "";
-  const pageHost = extractHost(pageUrl);
+  const pageHost = extractHost(pageUrl).replace(/\.+$/, "");
   if (pageHost && hostMatchesSet(normalizeHost(pageHost), whitelist)) {
     return false;
   }
@@ -126,8 +162,15 @@ function shouldBlockRequest(details) {
   if (hostMatchesSet(reqHost, domains)) {
     return true;
   }
-  if (pageHost && registrableDomain(reqHost) !== registrableDomain(pageHost)) {
-    if (hostMatchesSet(reqHost, thirdPartyDomains)) {
+  const isThirdParty = Boolean(pageHost && registrableDomain(reqHost) !== registrableDomain(pageHost));
+  if (isThirdParty && hostMatchesSet(reqHost, thirdPartyDomains)) {
+    return true;
+  }
+  const pathAndQuery = (parsedUrl.pathname + parsedUrl.search).toLowerCase();
+  for (let i = 0; i < hostPathRules.length; i++) {
+    const rule = hostPathRules[i];
+    if (rule.tpOnly && !isThirdParty) continue;
+    if (hostMatchesSuffix(reqHost, rule.host) && pathAndQuery.startsWith(rule.path)) {
       return true;
     }
   }
@@ -202,16 +245,36 @@ browser.runtime.onMessage.addListener((msg) => {
   return undefined;
 });
 
+function scheduleReconnect() {
+  if (reconnectTimer) return;
+  const delay = reconnectDelayMs;
+  reconnectDelayMs = Math.min(reconnectDelayMs * 2, 2000);
+  reconnectTimer = setTimeout(() => {
+    reconnectTimer = null;
+    connectToApp();
+  }, delay);
+}
+
 function connectToApp() {
   try {
-    nativePort = browser.runtime.connectNative("quell_shield");
-    nativePort.onMessage.addListener((msg) => {
+    const port = browser.runtime.connectNative("quell_shield");
+    nativePort = port;
+    port.onMessage.addListener((msg) => {
       if (msg && msg.type === "config") {
+        reconnectDelayMs = 500;
         applyConfig(msg.config);
       }
     });
-    nativePort.postMessage({ type: "ready" });
-  } catch (_) {}
+    port.onDisconnect.addListener(() => {
+      if (nativePort === port) {
+        nativePort = null;
+        scheduleReconnect();
+      }
+    });
+    port.postMessage({ type: "ready" });
+  } catch (_) {
+    scheduleReconnect();
+  }
 }
 
 connectToApp();

@@ -17,6 +17,7 @@ pub struct ShieldExport {
     pub third_party_domains: Vec<String>,
     pub allow_domains: Vec<String>,
     pub url_patterns: Vec<String>,
+    pub host_path_rules: Vec<String>,
     pub cosmetic_css: String,
     pub domain_cosmetic: BTreeMap<String, String>,
     pub whitelist: Vec<String>,
@@ -29,6 +30,7 @@ pub struct AdblockEngine {
     third_party_domains: HashSet<String>,
     allow_domains: HashSet<String>,
     url_patterns: Vec<String>,
+    host_path_rules: Vec<(String, String, bool)>,
     cosmetic_selectors: Vec<String>,
     domain_cosmetic: std::collections::HashMap<String, Vec<String>>,
 }
@@ -49,6 +51,7 @@ impl AdblockEngine {
         let mut third_party_domains = HashSet::new();
         let mut allow_domains = HashSet::new();
         let mut url_patterns = Vec::new();
+        let mut host_path_rules: Vec<(String, String, bool)> = Vec::new();
         let mut cosmetic_selectors = Vec::new();
         let mut domain_cosmetic: std::collections::HashMap<String, Vec<String>> =
             std::collections::HashMap::new();
@@ -88,19 +91,27 @@ impl AdblockEngine {
                     }
                     continue;
                 }
-                // Blocking rule: ||domain^, ||domain^$third-party, or path-scoped ||host/path
+                // Blocking rule: ||domain^, ||domain^$third-party, or anchored ||host/path
                 if let Some(rest) = line.strip_prefix("||") {
+                    let third_party = rest.contains("$third-party");
                     if let Some(slash_idx) = rest.find('/') {
                         let sep_idx = rest.find(['^', '$']).unwrap_or(rest.len());
                         if slash_idx < sep_idx {
-                            let path_rule = rest[..sep_idx].trim().trim_end_matches('^').to_ascii_lowercase();
-                            if path_rule.len() >= 6 {
-                                url_patterns.push(path_rule);
+                            let host_part = rest[..slash_idx]
+                                .trim()
+                                .trim_start_matches('.')
+                                .trim_end_matches('.')
+                                .to_ascii_lowercase();
+                            let path_part = rest[slash_idx..sep_idx]
+                                .trim()
+                                .trim_end_matches('^')
+                                .to_ascii_lowercase();
+                            if host_part.contains('.') && !path_part.is_empty() {
+                                host_path_rules.push((host_part, path_part, third_party));
                             }
                             continue;
                         }
                     }
-                    let third_party = rest.contains("$third-party");
                     if let Some(domain) = parse_abp_domain(rest) {
                         if third_party {
                             third_party_domains.insert(domain);
@@ -122,6 +133,7 @@ impl AdblockEngine {
             third_party_domains,
             allow_domains,
             url_patterns,
+            host_path_rules,
             cosmetic_selectors,
             domain_cosmetic,
         }
@@ -132,6 +144,7 @@ impl AdblockEngine {
         self.domains.len()
             + self.third_party_domains.len()
             + self.url_patterns.len()
+            + self.host_path_rules.len()
             + self.cosmetic_selectors.len()
             + domain_cosmetic_count
     }
@@ -155,7 +168,10 @@ impl AdblockEngine {
                 rule: None,
             };
         }
-        let Some(req_host) = req.host_str().map(|h| h.to_ascii_lowercase()) else {
+        let Some(req_host) = req
+            .host_str()
+            .map(|h| h.trim_end_matches('.').to_ascii_lowercase())
+        else {
             return MatchOutcome {
                 blocked: false,
                 rule: None,
@@ -164,7 +180,7 @@ impl AdblockEngine {
 
         let page_host = page_url
             .and_then(|p| Url::parse(p).ok())
-            .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()));
+            .and_then(|u| u.host_str().map(|h| h.trim_end_matches('.').to_ascii_lowercase()));
 
         // Per-site user whitelist
         if let Some(ref ph) = page_host {
@@ -202,6 +218,24 @@ impl AdblockEngine {
                 return MatchOutcome {
                     blocked: true,
                     rule: Some(format!("||{matched}^$third-party")),
+                };
+            }
+        }
+
+        // Anchored ||host/path rules (prevents query-string and domain-suffix false positives)
+        let req_path_and_query = match req.query() {
+            Some(q) => format!("{}?{q}", req.path()).to_ascii_lowercase(),
+            None => req.path().to_ascii_lowercase(),
+        };
+        for (host, path, tp_only) in &self.host_path_rules {
+            if *tp_only && !is_third_party {
+                continue;
+            }
+            if host_matches_suffix(&req_host, host) && req_path_and_query.starts_with(path.as_str())
+            {
+                return MatchOutcome {
+                    blocked: true,
+                    rule: Some(format!("||{host}{path}")),
                 };
             }
         }
@@ -262,12 +296,25 @@ impl AdblockEngine {
             })
             .collect();
 
+        let host_path_rules: Vec<String> = self
+            .host_path_rules
+            .iter()
+            .map(|(h, p, tp)| {
+                if *tp {
+                    format!("tp|{h}{p}")
+                } else {
+                    format!("{h}{p}")
+                }
+            })
+            .collect();
+
         ShieldExport {
             enabled,
             domains,
             third_party_domains,
             allow_domains,
             url_patterns: self.url_patterns.clone(),
+            host_path_rules,
             cosmetic_css: self.cosmetic_css(),
             domain_cosmetic,
             whitelist,
@@ -277,11 +324,22 @@ impl AdblockEngine {
 
 fn parse_abp_domain(rest: &str) -> Option<String> {
     let end = rest.find(['^', '$', '/']).unwrap_or(rest.len());
-    let domain = rest[..end].trim().trim_start_matches('.').to_ascii_lowercase();
+    let domain = rest[..end]
+        .trim()
+        .trim_start_matches('.')
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
     if domain.is_empty() || !domain.contains('.') {
         return None;
     }
     Some(domain)
+}
+
+fn host_matches_suffix(host: &str, rule_host: &str) -> bool {
+    host == rule_host
+        || host
+            .strip_suffix(rule_host)
+            .is_some_and(|prefix| prefix.ends_with('.'))
 }
 
 fn host_in_set(host: &str, set: &HashSet<String>) -> bool {
@@ -289,7 +347,7 @@ fn host_in_set(host: &str, set: &HashSet<String>) -> bool {
 }
 
 fn find_matching_domain<'a>(host: &'a str, set: &HashSet<String>) -> Option<&'a str> {
-    let mut current = host;
+    let mut current = host.trim_end_matches('.');
     loop {
         if set.contains(current) {
             return Some(current);
@@ -299,24 +357,32 @@ fn find_matching_domain<'a>(host: &'a str, set: &HashSet<String>) -> Option<&'a 
     }
 }
 
+fn is_ipv4(host: &str) -> bool {
+    host.parse::<std::net::Ipv4Addr>().is_ok()
+}
+
 /// Zero-allocation eTLD+1 approximation (handles common two-part public suffixes like .co.uk, .com.ru).
 fn registrable_domain(host: &str) -> &str {
-    let mut parts = host.rsplit('.');
+    let trimmed = host.trim_end_matches('.');
+    if is_ipv4(trimmed) {
+        return trimmed;
+    }
+    let mut parts = trimmed.rsplit('.');
     let Some(last1) = parts.next() else {
-        return host;
+        return trimmed;
     };
     let Some(last2) = parts.next() else {
-        return host;
+        return trimmed;
     };
     let Some(last3) = parts.next() else {
-        return host;
+        return trimmed;
     };
     let keep_len = if last1.len() == 2 && matches!(last2, "co" | "com" | "org" | "net" | "gov" | "ac") {
         last3.len() + 1 + last2.len() + 1 + last1.len()
     } else {
         last2.len() + 1 + last1.len()
     };
-    &host[host.len() - keep_len..]
+    &trimmed[trimmed.len() - keep_len..]
 }
 
 fn same_site(a: &str, b: &str) -> bool {
@@ -432,6 +498,22 @@ mod tests {
         assert!(!engine
             .check("https://yastatic.net/s3/static/app.js", Some("https://yandex.ru/"), &empty)
             .blocked);
+        // Must NOT match query strings or suffix-spoofed domains
+        assert!(!engine
+            .check(
+                "https://example.org/login?next=https://yandex.ru/ads/foo",
+                Some("https://example.org/"),
+                &empty
+            )
+            .blocked);
+        assert!(!engine
+            .check("https://notyastatic.net/pcode/app.js", Some("https://example.org/"), &empty)
+            .blocked);
+        // Trailing dot and IPv4 edge cases
+        assert!(engine
+            .check("https://sub.yandex.ru./ads/banner.js", Some("https://habr.com/"), &empty)
+            .blocked);
+        assert!(!same_site("1.2.3.4", "5.6.3.4"));
     }
 
     #[test]

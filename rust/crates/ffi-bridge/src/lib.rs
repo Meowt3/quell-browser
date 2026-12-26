@@ -259,7 +259,7 @@ impl QuellCore {
                 if active_tab.url.is_some() {
                     self.live_tabs.insert(active_tab.id);
                 }
-                let tab_count = self.storage.list_tabs(false)?.len();
+                let tab_count = self.storage.list_tabs(true)?.len();
                 let theme = self.storage.get_theme()?;
                 let gecko_config_yaml = generate_geckoview_config_yaml(
                     self.preset,
@@ -332,7 +332,7 @@ impl QuellCore {
                         effects.push(EngineEffect::Deactivate { tab_id: prev_id });
                     }
                 }
-                let tab_count = self.storage.list_tabs(false)?.len();
+                let tab_count = self.storage.list_tabs(true)?.len();
                 Ok(ResponseData::TabChanged {
                     active_tab: Some(tab),
                     tab_count,
@@ -354,7 +354,7 @@ impl QuellCore {
                     Vec::new()
                 };
                 self.active_tab_id = Some(tab_id);
-                let tab_count = self.storage.list_tabs(false)?.len();
+                let tab_count = self.storage.list_tabs(true)?.len();
                 Ok(ResponseData::TabChanged {
                     active_tab: tab,
                     tab_count,
@@ -373,7 +373,7 @@ impl QuellCore {
                         self.live_tabs.insert(next.id);
                     }
                 }
-                let tab_count = self.storage.list_tabs(false)?.len();
+                let tab_count = self.storage.list_tabs(true)?.len();
                 Ok(ResponseData::TabChanged {
                     active_tab: next_active,
                     tab_count,
@@ -471,22 +471,28 @@ impl QuellCore {
                     "shield_enabled",
                     if self.shield_enabled { "true" } else { "false" },
                 )?;
-                let _ = self.storage.set_setting(
+                self.storage.set_setting(
                     "shield_total_blocked",
                     &self.shield_total_blocked.to_string(),
-                );
+                )?;
                 Ok(self.build_shield_state(None))
             }
             Command::ToggleShieldSite { host } => {
                 let clean = normalize_host(&host);
                 if !clean.is_empty() {
-                    if !self.shield_whitelist.remove(&clean) {
-                        self.shield_whitelist.insert(clean.clone());
+                    if let Some(matched) = matching_whitelist_entry(&clean, &self.shield_whitelist) {
+                        self.shield_whitelist.remove(&matched);
+                    } else {
+                        self.shield_whitelist.insert(clean);
                     }
                     let mut list: Vec<String> = self.shield_whitelist.iter().cloned().collect();
                     list.sort();
                     self.storage
                         .set_setting("shield_whitelist", &serde_json::to_string(&list)?)?;
+                    self.storage.set_setting(
+                        "shield_total_blocked",
+                        &self.shield_total_blocked.to_string(),
+                    )?;
                 }
                 Ok(self.build_shield_state(Some(&host)))
             }
@@ -511,7 +517,7 @@ impl QuellCore {
         let host_whitelisted = host
             .map(normalize_host)
             .filter(|h| !h.is_empty())
-            .map(|h| self.shield_whitelist.contains(&h))
+            .map(|h| matching_whitelist_entry(&h, &self.shield_whitelist).is_some())
             .unwrap_or(false);
         ResponseData::ShieldState {
             enabled: self.shield_enabled,
@@ -559,8 +565,21 @@ impl QuellCore {
 
 fn normalize_host(raw: &str) -> String {
     raw.trim()
-        .trim_start_matches("www.")
+        .trim_end_matches('.')
         .to_ascii_lowercase()
+        .trim_start_matches("www.")
+        .to_string()
+}
+
+fn matching_whitelist_entry(host: &str, whitelist: &HashSet<String>) -> Option<String> {
+    let mut cur = host.trim_end_matches('.');
+    loop {
+        if whitelist.contains(cur) {
+            return Some(cur.to_string());
+        }
+        let (_, rest) = cur.split_once('.')?;
+        cur = rest;
+    }
 }
 
 // =========================================================================
@@ -715,6 +734,16 @@ mod tests {
             r#"{"cmd":"check_adblock","url":"https://mc.yandex.ru/metrika/tag.js","page_url":"https://habr.com/ru/"}"#,
         ))?;
         assert_eq!(allow_after_wl["data"]["outcome"]["blocked"], false);
+
+        // Subdomain reflects parent whitelist and toggling subdomain clears parent rule cleanly
+        let sub_state: serde_json::Value = serde_json::from_str(&core.dispatch_json(
+            r#"{"cmd":"get_shield_state","host":"m.habr.com"}"#,
+        ))?;
+        assert_eq!(sub_state["data"]["host_whitelisted"], true);
+        let sub_toggle: serde_json::Value = serde_json::from_str(&core.dispatch_json(
+            r#"{"cmd":"toggle_shield_site","host":"m.habr.com"}"#,
+        ))?;
+        assert_eq!(sub_toggle["data"]["host_whitelisted"], false);
         Ok(())
     }
 }

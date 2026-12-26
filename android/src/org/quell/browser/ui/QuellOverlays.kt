@@ -18,7 +18,7 @@ import org.quell.browser.core.ShieldState
 /**
  * Translucent Panel Overlay (Bookmarks / History) and Shield & RAM Sheet,
  * matching Quell's approved Demo 5 design tokens (pure white #FFFFFF active pills,
- * #F0121418 backdrop, #EB1E2026 cards, zero demo data).
+ * #FA111317 backdrop, #F21E2026 cards, zero demo data).
  */
 class QuellOverlays(
     private val context: Context,
@@ -34,6 +34,8 @@ class QuellOverlays(
         fun activeSessionCount(): Int
         fun totalTabCount(): Int
         fun currentPreset(): String
+        fun isCoreOpen(): Boolean
+        fun onVisibilityChanged(anyVisible: Boolean)
     }
 
     private var panelOverlay: FrameLayout? = null
@@ -64,6 +66,7 @@ class QuellOverlays(
     fun closeAll() {
         panelOverlay?.visibility = View.GONE
         shieldOverlay?.visibility = View.GONE
+        callbacks.onVisibilityChanged(false)
     }
 
     // --- Bookmarks & History Panel ---
@@ -76,11 +79,12 @@ class QuellOverlays(
         showingHistory = startOnHistory
         refreshPanel()
         panelOverlay?.visibility = View.VISIBLE
+        callbacks.onVisibilityChanged(true)
     }
 
     private fun buildPanelOverlay() {
         val overlay = FrameLayout(context).apply {
-            setBackgroundColor(Color.parseColor("#F0121418"))
+            setBackgroundColor(Color.parseColor("#FA111317"))
             isClickable = true
             isFocusable = true
             visibility = View.GONE
@@ -123,8 +127,10 @@ class QuellOverlays(
                     .setTitle("Очистить историю?")
                     .setMessage("Все записи истории посещений будут удалены.")
                     .setPositiveButton("Очистить") { _, _ ->
-                        core.clearHistory()
-                        refreshPanel()
+                        if (callbacks.isCoreOpen()) {
+                            core.clearHistory()
+                            refreshPanel()
+                        }
                     }
                     .setNegativeButton("Отмена", null)
                     .show()
@@ -138,7 +144,10 @@ class QuellOverlays(
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 24f)
             gravity = Gravity.CENTER
             layoutParams = LinearLayout.LayoutParams(dp(44), dp(44))
-            setOnClickListener { overlay.visibility = View.GONE }
+            setOnClickListener {
+                overlay.visibility = View.GONE
+                callbacks.onVisibilityChanged(isAnyVisible())
+            }
         }
 
         header.addView(title)
@@ -150,7 +159,7 @@ class QuellOverlays(
         val switcher = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             background = GradientDrawable().apply {
-                setColor(Color.parseColor("#EB1E2026"))
+                setColor(Color.parseColor("#F21E2026"))
                 cornerRadius = dp(999).toFloat()
                 setStroke(dp(1), Color.parseColor("#24FFFFFF"))
             }
@@ -229,6 +238,7 @@ class QuellOverlays(
                         secondary = b.url,
                         onOpen = {
                             panelOverlay?.visibility = View.GONE
+                            callbacks.onVisibilityChanged(isAnyVisible())
                             callbacks.onOpenUrl(b.url)
                         },
                         onRemove = {
@@ -251,6 +261,7 @@ class QuellOverlays(
                         secondary = "${h.url} • ${h.visitCount}×",
                         onOpen = {
                             panelOverlay?.visibility = View.GONE
+                            callbacks.onVisibilityChanged(isAnyVisible())
                             callbacks.onOpenUrl(h.url)
                         },
                         onRemove = null
@@ -269,11 +280,12 @@ class QuellOverlays(
         }
         refreshShieldSheet()
         shieldOverlay?.visibility = View.VISIBLE
+        callbacks.onVisibilityChanged(true)
     }
 
     private fun buildShieldOverlay() {
         val overlay = FrameLayout(context).apply {
-            setBackgroundColor(Color.parseColor("#F0121418"))
+            setBackgroundColor(Color.parseColor("#FA111317"))
             isClickable = true
             isFocusable = true
             visibility = View.GONE
@@ -309,7 +321,10 @@ class QuellOverlays(
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 24f)
             gravity = Gravity.CENTER
             layoutParams = LinearLayout.LayoutParams(dp(44), dp(44))
-            setOnClickListener { overlay.visibility = View.GONE }
+            setOnClickListener {
+                overlay.visibility = View.GONE
+                callbacks.onVisibilityChanged(isAnyVisible())
+            }
         }
         header.addView(title)
         header.addView(closeBtn)
@@ -367,12 +382,18 @@ class QuellOverlays(
         // Per-site toggle
         if (!host.isNullOrBlank()) {
             val siteProtected = state.enabled && !state.hostWhitelisted
+            val subtitle = when {
+                !state.enabled -> "Глобальная защита отключена"
+                state.hostWhitelisted -> "Сайт в исключениях"
+                else -> "Реклама и трекеры блокируются"
+            }
             body.addView(
                 buildToggleCard(
                     title = "Защита для $host",
-                    subtitle = if (siteProtected) "Реклама и трекеры блокируются" else "Сайт в исключениях",
+                    subtitle = subtitle,
                     isActive = siteProtected,
                     onClick = {
+                        if (!state.enabled) return@buildToggleCard
                         val updated = core.toggleShieldSite(host)
                         callbacks.onShieldStateChanged(updated, reloadActivePage = true)
                         refreshShieldSheet()
@@ -535,7 +556,7 @@ class QuellOverlays(
     }
 
     private fun cardDrawable(highlighted: Boolean): GradientDrawable = GradientDrawable().apply {
-        setColor(Color.parseColor("#EB1E2026"))
+        setColor(Color.parseColor("#F21E2026"))
         cornerRadius = dp(16).toFloat()
         setStroke(dp(1), if (highlighted) Color.WHITE else Color.parseColor("#24FFFFFF"))
     }
