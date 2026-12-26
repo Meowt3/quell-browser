@@ -98,6 +98,10 @@ object FilterUpdater {
                         tmp.delete()
                     }
                     okPaths.add(target.absolutePath)
+                } else {
+                    tmp.delete()
+                    errors.add("$filename: empty response")
+                    if (target.isFile && target.length() > 0L) okPaths.add(target.absolutePath)
                 }
             } catch (e: Exception) {
                 tmp.delete()

@@ -160,8 +160,12 @@ data class ThemePalette(
                 }
                 if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
 
+                val maxSide = 4096
                 var sample = 1
-                while (bounds.outWidth / (sample * 2) >= targetW && bounds.outHeight / (sample * 2) >= targetH) {
+                while (
+                    (bounds.outWidth / (sample * 2) >= targetW && bounds.outHeight / (sample * 2) >= targetH) ||
+                    (bounds.outWidth / sample > maxSide || bounds.outHeight / sample > maxSide)
+                ) {
                     sample *= 2
                 }
                 val decodeOpts = BitmapFactory.Options().apply {
@@ -180,10 +184,14 @@ data class ThemePalette(
                     @Suppress("DEPRECATION")
                     Bitmap.CompressFormat.WEBP
                 }
-                FileOutputStream(tmpFile).use { fos ->
+                val ok = FileOutputStream(tmpFile).use { fos ->
                     decoded.compress(fmt, 82, fos)
                 }
                 decoded.recycle()
+                if (!ok || !tmpFile.exists() || tmpFile.length() == 0L) {
+                    tmpFile.delete()
+                    return null
+                }
                 if (outFile.exists()) outFile.delete()
                 if (!tmpFile.renameTo(outFile)) {
                     tmpFile.copyTo(outFile, overwrite = true)

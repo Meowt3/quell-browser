@@ -111,14 +111,21 @@ impl AdblockEngine {
                     }
                     continue;
                 }
-                // Exception domain rule: @@||domain^ (only bare exception rules)
+                // Exception domain rule: @@||domain^ (ONLY bare domain exception rules — never path/wildcard scoped!)
                 if let Some(rest) = line.strip_prefix("@@||") {
-                    if let Some((_, opts)) = rest.split_once('$') {
-                        if !opts.trim().is_empty() {
-                            continue;
+                    let body = match rest.split_once('$') {
+                        Some((b, opts)) => {
+                            if !opts.trim().is_empty() {
+                                continue;
+                            }
+                            b
                         }
+                        None => rest,
+                    };
+                    if body.contains('/') || body.contains('*') {
+                        continue;
                     }
-                    if let Some(domain) = parse_abp_domain(rest) {
+                    if let Some(domain) = parse_abp_domain(body) {
                         allow_domains.insert(domain);
                     }
                     continue;
@@ -153,8 +160,8 @@ impl AdblockEngine {
                             {
                                 host_path_rules.push((host_part, path_part, third_party));
                             }
-                            continue;
                         }
+                        continue;
                     }
                     if let Some(domain) = parse_abp_domain(body) {
                         if third_party {
@@ -486,6 +493,10 @@ fn is_safe_css_selector(sel: &str) -> bool {
         "+js(",
         "contains(",
         "##",
+        "/*",
+        "*/",
+        ";",
+        "\\",
     ];
     !bad.iter().any(|tok| lower.contains(tok))
 }
@@ -783,5 +794,40 @@ mod tests {
         assert!(css.contains(".real-ad-box"));
         assert!(!css.contains("has-text"));
         assert!(!css.contains(":style"));
+    }
+
+    #[test]
+    fn skips_path_scoped_exceptions_and_caret_slash_domain_blocks() {
+        let engine = AdblockEngine::from_filter_lists(&[
+            "||mc.yandex.ru^\n\
+             ||adservice.google.com^\n\
+             @@||yandex.ru/maps/\n\
+             @@||google.com/recaptcha/api.js\n\
+             ||cdn.example.org^/ads/banner.js\n\
+             example.net##.ok-box\n\
+             example.net##.bad/*unclosed\n\
+             example.net##.bad;color:red\n\
+             example.net##.bad\\escape\n",
+        ]);
+        let empty = HashSet::new();
+        // Path-scoped @@|| exceptions must NOT whitelist entire root domains
+        assert!(engine
+            .check("https://mc.yandex.ru/watch/1", Some("https://site.ru/"), &empty)
+            .blocked);
+        assert!(engine
+            .check("https://adservice.google.com/adsid/google/ui", Some("https://site.ru/"), &empty)
+            .blocked);
+        // ||domain^/path must NOT fall through to blocking the whole domain
+        assert!(!engine
+            .check("https://cdn.example.org/app.js", Some("https://site.org/"), &empty)
+            .blocked);
+        // CSS comments, semicolons, backslashes must be rejected
+        let export = engine.export_for_extension(true, &empty);
+        let css = export.domain_cosmetic.get("example.net").unwrap();
+        assert!(css.contains(".ok-box"));
+        assert!(!css.contains(".bad"));
+        assert!(!css.contains("color:red"));
+        assert!(!css.contains("/*"));
+        assert!(!css.contains('\\'));
     }
 }

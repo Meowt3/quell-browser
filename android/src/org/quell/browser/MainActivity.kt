@@ -109,6 +109,10 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
     private var findBar: LinearLayout? = null
     private var findInput: EditText? = null
     private var findCounter: TextView? = null
+    private var findPrevBtn: TextView? = null
+    private var findNextBtn: TextView? = null
+    private var findCloseBtn: TextView? = null
+    private var imeInsetPx: Int = 0
     private var cachedWallpaperPath: String? = null
     private var cachedWallpaperMtime: Long = -1L
     private var cachedWallpaperBitmap: android.graphics.Bitmap? = null
@@ -248,6 +252,7 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
     ) {
         val incoming = intent?.dataString
         if (!incoming.isNullOrBlank()) {
+            closeFindBar()
             if (searchOverlay.visibility == View.VISIBLE) closeSearchOverlay()
             if (tabsOverlay?.visibility == View.VISIBLE) closeTabsOverlay()
             if (overlays.isAnyVisible()) overlays.closeAll()
@@ -531,6 +536,14 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
             val mask = android.view.WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or
                 android.view.WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS
             ctrl.setSystemBarsAppearance(if (isLight) mask else 0, mask)
+        } else {
+            @Suppress("DEPRECATION")
+            var vis = window.decorView.systemUiVisibility
+            @Suppress("DEPRECATION")
+            val flags = View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR or View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR
+            vis = if (isLight) vis or flags else vis and flags.inv()
+            @Suppress("DEPRECATION")
+            window.decorView.systemUiVisibility = vis
         }
     }
 
@@ -570,11 +583,13 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
                 val sys = insets.getInsets(WindowInsets.Type.systemBars())
                 statusBarInsetPx = sys.top
                 navBarInsetPx = sys.bottom
+                imeInsetPx = insets.getInsets(WindowInsets.Type.ime()).bottom
             } else {
                 @Suppress("DEPRECATION")
                 statusBarInsetPx = insets.systemWindowInsetTop
                 @Suppress("DEPRECATION")
                 navBarInsetPx = insets.systemWindowInsetBottom
+                imeInsetPx = 0
             }
             applyChromeInsets()
             insets
@@ -617,14 +632,15 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
         bottomDock.layoutParams = dockLp
         geckoContainer.layoutParams = geckoLp
 
-        searchOverlay.setPadding(pad12, statusBarInsetPx + pad8, pad12, navBarInsetPx + pad8)
-        tabsContentCol?.setPadding(dp(16), statusBarInsetPx + dp(16), dp(16), navBarInsetPx + dp(16))
+        val overlayBottomPx = maxOf(navBarInsetPx, imeInsetPx)
+        searchOverlay.setPadding(pad12, statusBarInsetPx + pad8, pad12, overlayBottomPx + pad8)
+        tabsContentCol?.setPadding(dp(16), statusBarInsetPx + dp(16), dp(16), overlayBottomPx + dp(16))
         (findBar?.layoutParams as? FrameLayout.LayoutParams)?.let { flp ->
             flp.topMargin = statusBarInsetPx + dp(8)
             findBar?.layoutParams = flp
         }
-        if (::overlays.isInitialized) overlays.updateInsets(statusBarInsetPx, navBarInsetPx)
-        if (::appearance.isInitialized) appearance.updateInsets(statusBarInsetPx, navBarInsetPx)
+        if (::overlays.isInitialized) overlays.updateInsets(statusBarInsetPx, overlayBottomPx)
+        if (::appearance.isInitialized) appearance.updateInsets(statusBarInsetPx, overlayBottomPx)
     }
 
     private fun applyAndPersistTheme(next: ThemeConfig) {
@@ -695,6 +711,7 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
         }
 
         val iconTint = pal.textPrimary
+        (urlCapsule.getChildAt(1) as? ImageView)?.setColorFilter(pal.textMuted)
         btnModules.setColorFilter(iconTint)
         btnMenu.setColorFilter(iconTint)
         navPanel.setColorFilter(iconTint)
@@ -715,6 +732,7 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
             cornerRadius = dp(999).toFloat()
             setStroke(dp(1), pal.dividerStrong)
         }
+        (searchCapsule.getChildAt(0) as? ImageView)?.setColorFilter(pal.textMuted)
         searchInput.setTextColor(pal.textPrimary)
         searchInput.setHintTextColor(pal.textMuted)
         btnCloseSearch.setTextColor(pal.textMuted)
@@ -726,8 +744,13 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
         findInput?.setTextColor(pal.textPrimary)
         findInput?.setHintTextColor(pal.textMuted)
         findCounter?.setTextColor(pal.textMuted)
+        findPrevBtn?.setTextColor(pal.textPrimary)
+        findNextBtn?.setTextColor(pal.textPrimary)
+        findCloseBtn?.setTextColor(pal.textMuted)
 
-        // Keep Orbit Plume watermark visible only when no custom wallpaper is active
+        // Keep Orbit Plume watermark visible & readable across Dark/OLED/Light when no custom wallpaper is active
+        (defaultLogoGroup.getChildAt(0) as? ImageView)?.setColorFilter(pal.textPrimary)
+        (defaultLogoGroup.getChildAt(1) as? TextView)?.setTextColor(pal.textPrimary)
         defaultLogoGroup.alpha = if (wallpaperImage.visibility == View.VISIBLE) 0f else if (pal.isLight) 0.28f else 0.34f
         refreshSpeedDial()
     }
@@ -818,18 +841,21 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
         navBack.setOnClickListener { activeTab?.let { geckoHost.goBack(it.id) } }
         navForward.setOnClickListener { activeTab?.let { geckoHost.goForward(it.id) } }
         navPanel.setOnClickListener {
+            closeFindBar()
             closeSearchOverlay()
             closeTabsOverlay()
             appearance.close()
             overlays.openPanel(QuellOverlays.PanelTab.BOOKMARKS)
         }
         btnModules.setOnClickListener {
+            closeFindBar()
             closeSearchOverlay()
             closeTabsOverlay()
             appearance.close()
             overlays.openShieldSheet()
         }
         navTabs.setOnClickListener {
+            closeFindBar()
             closeSearchOverlay()
             overlays.closeAll()
             appearance.close()
@@ -863,6 +889,7 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
     }
 
     private fun openAppearanceSheet() {
+        closeFindBar()
         closeSearchOverlay()
         closeTabsOverlay()
         overlays.closeAll()
@@ -924,7 +951,7 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
                     true
                 }
                 11 -> { openAppearanceSheet(); true }
-                7 -> { overlays.openShieldSheet(); true }
+                7 -> { closeFindBar(); overlays.openShieldSheet(); true }
                 2 -> { tab?.let { geckoHost.reload(it.id) }; true }
                 3 -> {
                     val effects = core.onTrimMemory()
@@ -989,7 +1016,11 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
                                 findCounter?.text = ""
                             } else {
                                 geckoHost.findInPage(t.id, q) { cur, total ->
-                                    runOnUiThread { findCounter?.text = "$cur/$total" }
+                                    runOnUiThread {
+                                        if (findBar?.visibility == View.VISIBLE && activeTab?.id == t.id) {
+                                            findCounter?.text = "$cur/$total"
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -1011,7 +1042,11 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
                     val q = inp.text?.toString().orEmpty()
                     activeTab?.let { t ->
                         if (q.isNotEmpty()) geckoHost.findInPage(t.id, q, backwards = true) { cur, total ->
-                            runOnUiThread { counter.text = "$cur/$total" }
+                            runOnUiThread {
+                                if (findBar?.visibility == View.VISIBLE && activeTab?.id == t.id) {
+                                    counter.text = "$cur/$total"
+                                }
+                            }
                         }
                     }
                 }
@@ -1025,13 +1060,18 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
                     val q = inp.text?.toString().orEmpty()
                     activeTab?.let { t ->
                         if (q.isNotEmpty()) geckoHost.findInPage(t.id, q, backwards = false) { cur, total ->
-                            runOnUiThread { counter.text = "$cur/$total" }
+                            runOnUiThread {
+                                if (findBar?.visibility == View.VISIBLE && activeTab?.id == t.id) {
+                                    counter.text = "$cur/$total"
+                                }
+                            }
                         }
                     }
                 }
             }
             val close = TextView(this).apply {
                 text = "×"
+                contentDescription = "Закрыть поиск на странице"
                 setTextColor(pal.textMuted)
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 22f)
                 setPadding(dp(10), dp(4), dp(8), dp(4))
@@ -1057,6 +1097,9 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
             findBar = bar
             findInput = inp
             findCounter = counter
+            findPrevBtn = prev
+            findNextBtn = next
+            findCloseBtn = close
         }
         val isPriv = activeTab?.isPrivate == true
         findInput?.imeOptions = if (isPriv && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -1065,8 +1108,10 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
             EditorInfo.IME_ACTION_SEARCH
         }
         findBar?.visibility = View.VISIBLE
+        syncChromeVisibility()
         findInput?.requestFocus()
         val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+        imm?.restartInput(findInput)
         imm?.showSoftInput(findInput, InputMethodManager.SHOW_IMPLICIT)
     }
 
@@ -1079,6 +1124,7 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
         activeTab?.let { geckoHost.clearFind(it.id) }
         findCounter?.text = ""
         findBar?.visibility = View.GONE
+        syncChromeVisibility()
     }
 
     private fun syncChromeVisibility() {
@@ -1086,6 +1132,8 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
             tabsOverlay?.visibility == View.VISIBLE ||
             (::overlays.isInitialized && overlays.isAnyVisible()) ||
             (::appearance.isInitialized && appearance.isVisible())
+        val findCoversTop = findBar?.visibility == View.VISIBLE &&
+            themeConfig.barPosition != "bottom"
         when {
             isFullScreen -> {
                 topBar.visibility = View.GONE
@@ -1096,6 +1144,10 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
                 topBar.visibility = View.INVISIBLE
                 bottomDock.visibility = View.INVISIBLE
             }
+            findCoversTop -> {
+                topBar.visibility = View.INVISIBLE
+                bottomDock.visibility = View.VISIBLE
+            }
             else -> {
                 topBar.visibility = View.VISIBLE
                 bottomDock.visibility = View.VISIBLE
@@ -1104,6 +1156,7 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
     }
 
     private fun openSearchOverlay() {
+        closeFindBar()
         closeTabsOverlay()
         overlays.closeAll()
         appearance.close()
@@ -1124,6 +1177,7 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
         searchInput.requestFocus()
         refreshSuggestions(currentUrl)
         val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+        imm?.restartInput(searchInput)
         imm?.showSoftInput(searchInput, InputMethodManager.SHOW_IMPLICIT)
         searchOverlay.post { geckoHost.warmUp() }
     }
@@ -1235,6 +1289,7 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
     }
 
     private fun createAndSwitchNewTab(isPrivate: Boolean = false) {
+        closeFindBar()
         val (newTab, effects) = core.createTab(isPrivate)
         activeTab = newTab
         geckoHost.applyEffects(effects) { id -> findTabById(id) }
@@ -1242,6 +1297,7 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
     }
 
     private fun selectTabById(tabId: Long) {
+        closeFindBar()
         val (selected, effects) = core.selectTab(tabId)
         if (selected != null) {
             activeTab = selected
@@ -1254,6 +1310,7 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
     }
 
     private fun closeTabById(tabId: Long) {
+        if (activeTab?.id == tabId) closeFindBar()
         tabTitles.remove(tabId)
         tabUrls.remove(tabId)
         tabAudioPlaying.remove(tabId)
@@ -1305,6 +1362,7 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
     // --- Tabs Switcher (Обычные / Приватные / Закрытые; List 0 MB / Cards 2x2) ---
 
     private fun openTabsOverlay() {
+        closeFindBar()
         if (tabsOverlay == null) buildTabsOverlay()
         tabsCategory = if (activeTab?.isPrivate == true) TabsCategory.PRIVATE else TabsCategory.NORMAL
         refreshTabsOverlayList()
@@ -1932,7 +1990,11 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
                     }
                 }
                 .setNegativeButton("Отмена", null)
-                .show()
+                .create()
+            if (isPrivate || activeTab?.isPrivate == true) {
+                dlg.window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+            }
+            dlg.show()
             activeDialogs.removeAll { !it.isShowing }
             activeDialogs.add(dlg)
         }
@@ -1940,7 +2002,7 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
 
     private fun sanitizeFilename(raw: String): String {
         val cleaned = raw
-            .replace(Regex("[\\r\\n\\t\\u0000-\\u001F\\u202A-\\u202E/\\\\:*?\"<>|]"), "_")
+            .replace(Regex("[\\r\\n\\t\\u0000-\\u001F\\u202A-\\u202E\\u2066-\\u2069/\\\\:*?\"<>|]"), "_")
             .replace("..", "_")
             .trim()
             .trimStart('.')
@@ -1963,7 +2025,11 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
                 .setPositiveButton("Разрешить") { _, _ -> onDecision(true) }
                 .setNegativeButton("Запретить") { _, _ -> onDecision(false) }
                 .setOnCancelListener { onDecision(false) }
-                .show()
+                .create()
+            if (activeTab?.isPrivate == true) {
+                dlg.window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+            }
+            dlg.show()
             activeDialogs.removeAll { !it.isShowing }
             activeDialogs.add(dlg)
         }
