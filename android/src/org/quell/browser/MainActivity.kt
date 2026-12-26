@@ -143,6 +143,7 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
     private val tabAudioPlaying = HashMap<Long, Boolean>()
     private val lastRecoveryMs = HashMap<Long, Long>()
     private var pendingPermCallback: ((Boolean) -> Unit)? = null
+    @Volatile
     private var isDestroyedFlag: Boolean = false
     private var isFullScreen: Boolean = false
     private var statusBarInsetPx: Int = 0
@@ -193,8 +194,8 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
                 geckoHost.updateShieldConfig(state.exportJson)
                 activeTab?.let { tab ->
                     geckoHost.setTrackingProtection(tab.id, isProtectionEnabledForUrl(tab.url))
-                    if (reloadActivePage && !tab.url.isNullOrBlank()) {
-                        geckoHost.reload(tab.id)
+                    if (reloadActivePage && (!tab.url.isNullOrBlank() || !tab.sessionState.isNullOrBlank())) {
+                        reloadOrRestoreTab(tab)
                     }
                 }
             }
@@ -212,7 +213,7 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
                     Toast.LENGTH_SHORT
                 ).show()
             }
-            override fun onUpdateFilterLists(onComplete: (String) -> Unit) = updateFilterSubscriptions(onComplete)
+            override fun onUpdateFilterLists() = updateFilterSubscriptions()
             override fun onClearAllBrowserData() = performClearAllData()
             override fun onOpenAppearance() = openAppearanceSheet()
             override fun onBookmarksChanged() = refreshSpeedDial()
@@ -260,6 +261,7 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
             appearance.close()
             if (isFullScreen) {
                 activeTab?.let { geckoHost.exitFullScreen(it.id) }
+                resetFullScreenIfNeeded()
             }
             val openNew = intent.getBooleanExtra("org.quell.browser.OPEN_NEW_TAB", false) ||
                 activeTab?.isPrivate == true
@@ -299,34 +301,38 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
         }
     }
 
-    private fun updateFilterSubscriptions(onComplete: (String) -> Unit) {
+    private fun updateFilterSubscriptions() {
+        val actRef = java.lang.ref.WeakReference(this)
+        val appCtx = applicationContext
         bgExecutor.execute {
-            val (paths, err) = FilterUpdater.fetchAll(applicationContext)
-            val state = if (paths.isNotEmpty() && !isDestroyedFlag && core.isOpen()) {
+            val (paths, err) = FilterUpdater.fetchAll(appCtx)
+            val act = actRef.get() ?: return@execute
+            val state = if (paths.isNotEmpty() && !act.isDestroyedFlag && act.core.isOpen()) {
                 try {
-                    core.reloadFilterLists(paths)
+                    act.core.reloadFilterLists(paths)
                 } catch (_: Exception) {
                     null
                 }
             } else {
                 null
             }
-            runOnUiThread {
-                if (isDestroyedFlag || !core.isOpen()) return@runOnUiThread
+            act.runOnUiThread {
+                if (act.isDestroyedFlag || !act.core.isOpen()) return@runOnUiThread
                 if (state != null) {
-                    shieldWhitelist = parseWhitelist(state.exportJson)
-                    geckoHost.updateShieldConfig(state.exportJson)
+                    act.shieldWhitelist = act.parseWhitelist(state.exportJson)
+                    act.geckoHost.updateShieldConfig(state.exportJson)
                     val msg = if (err == null) {
                         "Фильтры обновлены: ${state.ruleCount} правил"
                     } else {
                         "Частично обновлено (${state.ruleCount}): $err"
                     }
-                    Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
-                    onComplete(msg)
+                    Toast.makeText(act, msg, Toast.LENGTH_LONG).show()
                 } else {
                     val msg = err ?: "Не удалось загрузить фильтры"
-                    Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
-                    onComplete(msg)
+                    Toast.makeText(act, msg, Toast.LENGTH_LONG).show()
+                }
+                if (act::overlays.isInitialized) {
+                    act.overlays.onFilterUpdateFinished()
                 }
             }
         }
@@ -857,7 +863,25 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
         }
         // Tapping empty dimmed area below suggestions closes search overlay
         searchOverlay.setOnClickListener { closeSearchOverlay() }
-        suggestionsScroll.setOnClickListener { closeSearchOverlay() }
+        val touchSlop = android.view.ViewConfiguration.get(this).scaledTouchSlop
+        var scrollDownX = 0f
+        var scrollDownY = 0f
+        suggestionsScroll.setOnTouchListener { _, ev ->
+            when (ev.actionMasked) {
+                android.view.MotionEvent.ACTION_DOWN -> {
+                    scrollDownX = ev.x
+                    scrollDownY = ev.y
+                }
+                android.view.MotionEvent.ACTION_UP -> {
+                    val dx = kotlin.math.abs(ev.x - scrollDownX)
+                    val dy = kotlin.math.abs(ev.y - scrollDownY)
+                    if (dx <= touchSlop && dy <= touchSlop && ev.y > suggestionsList.height) {
+                        closeSearchOverlay()
+                    }
+                }
+            }
+            false
+        }
 
         navBack.setOnClickListener { activeTab?.let { geckoHost.goBack(it.id) } }
         navForward.setOnClickListener { activeTab?.let { geckoHost.goForward(it.id) } }
@@ -973,7 +997,7 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
                 }
                 11 -> { openAppearanceSheet(); true }
                 7 -> { closeFindBar(); overlays.openShieldSheet(); true }
-                2 -> { tab?.let { geckoHost.reload(it.id) }; true }
+                2 -> { tab?.let { reloadOrRestoreTab(it) }; true }
                 3 -> {
                     val effects = core.onTrimMemory()
                     geckoHost.applyEffects(effects) { id -> findTabById(id) }
@@ -1302,7 +1326,7 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
             return
         }
         val targetUrl = result.url
-        val updatedTab = tab.copy(url = targetUrl, title = "")
+        val updatedTab = tab.copy(url = targetUrl, title = "", sessionState = null)
         activeTab = updatedTab
         tabTitles.remove(tab.id)
         tabUrls[tab.id] = targetUrl
@@ -1316,8 +1340,35 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
         android.util.Log.i("QuellDiag", "nav tabs=$totalTabs liveSessions=${geckoHost.activeSessionCount()} shieldBlocked=$shieldTotalBlocked private=${tab.isPrivate}")
     }
 
+    private fun reloadOrRestoreTab(tab: TabRecord) {
+        if (geckoHost.hasLiveSession(tab.id)) {
+            geckoHost.reload(tab.id)
+        } else if (!tab.url.isNullOrBlank() || !tab.sessionState.isNullOrBlank()) {
+            ensureGeckoViewAttached()
+            val (selected, effects) = core.selectTab(tab.id)
+            if (selected != null) activeTab = selected
+            val toApply = if (effects.any { it is EngineEffect.ActivateOrRestore && it.tabId == tab.id }) {
+                effects
+            } else {
+                effects + EngineEffect.ActivateOrRestore(tab.id)
+            }
+            geckoHost.applyEffects(toApply) { id -> findTabById(id) }
+        }
+    }
+
+    private fun resetFullScreenIfNeeded() {
+        if (!isFullScreen) return
+        isFullScreen = false
+        syncChromeVisibility()
+        applyChromeInsets()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            window.insetsController?.show(WindowInsets.Type.systemBars())
+        }
+    }
+
     private fun createAndSwitchNewTab(isPrivate: Boolean = false) {
         closeFindBar()
+        resetFullScreenIfNeeded()
         val (newTab, effects) = core.createTab(isPrivate)
         activeTab = newTab
         geckoHost.applyEffects(effects) { id -> findTabById(id) }
@@ -1326,6 +1377,7 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
 
     private fun selectTabById(tabId: Long) {
         closeFindBar()
+        resetFullScreenIfNeeded()
         val (selected, effects) = core.selectTab(tabId)
         if (selected != null) {
             activeTab = selected
@@ -1339,7 +1391,10 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
 
     private fun closeTabById(tabId: Long) {
         val wasActive = activeTab?.id == tabId
-        if (wasActive) closeFindBar()
+        if (wasActive) {
+            closeFindBar()
+            resetFullScreenIfNeeded()
+        }
         tabTitles.remove(tabId)
         tabUrls.remove(tabId)
         tabAudioPlaying.remove(tabId)
@@ -1605,6 +1660,7 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
                             tabTitles.keys.removeAll { it < 0L }
                             tabAudioPlaying.keys.removeAll { it < 0L }
                             lastRecoveryMs.keys.removeAll { it < 0L }
+                            geckoHost.clearPrivateDesktopModes()
                             geckoHost.applyEffects(effects) { id -> findTabById(id) }
                             if (next != null) {
                                 activeTab = next
@@ -1882,13 +1938,15 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
 
     override fun onOpenNewTabRequest(url: String, isPrivate: Boolean): Long {
         if (isDestroyedFlag || !core.isOpen()) return 0L
-        val (newTab, effects) = core.createTab(isPrivate, isPopup = true)
+        val (newTab, effects) = core.createTab(isPrivate, isPopup = true, initialUrl = url)
         val createdTab = newTab.copy(url = url)
         activeTab = createdTab
+        tabUrls[newTab.id] = url
         geckoHost.applyEffects(effects, skipActivateTabId = newTab.id) { id -> findTabById(id) }
         runOnUiThread {
             if (isDestroyedFlag || !core.isOpen()) return@runOnUiThread
             closeFindBar()
+            resetFullScreenIfNeeded()
             ensureGeckoViewAttached()
             renderActiveTab(createdTab, core.listTabs(true).size)
         }
@@ -1898,6 +1956,8 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
     override fun onFullScreen(tabId: Long, fullScreen: Boolean) {
         runOnUiThread {
             if (isDestroyedFlag) return@runOnUiThread
+            if (activeTab?.id != tabId) return@runOnUiThread
+            if (fullScreen) closeFindBar()
             isFullScreen = fullScreen
             syncChromeVisibility()
             applyChromeInsets()
@@ -1917,7 +1977,9 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
     override fun onContentProcessKilled(tabId: Long) {
         runOnUiThread {
             if (isDestroyedFlag || !core.isOpen()) return@runOnUiThread
+            core.markTabEvicted(tabId)
             if (activeTab?.id == tabId) {
+                resetFullScreenIfNeeded()
                 val now = android.os.SystemClock.elapsedRealtime()
                 val prev = lastRecoveryMs[tabId] ?: 0L
                 if (now - prev < 15_000L) {
@@ -1931,14 +1993,13 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
                 lastRecoveryMs[tabId] = now
                 val tab = findTabById(tabId)
                 if (tab != null && (!tab.url.isNullOrBlank() || !tab.sessionState.isNullOrBlank())) {
-                    ensureGeckoViewAttached()
-                    geckoHost.applyEffects(listOf(EngineEffect.ActivateOrRestore(tabId))) { id -> findTabById(id) }
+                    reloadOrRestoreTab(tab)
                 }
             }
         }
     }
 
-    override fun onExternalScheme(uri: String): Boolean {
+    override fun onExternalScheme(uri: String, isPrivate: Boolean): Boolean {
         val parsed = try { Uri.parse(uri) } catch (_: Exception) { return false }
         val scheme = parsed.scheme?.lowercase() ?: return false
         if (scheme !in setOf("mailto", "tel", "sms", "market", "geo")) return false
@@ -1953,7 +2014,7 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
                 Toast.makeText(this, "Нет приложения для $scheme:", Toast.LENGTH_SHORT).show()
             }
         }
-        if (activeTab?.isPrivate == true) {
+        if (isPrivate || activeTab?.isPrivate == true) {
             runOnUiThread {
                 if (isDestroyedFlag) return@runOnUiThread
                 val dlg = AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
@@ -1996,8 +2057,7 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
     override fun onShieldBlocked(count: Long, source: String) {
         runOnUiThread {
             if (isDestroyedFlag || !core.isOpen()) return@runOnUiThread
-            val updated = core.recordShieldBlocked(count)
-            shieldTotalBlocked = updated.totalBlocked
+            shieldTotalBlocked = core.recordShieldBlocked(count)
             shieldDirty = false
             android.util.Log.i("QuellDiag", "shield +$count ($source) total=$shieldTotalBlocked")
         }
@@ -2056,7 +2116,11 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
                             if (!isPrivate && core.isOpen()) {
                                 core.addDownload(url, filename, cleanMime, contentLength, "queued")
                             }
-                            Toast.makeText(this, "Загрузка: $filename", Toast.LENGTH_SHORT).show()
+                            Toast.makeText(
+                                this,
+                                if (isPrivate) "Загрузка запущена" else "Загрузка: $filename",
+                                Toast.LENGTH_SHORT
+                            ).show()
                         } catch (e: Exception) {
                             Toast.makeText(this, "Ошибка загрузки: ${e.message}", Toast.LENGTH_SHORT).show()
                         }
@@ -2106,7 +2170,7 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
                 .setMessage("Сайт $origin запрашивает доступ к: $permissionLabel.")
                 .setPositiveButton("Разрешить") { _, _ -> onDecision(true) }
                 .setNegativeButton("Запретить") { _, _ -> onDecision(false) }
-                .setOnCancelListener { onDecision(false) }
+                .setOnDismissListener { onDecision(false) }
                 .create()
             if (isPrivate || activeTab?.isPrivate == true) {
                 dlg.window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
@@ -2159,7 +2223,7 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
     private fun flushShieldCounter() {
         if (shieldDirty && ::core.isInitialized && core.isOpen()) {
             shieldDirty = false
-            shieldTotalBlocked = core.recordShieldBlocked(0L).totalBlocked
+            shieldTotalBlocked = core.recordShieldBlocked(0L)
         }
     }
 
@@ -2173,12 +2237,14 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
             ?: return false
         if (rawHost == "localhost" || rawHost.endsWith(".local")) return true
         val host = rawHost.removePrefix("[").removeSuffix("]")
+        if (host.isEmpty()) return false
         val isIpLiteral = host.all { it in '0'..'9' || it == '.' } ||
             (host.contains(':') && host.all { it in '0'..'9' || it in 'a'..'f' || it == ':' || it == '.' })
         if (!isIpLiteral) return false
         return try {
             val addr = java.net.InetAddress.getByName(host)
-            addr.isLoopbackAddress || addr.isSiteLocalAddress || addr.isLinkLocalAddress
+            val isIpv6Ula = addr.address.size == 16 && (addr.address[0].toInt() and 0xfe) == 0xfc
+            addr.isLoopbackAddress || addr.isSiteLocalAddress || addr.isLinkLocalAddress || isIpv6Ula
         } catch (_: Exception) {
             false
         }

@@ -40,7 +40,7 @@ class GeckoHost(
         fun onOpenNewTabRequest(url: String, isPrivate: Boolean): Long
         fun onFullScreen(tabId: Long, fullScreen: Boolean)
         fun onContentProcessKilled(tabId: Long)
-        fun onExternalScheme(uri: String): Boolean
+        fun onExternalScheme(uri: String, isPrivate: Boolean): Boolean
         fun onAudioStateChanged(tabId: Long, isPlaying: Boolean)
         fun shouldBlockSubframe(tabId: Long, url: String, triggerUri: String?): Boolean
         fun onShieldBlocked(count: Long, source: String)
@@ -63,8 +63,10 @@ class GeckoHost(
 
     private val appContext = context.applicationContext
 
+    private var currentConfigYaml: String = geckoConfigYaml
+
     private val runtime: GeckoRuntime by lazy {
-        obtainRuntime(appContext, geckoConfigYaml)
+        obtainRuntime(appContext, currentConfigYaml)
     }
 
     init {
@@ -133,6 +135,11 @@ class GeckoHost(
         } else {
             GeckoSessionSettings.USER_AGENT_MODE_MOBILE
         }
+        s.settings.viewportMode = if (desktop) {
+            GeckoSessionSettings.VIEWPORT_MODE_DESKTOP
+        } else {
+            GeckoSessionSettings.VIEWPORT_MODE_MOBILE
+        }
         s.reload()
     }
 
@@ -176,11 +183,8 @@ class GeckoHost(
     }
 
     fun clearAllBrowserData(onDone: () -> Unit) {
-        val rt = sharedRuntime
-        if (rt == null) {
-            onDone()
-            return
-        }
+        // Trigger lazy runtime if not yet created so disk-persisted cookies/cache/DOM storage are genuinely cleared!
+        val rt = runtime
         val flags = StorageController.ClearFlags.COOKIES or
             StorageController.ClearFlags.ALL_CACHES or
             StorageController.ClearFlags.DOM_STORAGES or
@@ -201,9 +205,15 @@ class GeckoHost(
         for (id in privIds) {
             evictSession(id)
         }
+        desktopModeTabs.removeAll { it < 0L }
+    }
+
+    fun clearPrivateDesktopModes() {
+        desktopModeTabs.removeAll { it < 0L }
     }
 
     fun persistConfigYaml(geckoConfigYaml: String) {
+        currentConfigYaml = geckoConfigYaml
         File(appContext.filesDir, "geckoview-config.yaml").writeText(geckoConfigYaml)
     }
 
@@ -359,12 +369,17 @@ class GeckoHost(
     ): GeckoSession {
         sessions[tabId]?.let { return it }
 
+        val isDesk = desktopModeTabs.contains(tabId)
         val settings = GeckoSessionSettings.Builder()
             .usePrivateMode(isPrivate)
             .useTrackingProtection(initialTrackingProtection)
             .userAgentMode(
-                if (desktopModeTabs.contains(tabId)) GeckoSessionSettings.USER_AGENT_MODE_DESKTOP
+                if (isDesk) GeckoSessionSettings.USER_AGENT_MODE_DESKTOP
                 else GeckoSessionSettings.USER_AGENT_MODE_MOBILE
+            )
+            .viewportMode(
+                if (isDesk) GeckoSessionSettings.VIEWPORT_MODE_DESKTOP
+                else GeckoSessionSettings.VIEWPORT_MODE_MOBILE
             )
             .build()
         val session = GeckoSession(settings)
@@ -377,7 +392,7 @@ class GeckoHost(
                 val uri = request.uri
                 val lowerUri = uri.lowercase()
                 if (request.hasUserGesture && (lowerUri.startsWith("mailto:") || lowerUri.startsWith("tel:") || lowerUri.startsWith("sms:"))) {
-                    if (callbacks.onExternalScheme(uri)) {
+                    if (callbacks.onExternalScheme(uri, s.settings.usePrivateMode)) {
                         return GeckoResult.fromValue(AllowOrDeny.DENY)
                     }
                 }
@@ -438,7 +453,7 @@ class GeckoHost(
                 )
                 attachedTabId = newId
                 geckoView?.post {
-                    if (sessions[newId] === newSession) {
+                    if (sessions[newId] === newSession && attachedTabId == newId) {
                         newSession.setActive(true)
                         geckoView?.let { bindSessionToView(it, newSession) }
                     }
@@ -799,7 +814,18 @@ class GeckoHost(
                             android.util.Log.e("QuellDiag", "ensureBuiltIn returned null extension")
                             return@accept
                         }
-                        android.util.Log.i("QuellDiag", "shield installed id=${ext.id} builtIn=${ext.isBuiltIn}")
+                        val allowedPriv = ext.metaData.allowedInPrivateBrowsing
+                        android.util.Log.i("QuellDiag", "shield installed id=${ext.id} builtIn=${ext.isBuiltIn} priv=$allowedPriv")
+                        if (!allowedPriv) {
+                            rt.webExtensionController.setAllowedInPrivateBrowsing(ext, true).accept(
+                                { updated ->
+                                    android.util.Log.i("QuellDiag", "shield enabled in private browsing=${updated?.metaData?.allowedInPrivateBrowsing}")
+                                },
+                                { e ->
+                                    android.util.Log.w("QuellDiag", "setAllowedInPrivateBrowsing failed: ${e?.message}")
+                                }
+                            )
+                        }
                         ext.setMessageDelegate(
                             object : WebExtension.MessageDelegate {
                                 override fun onConnect(port: WebExtension.Port) {

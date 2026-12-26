@@ -36,6 +36,8 @@ pub enum Command {
         is_private: bool,
         #[serde(default)]
         is_popup: bool,
+        #[serde(default)]
+        initial_url: Option<String>,
     },
     SelectTab {
         tab_id: i64,
@@ -50,6 +52,9 @@ pub enum Command {
         tab_id: i64,
         session_state: Option<String>,
         scroll_y: f64,
+    },
+    MarkTabEvicted {
+        tab_id: i64,
     },
     OnTrimMemory,
     GetTheme,
@@ -166,6 +171,9 @@ pub enum ResponseData {
     },
     History {
         items: Vec<HistoryRecord>,
+    },
+    ShieldCount {
+        total_blocked: u64,
     },
     Privacy {
         config: PrivacyConfig,
@@ -357,6 +365,10 @@ impl QuellCore {
                 {
                     if tab_id < 0 {
                         if let Some(pt) = self.private_tabs.get_mut(&tab_id) {
+                            if pt.url.as_deref() != Some(url.as_str()) {
+                                pt.session_state = None;
+                                pt.scroll_y = 0.0;
+                            }
                             pt.url = Some(url.clone());
                             pt.title.clear();
                             pt.last_active_ms = core_storage::now_ms();
@@ -380,21 +392,33 @@ impl QuellCore {
             }
             Command::RecordNavigation { tab_id, url, title } => {
                 let clean = omnibox_sec::strip_tracking_params(&url);
-                if tab_id < 0 {
+                let exists = if tab_id < 0 {
                     if let Some(pt) = self.private_tabs.get_mut(&tab_id) {
                         if !title.is_empty() {
                             pt.title = title;
                         } else if pt.url.as_deref() != Some(clean.as_str()) {
                             pt.title.clear();
                         }
+                        if pt.url.as_deref() != Some(clean.as_str()) {
+                            pt.session_state = None;
+                            pt.scroll_y = 0.0;
+                        }
                         pt.url = Some(clean);
                         pt.last_active_ms = core_storage::now_ms();
+                        true
+                    } else {
+                        false
                     }
-                } else {
+                } else if self.storage.get_tab(tab_id)?.is_some() {
                     self.storage.update_tab_navigation(tab_id, &clean, &title)?;
                     self.storage.record_history(&clean, &title)?;
+                    true
+                } else {
+                    false
+                };
+                if exists {
+                    self.live_tabs.insert(tab_id);
                 }
-                self.live_tabs.insert(tab_id);
                 Ok(ResponseData::Ok)
             }
             Command::QuerySuggestions {
@@ -421,8 +445,15 @@ impl QuellCore {
                 let items = rank_suggestions(&prefix, &bookmarks, &history, cap);
                 Ok(ResponseData::Suggestions { items })
             }
-            Command::CreateTab { is_private, is_popup } => {
+            Command::CreateTab {
+                is_private,
+                is_popup,
+                initial_url,
+            } => {
                 let prev = self.active_tab_id;
+                let init_url = initial_url
+                    .map(|u| u.trim().to_string())
+                    .filter(|u| !u.is_empty());
                 let tab = if is_private {
                     let id = self.next_private_tab_id;
                     self.next_private_tab_id -= 1;
@@ -431,7 +462,7 @@ impl QuellCore {
                     }
                     let rec = TabRecord {
                         id,
-                        url: None,
+                        url: init_url,
                         title: String::new(),
                         is_private: true,
                         is_active: true,
@@ -445,14 +476,20 @@ impl QuellCore {
                     for pt in self.private_tabs.values_mut() {
                         pt.is_active = false;
                     }
-                    self.storage.create_tab(None, false)?
+                    self.storage.create_tab(init_url.as_deref(), false)?
                 };
                 let effects = if is_popup {
                     let metas = self.runtime_metas()?;
                     let mut e = plan_tab_switch(&metas, prev, tab.id, self.preset);
-                    // Only emit Deactivate + EvictAndClose; caller attaches/opens the popup session.
-                    e.retain(|eff| !matches!(eff, EngineEffect::ActivateOrRestore { tab_id } if *tab_id == tab.id));
+                    // Never synchronously EvictAndClose `prev` inside its own onNewSession callback,
+                    // and let the caller attach/open the new popup session.
+                    e.retain(|eff| match eff {
+                        EngineEffect::ActivateOrRestore { tab_id } if *tab_id == tab.id => false,
+                        EngineEffect::EvictAndClose { tab_id } if Some(*tab_id) == prev => false,
+                        _ => true,
+                    });
                     self.apply_effects(&e);
+                    self.live_tabs.insert(tab.id);
                     e
                 } else if let Some(prev_id) = prev.filter(|p| self.live_tabs.contains(p)) {
                     vec![EngineEffect::Deactivate { tab_id: prev_id }]
@@ -582,6 +619,11 @@ impl QuellCore {
                 }
                 Ok(ResponseData::Ok)
             }
+            Command::MarkTabEvicted { tab_id } => {
+                self.live_tabs.remove(&tab_id);
+                self.tab_flags.remove(&tab_id);
+                Ok(ResponseData::Ok)
+            }
             Command::OnTrimMemory => {
                 let metas = self.runtime_metas()?;
                 let effects = plan_low_memory(&metas, self.active_tab_id);
@@ -624,15 +666,22 @@ impl QuellCore {
                 has_unsaved_draft,
                 keep_awake,
             } => {
-                let entry = self.tab_flags.entry(tab_id).or_default();
-                if let Some(a) = is_playing_audio {
-                    entry.is_playing_audio = a;
-                }
-                if let Some(d) = has_unsaved_draft {
-                    entry.has_unsaved_draft = d;
-                }
-                if let Some(k) = keep_awake {
-                    entry.keep_awake = k;
+                let exists = if tab_id < 0 {
+                    self.private_tabs.contains_key(&tab_id)
+                } else {
+                    self.storage.get_tab(tab_id)?.is_some()
+                };
+                if exists {
+                    let entry = self.tab_flags.entry(tab_id).or_default();
+                    if let Some(a) = is_playing_audio {
+                        entry.is_playing_audio = a;
+                    }
+                    if let Some(d) = has_unsaved_draft {
+                        entry.has_unsaved_draft = d;
+                    }
+                    if let Some(k) = keep_awake {
+                        entry.keep_awake = k;
+                    }
                 }
                 Ok(ResponseData::Ok)
             }
@@ -694,7 +743,10 @@ impl QuellCore {
                     "shield_total_blocked",
                     &self.shield_total_blocked.to_string(),
                 )?;
-                Ok(self.build_shield_state(None))
+                // Lightweight response — avoid rebuilding/serializing full ShieldExport every 400ms on UI thread!
+                Ok(ResponseData::ShieldCount {
+                    total_blocked: self.shield_total_blocked,
+                })
             }
             Command::ClearHistory => {
                 self.storage.clear_history()?;

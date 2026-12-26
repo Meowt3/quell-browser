@@ -32,7 +32,7 @@ class QuellOverlays(
         fun onShieldStateChanged(state: ShieldState, reloadActivePage: Boolean)
         fun onPrivacyChanged(cfg: PrivacyConfig)
         fun onRamPresetSelected(preset: String)
-        fun onUpdateFilterLists(onComplete: (String) -> Unit)
+        fun onUpdateFilterLists()
         fun onClearAllBrowserData()
         fun onOpenAppearance()
         fun onBookmarksChanged()
@@ -584,10 +584,7 @@ class QuellOverlays(
                     if (updatingFilters) return@buildActionCard
                     updatingFilters = true
                     refreshShieldSheet()
-                    callbacks.onUpdateFilterLists { _ ->
-                        updatingFilters = false
-                        if (shieldOverlay?.visibility == View.VISIBLE) refreshShieldSheet()
-                    }
+                    callbacks.onUpdateFilterLists()
                 }
             )
         )
@@ -685,6 +682,13 @@ class QuellOverlays(
                 }
             )
         )
+    }
+
+    fun onFilterUpdateFinished() {
+        updatingFilters = false
+        if (shieldOverlay?.visibility == View.VISIBLE) {
+            refreshShieldSheet()
+        }
     }
 
     private fun styleCapsuleTab(pal: ThemePalette, btn: TextView, active: Boolean) {

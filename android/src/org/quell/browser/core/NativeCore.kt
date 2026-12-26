@@ -212,15 +212,25 @@ class BrowserCore(dbPath: String) {
         return out
     }
 
-    fun createTab(isPrivate: Boolean = false, isPopup: Boolean = false): Pair<TabRecord, List<EngineEffect>> {
-        val data = dispatch(
-            JSONObject()
-                .put("cmd", "create_tab")
-                .put("is_private", isPrivate)
-                .put("is_popup", isPopup)
-        )
+    fun createTab(
+        isPrivate: Boolean = false,
+        isPopup: Boolean = false,
+        initialUrl: String? = null
+    ): Pair<TabRecord, List<EngineEffect>> {
+        val cmd = JSONObject()
+            .put("cmd", "create_tab")
+            .put("is_private", isPrivate)
+            .put("is_popup", isPopup)
+        if (!initialUrl.isNullOrBlank()) {
+            cmd.put("initial_url", initialUrl)
+        }
+        val data = dispatch(cmd)
         val tab = parseTab(data.getJSONObject("active_tab"))
         return tab to parseEffects(data.optJSONArray("effects"))
+    }
+
+    fun markTabEvicted(tabId: Long) {
+        dispatch(JSONObject().put("cmd", "mark_tab_evicted").put("tab_id", tabId))
     }
 
     fun selectTab(tabId: Long): Pair<TabRecord?, List<EngineEffect>> {
@@ -302,8 +312,10 @@ class BrowserCore(dbPath: String) {
     fun toggleShieldSite(host: String): ShieldState =
         parseShieldState(dispatch(JSONObject().put("cmd", "toggle_shield_site").put("host", host)))
 
-    fun recordShieldBlocked(count: Long): ShieldState =
-        parseShieldState(dispatch(JSONObject().put("cmd", "record_shield_blocked").put("count", count)))
+    fun recordShieldBlocked(count: Long): Long {
+        val data = dispatch(JSONObject().put("cmd", "record_shield_blocked").put("count", count))
+        return data.optLong("total_blocked", 0L)
+    }
 
     fun toggleBookmark(url: String, title: String): Boolean {
         val data = dispatch(

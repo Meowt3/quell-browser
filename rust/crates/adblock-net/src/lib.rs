@@ -309,13 +309,7 @@ impl AdblockEngine {
     }
 
     pub fn cosmetic_css(&self) -> String {
-        if self.cosmetic_selectors.is_empty() {
-            return String::new();
-        }
-        format!(
-            "{}{{display:none !important;visibility:hidden !important;}}",
-            self.cosmetic_selectors.join(",")
-        )
+        format_cosmetic_rules(&self.cosmetic_selectors)
     }
 
     pub fn export_for_extension(
@@ -361,13 +355,7 @@ impl AdblockEngine {
             keys.sort();
             for k in keys {
                 if let Some(sels) = self.domain_cosmetic.get(k).filter(|s| !s.is_empty()) {
-                    domain_cosmetic.insert(
-                        k.clone(),
-                        format!(
-                            "{}{{display:none !important;visibility:hidden !important;}}",
-                            sels.join(",")
-                        ),
-                    );
+                    domain_cosmetic.insert(k.clone(), format_cosmetic_rules(sels));
                 }
             }
         }
@@ -381,13 +369,7 @@ impl AdblockEngine {
                 continue;
             }
             if let Some(sels) = self.domain_cosmetic.get(k).filter(|s| !s.is_empty()) {
-                domain_cosmetic.insert(
-                    k.clone(),
-                    format!(
-                        "{}{{display:none !important;visibility:hidden !important;}}",
-                        sels.join(",")
-                    ),
-                );
+                domain_cosmetic.insert(k.clone(), format_cosmetic_rules(sels));
             }
         }
 
@@ -408,10 +390,7 @@ impl AdblockEngine {
         url_patterns.truncate(MAX_EXPORT_PATTERNS);
 
         let cosmetic_css = if self.cosmetic_selectors.len() > MAX_EXPORT_COSMETIC {
-            format!(
-                "{}{{display:none !important;visibility:hidden !important;}}",
-                self.cosmetic_selectors[..MAX_EXPORT_COSMETIC].join(",")
-            )
+            format_cosmetic_rules(&self.cosmetic_selectors[..MAX_EXPORT_COSMETIC])
         } else {
             self.cosmetic_css()
         };
@@ -472,6 +451,19 @@ fn is_safe_path_token(line: &str) -> bool {
     })
 }
 
+fn format_cosmetic_rules(selectors: &[String]) -> String {
+    if selectors.is_empty() {
+        return String::new();
+    }
+    // Chunk into small rulesets (25 selectors) so one unusual selector cannot invalidate all others.
+    let mut out = String::new();
+    for chunk in selectors.chunks(25) {
+        out.push_str(&chunk.join(","));
+        out.push_str("{display:none !important;visibility:hidden !important;}");
+    }
+    out
+}
+
 fn is_safe_css_selector(sel: &str) -> bool {
     if sel.is_empty() || sel.len() > 260 {
         return false;
@@ -485,10 +477,14 @@ fn is_safe_css_selector(sel: &str) -> bool {
         ":upward(",
         ":matches-css(",
         ":matches-path(",
+        ":matches-attr(",
+        ":min-text-length(",
         ":remove(",
+        ":remove-attr(",
         ":nth-ancestor(",
         ":xpath(",
         ":-abp-",
+        "[-abp-",
         "[-ext-",
         "+js(",
         "contains(",
@@ -498,7 +494,40 @@ fn is_safe_css_selector(sel: &str) -> bool {
         ";",
         "\\",
     ];
-    !bad.iter().any(|tok| lower.contains(tok))
+    if bad.iter().any(|tok| lower.contains(tok)) {
+        return false;
+    }
+    // Ensure balanced (), [] and quotes so malformed selectors never corrupt a ruleset.
+    let mut parens = 0i32;
+    let mut brackets = 0i32;
+    let mut in_quote: Option<u8> = None;
+    for b in sel.bytes() {
+        if let Some(q) = in_quote {
+            if b == q {
+                in_quote = None;
+            }
+            continue;
+        }
+        match b {
+            b'\'' | b'"' => in_quote = Some(b),
+            b'(' => parens += 1,
+            b')' => {
+                parens -= 1;
+                if parens < 0 {
+                    return false;
+                }
+            }
+            b'[' => brackets += 1,
+            b']' => {
+                brackets -= 1;
+                if brackets < 0 {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+    in_quote.is_none() && parens == 0 && brackets == 0
 }
 
 fn parse_abp_domain(rest: &str) -> Option<String> {

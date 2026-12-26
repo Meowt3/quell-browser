@@ -254,14 +254,21 @@ impl Storage {
 
     pub fn update_tab_navigation(&self, id: i64, url: &str, title: &str) -> Result<()> {
         let ts = now_ms();
-        // Preserve existing title if navigating/updating the exact same URL with an empty title;
-        // reset title cleanly when moving to a new URL.
+        // Preserve title/session_state/scroll_y if updating the same URL; reset cleanly on URL change.
         self.conn.execute(
             "UPDATE tabs
              SET title = CASE
                    WHEN length(?3) > 0 THEN ?3
                    WHEN url = ?2 THEN title
                    ELSE ''
+                 END,
+                 session_state = CASE
+                   WHEN url = ?2 THEN session_state
+                   ELSE NULL
+                 END,
+                 scroll_y = CASE
+                   WHEN url = ?2 THEN scroll_y
+                   ELSE 0.0
                  END,
                  url = ?2,
                  last_active_ms = ?4
