@@ -160,21 +160,25 @@ class AppearanceSheet(
             (resetBtn.layoutParams as LinearLayout.LayoutParams).marginStart = dp(8)
             row.addView(resetBtn)
             addView(row)
-            val status = if (cfg.wallpaperPath != null) "Установлены свои обои (логотип скрыт)" else "Тёмно-серый градиент + логотип Orbit Plume"
+            val status = when {
+                cfg.wallpaperPath != null -> "Установлены свои обои (логотип скрыт)"
+                pal.isLight -> "Светло-серый градиент + логотип Orbit Plume"
+                else -> "Тёмно-серый градиент + логотип Orbit Plume"
+            }
             addView(caption(pal, status))
         })
 
         // 2. Sliders: wpDim & uiAlpha (always read fresh currentTheme() so sliders never overwrite each other!)
-        b.addView(sectionCard(pal, "Затемнение обоев: ${(cfg.wpDim * 100).toInt()}%").apply {
+        b.addView(sectionCard(pal, "Затемнение обоев: ${kotlin.math.round(cfg.wpDim * 100f).toInt()}%").apply {
             val label = getChildAt(0) as TextView
-            addView(makeSlider(pal, max = 70, progress = (cfg.wpDim * 100).toInt()) { p, done ->
+            addView(makeSlider(pal, max = 70, progress = kotlin.math.round(cfg.wpDim * 100f).toInt()) { p, done ->
                 label.text = "Затемнение обоев: $p%"
                 if (done) callbacks.onThemeChanged(callbacks.currentTheme().copy(wpDim = p / 100f))
             })
         })
-        b.addView(sectionCard(pal, "Прозрачность UI: ${(cfg.uiAlpha * 100).toInt()}%").apply {
+        b.addView(sectionCard(pal, "Прозрачность UI: ${kotlin.math.round(cfg.uiAlpha * 100f).toInt()}%").apply {
             val label = getChildAt(0) as TextView
-            addView(makeSlider(pal, max = 75, progress = ((cfg.uiAlpha - 0.25f) * 100).toInt().coerceIn(0, 75)) { p, done ->
+            addView(makeSlider(pal, max = 75, progress = kotlin.math.round((cfg.uiAlpha - 0.25f) * 100f).toInt().coerceIn(0, 75)) { p, done ->
                 val pct = 25 + p
                 label.text = "Прозрачность UI: $pct%"
                 if (done) callbacks.onThemeChanged(callbacks.currentTheme().copy(uiAlpha = pct / 100f))
@@ -215,8 +219,7 @@ class AppearanceSheet(
                         text = if (active) "✓" else ""
                         gravity = Gravity.CENTER
                         setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
-                        val isLightSwatch = hex.equals("#ffffff", ignoreCase = true) || hex.equals("#f59e0b", ignoreCase = true) || hex.equals("#34d399", ignoreCase = true)
-                        setTextColor(if (isLightSwatch) Color.parseColor("#FF0C0D10") else Color.WHITE)
+                        setTextColor(ThemePalette.from(cfg.copy(theme = "dark", accent = hex)).accentOn)
                         background = GradientDrawable().apply {
                             shape = GradientDrawable.OVAL
                             setColor(cInt)

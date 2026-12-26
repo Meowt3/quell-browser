@@ -122,14 +122,15 @@ function applyConfig(cfg) {
 }
 
 function flushBlocked() {
-  const count = pendingBlocked;
-  pendingBlocked = 0;
   flushTimer = null;
-  if (count > 0 && nativePort) {
-    try {
-      nativePort.postMessage({ type: "blocked", count });
-    } catch (_) {}
+  if (pendingBlocked <= 0 || !nativePort) {
+    return;
   }
+  const count = pendingBlocked;
+  try {
+    nativePort.postMessage({ type: "blocked", count });
+    pendingBlocked = 0;
+  } catch (_) {}
 }
 
 function reportBlocked() {

@@ -212,8 +212,13 @@ class BrowserCore(dbPath: String) {
         return out
     }
 
-    fun createTab(isPrivate: Boolean = false): Pair<TabRecord, List<EngineEffect>> {
-        val data = dispatch(JSONObject().put("cmd", "create_tab").put("is_private", isPrivate))
+    fun createTab(isPrivate: Boolean = false, isPopup: Boolean = false): Pair<TabRecord, List<EngineEffect>> {
+        val data = dispatch(
+            JSONObject()
+                .put("cmd", "create_tab")
+                .put("is_private", isPrivate)
+                .put("is_popup", isPopup)
+        )
         val tab = parseTab(data.getJSONObject("active_tab"))
         return tab to parseEffects(data.optJSONArray("effects"))
     }

@@ -46,6 +46,7 @@ class QuellOverlays(
         fun currentPrivacy(): PrivacyConfig
         fun isCoreOpen(): Boolean
         fun onVisibilityChanged(anyVisible: Boolean)
+        fun isCurrentTabPrivate(): Boolean = false
     }
 
     enum class PanelTab { BOOKMARKS, HISTORY, EXTENSIONS, TRANSLATE, DOWNLOADS }
@@ -236,7 +237,11 @@ class QuellOverlays(
                 refreshPanel()
             }
             .setNegativeButton("Отмена", null)
-            .show()
+            .create()
+        if (callbacks.isCurrentTabPrivate()) {
+            dlg.window?.addFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE)
+        }
+        dlg.show()
         callbacks.trackDialog(dlg)
     }
 
@@ -370,19 +375,41 @@ class QuellOverlays(
                         }
                     )
                 )
-                if (!fullUrl.isNullOrBlank()) {
+                val canTranslate = !fullUrl.isNullOrBlank() &&
+                    (fullUrl.startsWith("http://", ignoreCase = true) || fullUrl.startsWith("https://", ignoreCase = true))
+                if (canTranslate && fullUrl != null) {
+                    val isPriv = callbacks.isCurrentTabPrivate()
                     list.addView(
                         buildActionCard(
                             pal = pal,
                             title = "Открыть в Google Translate",
-                            subtitle = "Перевод текущей страницы на русский",
+                            subtitle = if (isPriv) {
+                                "Внимание: полный URL приватной вкладки будет отправлен в Google"
+                            } else {
+                                "Перевод текущей страницы на русский"
+                            },
                             pillText = "Перевести",
                             onClick = {
-                                val target = "https://translate.google.com/translate?sl=auto&tl=ru&u=" +
-                                    android.net.Uri.encode(fullUrl)
-                                panelOverlay?.visibility = View.GONE
-                                callbacks.onVisibilityChanged(isAnyVisible())
-                                callbacks.onOpenUrl(target)
+                                val openTranslate = {
+                                    val target = "https://translate.google.com/translate?sl=auto&tl=ru&u=" +
+                                        android.net.Uri.encode(fullUrl)
+                                    panelOverlay?.visibility = View.GONE
+                                    callbacks.onVisibilityChanged(isAnyVisible())
+                                    callbacks.onOpenUrl(target)
+                                }
+                                if (isPriv) {
+                                    val dlg = AlertDialog.Builder(context, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+                                        .setTitle("Перевести приватную вкладку?")
+                                        .setMessage("Полный адрес текущей приватной страницы (включая параметры) будет передан сервису translate.google.com.")
+                                        .setPositiveButton("Перевести") { _, _ -> openTranslate() }
+                                        .setNegativeButton("Отмена", null)
+                                        .create()
+                                    dlg.window?.addFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE)
+                                    dlg.show()
+                                    callbacks.trackDialog(dlg)
+                                } else {
+                                    openTranslate()
+                                }
                             }
                         )
                     )
@@ -649,7 +676,11 @@ class QuellOverlays(
                             }
                         }
                         .setNegativeButton("Отмена", null)
-                        .show()
+                        .create()
+                    if (callbacks.isCurrentTabPrivate()) {
+                        dlg.window?.addFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE)
+                    }
+                    dlg.show()
                     callbacks.trackDialog(dlg)
                 }
             )

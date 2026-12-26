@@ -34,6 +34,8 @@ pub enum Command {
     },
     CreateTab {
         is_private: bool,
+        #[serde(default)]
+        is_popup: bool,
     },
     SelectTab {
         tab_id: i64,
@@ -363,9 +365,16 @@ impl QuellCore {
                         self.storage.update_tab_navigation(tab_id, url, "")?;
                     }
                     let metas = self.runtime_metas()?;
-                    effects = plan_tab_switch(&metas, self.active_tab_id, tab_id, self.preset);
-                    self.apply_effects(&effects);
-                    self.active_tab_id = Some(tab_id);
+                    let exists = if tab_id < 0 {
+                        self.private_tabs.contains_key(&tab_id)
+                    } else {
+                        self.storage.get_tab(tab_id)?.is_some()
+                    };
+                    if exists {
+                        effects = plan_tab_switch(&metas, self.active_tab_id, tab_id, self.preset);
+                        self.apply_effects(&effects);
+                        self.active_tab_id = Some(tab_id);
+                    }
                 }
                 Ok(ResponseData::Navigation { resolved, effects })
             }
@@ -412,7 +421,7 @@ impl QuellCore {
                 let items = rank_suggestions(&prefix, &bookmarks, &history, cap);
                 Ok(ResponseData::Suggestions { items })
             }
-            Command::CreateTab { is_private } => {
+            Command::CreateTab { is_private, is_popup } => {
                 let prev = self.active_tab_id;
                 let tab = if is_private {
                     let id = self.next_private_tab_id;
@@ -438,13 +447,19 @@ impl QuellCore {
                     }
                     self.storage.create_tab(None, false)?
                 };
+                let effects = if is_popup {
+                    let metas = self.runtime_metas()?;
+                    let mut e = plan_tab_switch(&metas, prev, tab.id, self.preset);
+                    // Only emit Deactivate + EvictAndClose; caller attaches/opens the popup session.
+                    e.retain(|eff| !matches!(eff, EngineEffect::ActivateOrRestore { tab_id } if *tab_id == tab.id));
+                    self.apply_effects(&e);
+                    e
+                } else if let Some(prev_id) = prev.filter(|p| self.live_tabs.contains(p)) {
+                    vec![EngineEffect::Deactivate { tab_id: prev_id }]
+                } else {
+                    Vec::new()
+                };
                 self.active_tab_id = Some(tab.id);
-                let mut effects = Vec::new();
-                if let Some(prev_id) = prev {
-                    if self.live_tabs.contains(&prev_id) {
-                        effects.push(EngineEffect::Deactivate { tab_id: prev_id });
-                    }
-                }
                 let tab_count = self.all_tabs(true)?.len();
                 Ok(ResponseData::TabChanged {
                     active_tab: Some(tab),
@@ -471,16 +486,22 @@ impl QuellCore {
                     self.storage.get_tab(tab_id)?
                 };
                 let metas = self.runtime_metas()?;
-                let effects = if tab.as_ref().and_then(|t| t.url.as_ref()).is_some() {
-                    let e = plan_tab_switch(&metas, prev, tab_id, self.preset);
-                    self.apply_effects(&e);
-                    e
-                } else if let Some(prev_id) = prev.filter(|&p| p != tab_id && self.live_tabs.contains(&p)) {
-                    vec![EngineEffect::Deactivate { tab_id: prev_id }]
+                let effects = if let Some(ref t) = tab {
+                    if t.url.is_some() || t.session_state.is_some() {
+                        let e = plan_tab_switch(&metas, prev, tab_id, self.preset);
+                        self.apply_effects(&e);
+                        e
+                    } else if let Some(prev_id) = prev.filter(|&p| p != tab_id && self.live_tabs.contains(&p)) {
+                        vec![EngineEffect::Deactivate { tab_id: prev_id }]
+                    } else {
+                        Vec::new()
+                    }
                 } else {
                     Vec::new()
                 };
-                self.active_tab_id = Some(tab_id);
+                if tab.is_some() {
+                    self.active_tab_id = Some(tab_id);
+                }
                 let tab_count = self.all_tabs(true)?.len();
                 Ok(ResponseData::TabChanged {
                     active_tab: tab,
@@ -489,17 +510,23 @@ impl QuellCore {
                 })
             }
             Command::CloseTab { tab_id } => {
+                let was_active = self.active_tab_id == Some(tab_id);
                 self.live_tabs.remove(&tab_id);
                 self.tab_flags.remove(&tab_id);
+                let mut effects = vec![EngineEffect::EvictAndClose { tab_id }];
                 let next_active = if tab_id < 0 {
                     self.private_tabs.remove(&tab_id);
-                    if let Some(next_priv) = self.private_tabs.values().max_by_key(|t| t.last_active_ms).map(|t| t.id) {
-                        for (id, pt) in self.private_tabs.iter_mut() {
-                            pt.is_active = *id == next_priv;
+                    if was_active {
+                        if let Some(next_priv) = self.private_tabs.values().max_by_key(|t| t.last_active_ms).map(|t| t.id) {
+                            for (id, pt) in self.private_tabs.iter_mut() {
+                                pt.is_active = *id == next_priv;
+                            }
+                            self.private_tabs.get(&next_priv).cloned()
+                        } else {
+                            Some(self.storage.ensure_initial_tab()?)
                         }
-                        self.private_tabs.get(&next_priv).cloned()
                     } else {
-                        Some(self.storage.ensure_initial_tab()?)
+                        self.current_active_tab()?
                     }
                 } else {
                     if let Some(existing) = self.storage.get_tab(tab_id)? {
@@ -508,14 +535,24 @@ impl QuellCore {
                             self.closed_tabs.truncate(15);
                         }
                     }
-                    self.storage.close_tab(tab_id)?
+                    let closed_next = self.storage.close_tab(tab_id)?;
+                    if was_active {
+                        closed_next
+                    } else {
+                        // Restore active flag on SQLite if the closed tab was inactive while another normal tab was active.
+                        if let Some(cur_id) = self.active_tab_id.filter(|&id| id > 0) {
+                            let _ = self.storage.set_active_tab(cur_id);
+                        }
+                        self.current_active_tab()?
+                    }
                 };
-                self.active_tab_id = next_active.as_ref().map(|t| t.id);
-                let mut effects = vec![EngineEffect::EvictAndClose { tab_id }];
-                if let Some(ref next) = next_active {
-                    if next.url.is_some() || next.session_state.is_some() {
-                        effects.push(EngineEffect::ActivateOrRestore { tab_id: next.id });
-                        self.live_tabs.insert(next.id);
+                if was_active {
+                    self.active_tab_id = next_active.as_ref().map(|t| t.id);
+                    if let Some(ref next) = next_active {
+                        if next.url.is_some() || next.session_state.is_some() {
+                            effects.push(EngineEffect::ActivateOrRestore { tab_id: next.id });
+                            self.live_tabs.insert(next.id);
+                        }
                     }
                 }
                 let tab_count = self.all_tabs(true)?.len();
@@ -758,11 +795,13 @@ impl QuellCore {
             Command::ReloadFilterLists { paths } => {
                 use std::io::Read;
                 const MAX_FILTER_BYTES: u64 = 6 * 1024 * 1024;
+                const MAX_TOTAL_BYTES: u64 = 12 * 1024 * 1024;
                 let canon_dir = self
                     .filter_dir
                     .as_ref()
                     .and_then(|d| std::fs::canonicalize(d).ok());
                 let mut texts = Vec::new();
+                let mut total_bytes: u64 = 0;
                 for p in paths.into_iter().take(10) {
                     let canon_path = match std::fs::canonicalize(&p) {
                         Ok(c) => c,
@@ -778,6 +817,12 @@ impl QuellCore {
                     let Ok(file) = std::fs::File::open(&canon_path) else {
                         continue;
                     };
+                    let Ok(meta) = file.metadata() else {
+                        continue;
+                    };
+                    if !meta.is_file() {
+                        continue;
+                    }
                     let mut buf = Vec::new();
                     if file.take(MAX_FILTER_BYTES + 1).read_to_end(&mut buf).is_err() {
                         continue;
@@ -785,15 +830,21 @@ impl QuellCore {
                     if buf.len() as u64 > MAX_FILTER_BYTES {
                         continue;
                     }
+                    total_bytes = total_bytes.saturating_add(buf.len() as u64);
+                    if total_bytes > MAX_TOTAL_BYTES {
+                        break;
+                    }
                     if let Ok(content) = String::from_utf8(buf) {
                         texts.push(content);
                     }
                 }
-                let refs: Vec<&str> = texts.iter().map(String::as_str).collect();
-                self.adblock = AdblockEngine::from_default_and_extra(&refs);
-                self.filters_updated_ms = core_storage::now_ms();
-                self.storage
-                    .set_setting("filters_updated_ms", &self.filters_updated_ms.to_string())?;
+                if !texts.is_empty() {
+                    let refs: Vec<&str> = texts.iter().map(String::as_str).collect();
+                    self.adblock = AdblockEngine::from_default_and_extra(&refs);
+                    self.filters_updated_ms = core_storage::now_ms();
+                    self.storage
+                        .set_setting("filters_updated_ms", &self.filters_updated_ms.to_string())?;
+                }
                 Ok(self.build_shield_state(None))
             }
         }
@@ -807,6 +858,14 @@ impl QuellCore {
             items.extend(privs);
         }
         Ok(items)
+    }
+
+    fn current_active_tab(&self) -> Result<Option<TabRecord>> {
+        match self.active_tab_id {
+            Some(id) if id < 0 => Ok(self.private_tabs.get(&id).cloned()),
+            Some(id) => self.storage.get_tab(id),
+            None => Ok(None),
+        }
     }
 
     fn build_shield_state(&self, host: Option<&str>) -> ResponseData {

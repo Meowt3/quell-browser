@@ -20,6 +20,22 @@ object FilterUpdater {
         "pgl_adservers.txt" to "https://pgl.yoyo.org/adservers/serverlist.php?hostformat=adblockplus&showintro=0&mimetype=plaintext",
         "adguard_ru.txt" to "https://raw.githubusercontent.com/AdguardTeam/FiltersRegistry/master/filters/filter_1_Russian/filter.txt"
     )
+    private val ALLOWED_HOSTS = setOf("pgl.yoyo.org", "raw.githubusercontent.com", "filters.adtidy.org")
+
+    private fun validateHttpsUrl(raw: String): URL {
+        val parsed = URL(raw)
+        if (!parsed.protocol.equals("https", ignoreCase = true)) {
+            throw IllegalStateException("refused non-HTTPS URL")
+        }
+        if (parsed.userInfo != null) {
+            throw IllegalStateException("refused URL with userinfo")
+        }
+        val host = parsed.host.lowercase()
+        if (host !in ALLOWED_HOSTS) {
+            throw IllegalStateException("refused redirect host: $host")
+        }
+        return parsed
+    }
 
     fun existingFilterPaths(context: Context): List<String> {
         val dir = File(context.filesDir, "filters")
@@ -49,11 +65,9 @@ object FilterUpdater {
                 var currentUrl = urlStr
                 var hops = 0
                 while (true) {
-                    if (!currentUrl.startsWith("https://", ignoreCase = true)) {
-                        throw IllegalStateException("refused non-HTTPS redirect")
-                    }
+                    val safeUrl = validateHttpsUrl(currentUrl)
                     conn?.disconnect()
-                    val c = (URL(currentUrl).openConnection() as HttpURLConnection).apply {
+                    val c = (safeUrl.openConnection() as HttpURLConnection).apply {
                         connectTimeout = CONNECT_TIMEOUT_MS
                         readTimeout = READ_TIMEOUT_MS
                         instanceFollowRedirects = false
@@ -76,13 +90,26 @@ object FilterUpdater {
                     if (target.isFile && target.length() > 0L) okPaths.add(target.absolutePath)
                     continue
                 }
+                val cType = activeConn.contentType?.lowercase().orEmpty()
+                if (cType.contains("text/html")) {
+                    errors.add("$filename: unexpected HTML response")
+                    if (target.isFile && target.length() > 0L) okPaths.add(target.absolutePath)
+                    continue
+                }
                 var total = 0
+                val headBuf = ByteArray(128)
+                var headLen = 0
                 activeConn.inputStream.use { input ->
                     FileOutputStream(tmp).use { out ->
                         val buf = ByteArray(16 * 1024)
                         while (true) {
                             val n = input.read(buf)
                             if (n <= 0) break
+                            if (headLen < headBuf.size) {
+                                val take = minOf(n, headBuf.size - headLen)
+                                System.arraycopy(buf, 0, headBuf, headLen, take)
+                                headLen += take
+                            }
                             total += n
                             if (total > MAX_BYTES_PER_LIST) {
                                 throw IllegalStateException("exceeded 5 MB cap")
@@ -91,8 +118,9 @@ object FilterUpdater {
                         }
                     }
                 }
-                if (total > 0) {
-                    if (target.exists()) target.delete()
+                val headStr = String(headBuf, 0, headLen, Charsets.UTF_8).trimStart().lowercase()
+                if (total > 0 && !headStr.startsWith("<!doctype html") && !headStr.startsWith("<html")) {
+                    // POSIX rename(2) atomically replaces existing target without a delete window
                     if (!tmp.renameTo(target)) {
                         tmp.copyTo(target, overwrite = true)
                         tmp.delete()
@@ -100,7 +128,7 @@ object FilterUpdater {
                     okPaths.add(target.absolutePath)
                 } else {
                     tmp.delete()
-                    errors.add("$filename: empty response")
+                    errors.add("$filename: empty or HTML response")
                     if (target.isFile && target.length() > 0L) okPaths.add(target.absolutePath)
                 }
             } catch (e: Exception) {

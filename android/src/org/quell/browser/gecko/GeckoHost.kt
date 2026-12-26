@@ -55,6 +55,7 @@ class GeckoHost(
         fun onRequestContentPermission(
             origin: String,
             permissionLabel: String,
+            isPrivate: Boolean,
             onDecision: (Boolean) -> Unit
         )
         fun onRequestAndroidPermissions(permissions: Array<String>, onResult: (Boolean) -> Unit)
@@ -118,10 +119,14 @@ class GeckoHost(
         sessions[tabId]?.settings?.useTrackingProtection = enabled
     }
 
+    private val desktopModeTabs = HashSet<Long>()
+
     fun isDesktopMode(tabId: Long): Boolean =
-        sessions[tabId]?.settings?.userAgentMode == GeckoSessionSettings.USER_AGENT_MODE_DESKTOP
+        desktopModeTabs.contains(tabId) ||
+            sessions[tabId]?.settings?.userAgentMode == GeckoSessionSettings.USER_AGENT_MODE_DESKTOP
 
     fun setDesktopMode(tabId: Long, desktop: Boolean) {
+        if (desktop) desktopModeTabs.add(tabId) else desktopModeTabs.remove(tabId)
         val s = sessions[tabId] ?: return
         s.settings.userAgentMode = if (desktop) {
             GeckoSessionSettings.USER_AGENT_MODE_DESKTOP
@@ -337,6 +342,15 @@ class GeckoHost(
         }
     }
 
+    fun removeDesktopMode(tabId: Long) {
+        desktopModeTabs.remove(tabId)
+    }
+
+    private fun headerIgnoreCase(headers: Map<String, String>, name: String): String? {
+        headers[name]?.let { return it }
+        return headers.entries.firstOrNull { it.key.equals(name, ignoreCase = true) }?.value
+    }
+
     private fun getOrCreateSession(
         tabId: Long,
         isPrivate: Boolean,
@@ -348,6 +362,10 @@ class GeckoHost(
         val settings = GeckoSessionSettings.Builder()
             .usePrivateMode(isPrivate)
             .useTrackingProtection(initialTrackingProtection)
+            .userAgentMode(
+                if (desktopModeTabs.contains(tabId)) GeckoSessionSettings.USER_AGENT_MODE_DESKTOP
+                else GeckoSessionSettings.USER_AGENT_MODE_MOBILE
+            )
             .build()
         val session = GeckoSession(settings)
 
@@ -357,12 +375,13 @@ class GeckoHost(
                 request: GeckoSession.NavigationDelegate.LoadRequest
             ): GeckoResult<AllowOrDeny> {
                 val uri = request.uri
-                if (request.hasUserGesture && (uri.startsWith("mailto:") || uri.startsWith("tel:"))) {
+                val lowerUri = uri.lowercase()
+                if (request.hasUserGesture && (lowerUri.startsWith("mailto:") || lowerUri.startsWith("tel:") || lowerUri.startsWith("sms:"))) {
                     if (callbacks.onExternalScheme(uri)) {
                         return GeckoResult.fromValue(AllowOrDeny.DENY)
                     }
                 }
-                if (uri.startsWith("http://") || uri.startsWith("https://")) {
+                if (lowerUri.startsWith("http://") || lowerUri.startsWith("https://")) {
                     s.settings.useTrackingProtection = callbacks.isProtectionEnabledForUrl(uri)
                 }
                 return GeckoResult.fromValue(AllowOrDeny.ALLOW)
@@ -373,7 +392,8 @@ class GeckoHost(
                 request: GeckoSession.NavigationDelegate.LoadRequest
             ): GeckoResult<AllowOrDeny> {
                 val uri = request.uri
-                if (uri.startsWith("http://") || uri.startsWith("https://")) {
+                val lowerUri = uri.lowercase()
+                if (lowerUri.startsWith("http://") || lowerUri.startsWith("https://")) {
                     if (callbacks.shouldBlockSubframe(tabId, uri, request.triggerUri)) {
                         return GeckoResult.fromValue(AllowOrDeny.DENY)
                     }
@@ -387,7 +407,7 @@ class GeckoHost(
                 perms: MutableList<GeckoSession.PermissionDelegate.ContentPermission>,
                 hasUserGesture: Boolean
             ) {
-                if (!url.isNullOrEmpty() && (url.startsWith("http://") || url.startsWith("https://"))) {
+                if (!url.isNullOrEmpty()) {
                     callbacks.onLocationChange(tabId, url)
                 }
             }
@@ -404,7 +424,8 @@ class GeckoHost(
 
             override fun onNewSession(s: GeckoSession, uri: String): GeckoResult<GeckoSession> {
                 val newId = callbacks.onOpenNewTabRequest(uri, isPrivate)
-                if (newId < 0L) {
+                // Normal tab IDs are >= 1, private tab IDs are <= -1; 0L is the failure sentinel.
+                if (newId == 0L) {
                     return GeckoResult.fromValue(null)
                 }
                 // GeckoView requires onNewSession to return an UNOPENED GeckoSession;
@@ -437,17 +458,25 @@ class GeckoHost(
                 } else {
                     ""
                 }
+                val isLight = latestIsLight
+                val bg = if (isLight) "#f4f5f7" else "#1a1b1f"
+                val cardBg = if (isLight) "#ffffff" else "#22242a"
+                val fg = if (isLight) "#14161c" else "#eef0f4"
+                val muted = if (isLight) "#5a6070" else "#9397a3"
+                val border = if (isLight) "rgba(0,0,0,.10)" else "rgba(255,255,255,.10)"
+                val btnBg = if (isLight) "#14161c" else "#ffffff"
+                val btnFg = if (isLight) "#ffffff" else "#0c0d10"
                 val html = """
                     <!doctype html>
                     <html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
                     <style>
                     body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;
-                    background:#1a1b1f;color:#eef0f4;font-family:system-ui,-apple-system,sans-serif;padding:24px;box-sizing:border-box;}
-                    .card{max-width:420px;width:100%;background:#22242a;border:1px solid rgba(255,255,255,.10);
+                    background:$bg;color:$fg;font-family:system-ui,-apple-system,sans-serif;padding:24px;box-sizing:border-box;}
+                    .card{max-width:420px;width:100%;background:$cardBg;border:1px solid $border;
                     border-radius:18px;padding:22px;}
                     h1{margin:0 0 8px;font-size:18px;font-weight:600;}
-                    p{margin:0 0 14px;color:#9397a3;font-size:13px;word-break:break-word;line-height:1.45;}
-                    .btn{display:inline-block;background:#ffffff;color:#0c0d10;border:none;border-radius:999px;
+                    p{margin:0 0 14px;color:$muted;font-size:13px;word-break:break-word;line-height:1.45;}
+                    .btn{display:inline-block;background:$btnBg;color:$btnFg;border:none;border-radius:999px;
                     padding:10px 18px;font-size:14px;font-weight:600;text-decoration:none;}
                     </style></head><body><div class="card">
                     <h1>Не удалось открыть страницу</h1>
@@ -500,12 +529,13 @@ class GeckoHost(
             }
 
             override fun onExternalResponse(s: GeckoSession, response: WebResponse) {
+                if (attachedTabId != tabId) return
                 val uri = response.uri
-                if (uri.startsWith("http://") || uri.startsWith("https://")) {
-                    val mime = response.headers["content-type"] ?: response.headers["Content-Type"] ?: ""
-                    val disp = response.headers["content-disposition"] ?: response.headers["Content-Disposition"]
-                    val len = (response.headers["content-length"] ?: response.headers["Content-Length"])
-                        ?.toLongOrNull() ?: 0L
+                val lowerUri = uri.lowercase()
+                if (lowerUri.startsWith("http://") || lowerUri.startsWith("https://")) {
+                    val mime = headerIgnoreCase(response.headers, "content-type") ?: ""
+                    val disp = headerIgnoreCase(response.headers, "content-disposition")
+                    val len = headerIgnoreCase(response.headers, "content-length")?.toLongOrNull() ?: 0L
                     callbacks.onDownloadRequest(uri, mime, disp, len, s.settings.usePrivateMode)
                 }
             }
@@ -531,6 +561,9 @@ class GeckoHost(
                 s: GeckoSession,
                 perm: GeckoSession.PermissionDelegate.ContentPermission
             ): GeckoResult<Int> {
+                if (attachedTabId != tabId) {
+                    return GeckoResult.fromValue(GeckoSession.PermissionDelegate.ContentPermission.VALUE_DENY)
+                }
                 val label = when (perm.permission) {
                     GeckoSession.PermissionDelegate.PERMISSION_GEOLOCATION -> "геолокацию"
                     GeckoSession.PermissionDelegate.PERMISSION_DESKTOP_NOTIFICATION -> "уведомления"
@@ -540,14 +573,21 @@ class GeckoHost(
                     GeckoSession.PermissionDelegate.PERMISSION_AUTOPLAY_AUDIBLE -> return GeckoResult.fromValue(
                         GeckoSession.PermissionDelegate.ContentPermission.VALUE_DENY
                     )
-                    GeckoSession.PermissionDelegate.PERMISSION_PERSISTENT_STORAGE -> "постоянное хранилище"
+                    GeckoSession.PermissionDelegate.PERMISSION_PERSISTENT_STORAGE -> {
+                        if (s.settings.usePrivateMode) {
+                            return GeckoResult.fromValue(GeckoSession.PermissionDelegate.ContentPermission.VALUE_DENY)
+                        }
+                        "постоянное хранилище"
+                    }
                     GeckoSession.PermissionDelegate.PERMISSION_MEDIA_KEY_SYSTEM_ACCESS -> "защищённый медиаконтент (DRM)"
-                    else -> "специальное разрешение"
+                    else -> return GeckoResult.fromValue(
+                        GeckoSession.PermissionDelegate.ContentPermission.VALUE_DENY
+                    )
                 }
                 val origin = formatOrigin(perm.uri)
                 val result = GeckoResult<Int>()
                 val answered = java.util.concurrent.atomic.AtomicBoolean(false)
-                callbacks.onRequestContentPermission(origin, label) { allow ->
+                callbacks.onRequestContentPermission(origin, label, s.settings.usePrivateMode) { allow ->
                     if (answered.compareAndSet(false, true)) {
                         result.complete(
                             if (allow) GeckoSession.PermissionDelegate.ContentPermission.VALUE_ALLOW
@@ -565,6 +605,10 @@ class GeckoHost(
                 audio: Array<out GeckoSession.PermissionDelegate.MediaSource>?,
                 callback: GeckoSession.PermissionDelegate.MediaCallback
             ) {
+                if (attachedTabId != tabId) {
+                    callback.reject()
+                    return
+                }
                 val parts = ArrayList<String>()
                 if (!video.isNullOrEmpty()) parts.add("камеру")
                 if (!audio.isNullOrEmpty()) parts.add("микрофон")
@@ -574,7 +618,7 @@ class GeckoHost(
                 }
                 val origin = formatOrigin(uri)
                 val answered = java.util.concurrent.atomic.AtomicBoolean(false)
-                callbacks.onRequestContentPermission(origin, parts.joinToString(" и ")) { allow ->
+                callbacks.onRequestContentPermission(origin, parts.joinToString(" и "), s.settings.usePrivateMode) { allow ->
                     if (answered.compareAndSet(false, true)) {
                         if (allow) {
                             callback.grant(video?.firstOrNull(), audio?.firstOrNull())
@@ -647,18 +691,19 @@ class GeckoHost(
     }
 
     private fun formatOrigin(raw: String): String {
+        val cleanRaw = raw.replace(Regex("[\\r\\n\\t\\u0000-\\u001F\\u200E\\u200F\\u061C\\u202A-\\u202E\\u2066-\\u2069]"), "")
         return try {
-            val u = Uri.parse(raw)
+            val u = Uri.parse(cleanRaw)
             val scheme = u.scheme
             val host = u.host
             if (!scheme.isNullOrBlank() && !host.isNullOrBlank()) {
                 val port = if (u.port > 0) ":${u.port}" else ""
                 "$scheme://$host$port"
             } else {
-                raw
+                cleanRaw.take(80)
             }
         } catch (_: Exception) {
-            raw
+            cleanRaw.take(80)
         }
     }
 
@@ -769,9 +814,15 @@ class GeckoHost(
                                                         pushShieldConfigToPort(p, latestShieldConfig)
                                                     }
                                                 }
-                                                "debug" -> android.util.Log.i("QuellDiag", "ext: ${obj.optString("msg")}")
+                                                "debug" -> {
+                                                    val safe = obj.optString("msg")
+                                                        .replace('\n', ' ')
+                                                        .replace('\r', ' ')
+                                                        .take(240)
+                                                    android.util.Log.i("QuellDiag", "ext: $safe")
+                                                }
                                                 "blocked" -> {
-                                                    val count = obj.optLong("count", 0L)
+                                                    val count = obj.optLong("count", 0L).coerceIn(0L, 500L)
                                                     if (count > 0L) {
                                                         activeCallbacks?.onShieldBlocked(count, "ext")
                                                     }

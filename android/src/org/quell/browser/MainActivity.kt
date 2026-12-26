@@ -229,6 +229,7 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
             override fun currentPrivacy(): PrivacyConfig = privacyConfig
             override fun isCoreOpen(): Boolean = !isDestroyedFlag && core.isOpen()
             override fun onVisibilityChanged(anyVisible: Boolean) = syncChromeVisibility()
+            override fun isCurrentTabPrivate(): Boolean = activeTab?.isPrivate == true
         })
 
         wireControls()
@@ -260,10 +261,12 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
             if (isFullScreen) {
                 activeTab?.let { geckoHost.exitFullScreen(it.id) }
             }
-            if (intent.getBooleanExtra("org.quell.browser.OPEN_NEW_TAB", false)) {
+            val openNew = intent.getBooleanExtra("org.quell.browser.OPEN_NEW_TAB", false) ||
+                activeTab?.isPrivate == true
+            if (openNew) {
                 val cur = activeTab
-                if (cur != null && (!cur.url.isNullOrBlank() || !cur.sessionState.isNullOrBlank())) {
-                    createAndSwitchNewTab()
+                if (cur != null && (cur.isPrivate || !cur.url.isNullOrBlank() || !cur.sessionState.isNullOrBlank())) {
+                    createAndSwitchNewTab(isPrivate = false)
                 }
             }
             navigateInput(incoming)
@@ -606,6 +609,7 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
         val dockLp = bottomDock.layoutParams as FrameLayout.LayoutParams
         val geckoLp = geckoContainer.layoutParams as FrameLayout.LayoutParams
 
+        val findOpen = findBar?.visibility == View.VISIBLE
         if (isBottomBar) {
             topLp.gravity = Gravity.BOTTOM
             topLp.bottomMargin = navBarInsetPx + dp(70)
@@ -613,8 +617,12 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
             topBar.setPadding(pad12, pad8, pad12, pad8)
             dockLp.bottomMargin = navBarInsetPx + dp(12)
             progLp.gravity = Gravity.TOP
-            progLp.topMargin = statusBarInsetPx
-            geckoLp.topMargin = if (isFullScreen) 0 else statusBarInsetPx
+            progLp.topMargin = if (findOpen) statusBarInsetPx + dp(60) else statusBarInsetPx
+            geckoLp.topMargin = when {
+                isFullScreen -> 0
+                findOpen -> statusBarInsetPx + dp(62)
+                else -> statusBarInsetPx
+            }
             geckoLp.bottomMargin = if (isFullScreen) 0 else navBarInsetPx + dp(132)
         } else {
             topLp.gravity = Gravity.TOP
@@ -662,8 +670,16 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
         geckoView?.setBackgroundColor(pal.bg)
 
         val wpPath = themeConfig.wallpaperPath
-        val wpFile = if (!wpPath.isNullOrBlank()) File(wpPath) else null
-        if (wpFile != null && wpFile.isFile) {
+        val filesRoot = try { filesDir.canonicalFile } catch (_: Exception) { filesDir }
+        val wpFile = if (!wpPath.isNullOrBlank()) {
+            try {
+                val cand = File(wpPath).canonicalFile
+                if (cand.path.startsWith(filesRoot.path + File.separator) && cand.isFile) cand else null
+            } catch (_: Exception) {
+                null
+            }
+        } else null
+        if (wpFile != null) {
             val mtime = wpFile.lastModified()
             if (cachedWallpaperPath != wpPath || cachedWallpaperMtime != mtime || cachedWallpaperBitmap == null) {
                 cachedWallpaperBitmap = BitmapFactory.decodeFile(wpPath)
@@ -736,8 +752,13 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
         searchInput.setTextColor(pal.textPrimary)
         searchInput.setHintTextColor(pal.textMuted)
         btnCloseSearch.setTextColor(pal.textMuted)
+        val opaqueFindBg = Color.rgb(
+            Color.red(pal.chromeBase),
+            Color.green(pal.chromeBase),
+            Color.blue(pal.chromeBase)
+        )
         findBar?.background = GradientDrawable().apply {
-            setColor(pal.cardFill)
+            setColor(opaqueFindBg)
             cornerRadius = dp(999).toFloat()
             setStroke(dp(1), pal.dividerStrong)
         }
@@ -988,12 +1009,17 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
         }
         if (findBar == null) {
             val pal = ThemePalette.from(themeConfig)
+            val opaqueFindBg = Color.rgb(
+                Color.red(pal.chromeBase),
+                Color.green(pal.chromeBase),
+                Color.blue(pal.chromeBase)
+            )
             val bar = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
                 setPadding(dp(12), dp(4), dp(8), dp(4))
                 background = GradientDrawable().apply {
-                    setColor(pal.cardFill)
+                    setColor(opaqueFindBg)
                     cornerRadius = dp(999).toFloat()
                     setStroke(dp(1), pal.dividerStrong)
                 }
@@ -1109,6 +1135,7 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
         }
         findBar?.visibility = View.VISIBLE
         syncChromeVisibility()
+        applyChromeInsets()
         findInput?.requestFocus()
         val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
         imm?.restartInput(findInput)
@@ -1125,6 +1152,7 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
         findCounter?.text = ""
         findBar?.visibility = View.GONE
         syncChromeVisibility()
+        applyChromeInsets()
     }
 
     private fun syncChromeVisibility() {
@@ -1310,19 +1338,27 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
     }
 
     private fun closeTabById(tabId: Long) {
-        if (activeTab?.id == tabId) closeFindBar()
+        val wasActive = activeTab?.id == tabId
+        if (wasActive) closeFindBar()
         tabTitles.remove(tabId)
         tabUrls.remove(tabId)
         tabAudioPlaying.remove(tabId)
         lastRecoveryMs.remove(tabId)
+        geckoHost.removeDesktopMode(tabId)
         val (nextActive, effects) = core.closeTab(tabId)
-        if (nextActive != null) {
-            activeTab = nextActive
-            if (!nextActive.url.isNullOrEmpty() || !nextActive.sessionState.isNullOrEmpty()) {
-                ensureGeckoViewAttached()
+        if (wasActive) {
+            if (nextActive != null) {
+                activeTab = nextActive
+                if (!nextActive.url.isNullOrEmpty() || !nextActive.sessionState.isNullOrEmpty()) {
+                    ensureGeckoViewAttached()
+                }
+                geckoHost.applyEffects(effects) { id -> findTabById(id) }
+                renderActiveTab(nextActive, core.listTabs(true).size)
             }
-            geckoHost.applyEffects(effects) { id -> findTabById(id) }
-            renderActiveTab(nextActive, core.listTabs(true).size)
+        } else {
+            // Only evict the closed background tab; keep the foreground tab and FLAG_SECURE intact!
+            geckoHost.applyEffects(effects.filter { it is EngineEffect.EvictAndClose }) { id -> findTabById(id) }
+            tabCountBadge.text = core.listTabs(true).size.coerceAtLeast(1).toString()
         }
         if (tabsOverlay?.visibility == View.VISIBLE) refreshTabsOverlayList()
     }
@@ -1775,6 +1811,16 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
     override fun onLocationChange(tabId: Long, url: String) {
         runOnUiThread {
             if (isDestroyedFlag || !core.isOpen()) return@runOnUiThread
+            val isWeb = url.startsWith("http://", ignoreCase = true) ||
+                url.startsWith("https://", ignoreCase = true)
+            if (!isWeb) {
+                if (activeTab?.id == tabId) {
+                    val label = url.substringBefore(':').ifBlank { "page" }.take(24)
+                    urlDisplay.text = label
+                    urlDisplay.setTextColor(ThemePalette.from(themeConfig).textMuted)
+                }
+                return@runOnUiThread
+            }
             val prevUrl = tabUrls[tabId]
             val titleForUrl = if (prevUrl == url) {
                 tabTitles[tabId].orEmpty()
@@ -1835,13 +1881,14 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
     }
 
     override fun onOpenNewTabRequest(url: String, isPrivate: Boolean): Long {
-        if (isDestroyedFlag || !core.isOpen()) return -1L
-        val (newTab, effects) = core.createTab(isPrivate)
+        if (isDestroyedFlag || !core.isOpen()) return 0L
+        val (newTab, effects) = core.createTab(isPrivate, isPopup = true)
         val createdTab = newTab.copy(url = url)
         activeTab = createdTab
         geckoHost.applyEffects(effects, skipActivateTabId = newTab.id) { id -> findTabById(id) }
         runOnUiThread {
             if (isDestroyedFlag || !core.isOpen()) return@runOnUiThread
+            closeFindBar()
             ensureGeckoViewAttached()
             renderActiveTab(createdTab, core.listTabs(true).size)
         }
@@ -1891,14 +1938,39 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
         }
     }
 
-    override fun onExternalScheme(uri: String): Boolean = try {
-        val intent = Intent(Intent.ACTION_VIEW, Uri.parse(uri)).apply {
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    override fun onExternalScheme(uri: String): Boolean {
+        val parsed = try { Uri.parse(uri) } catch (_: Exception) { return false }
+        val scheme = parsed.scheme?.lowercase() ?: return false
+        if (scheme !in setOf("mailto", "tel", "sms", "market", "geo")) return false
+        val launch = {
+            try {
+                val intent = Intent(Intent.ACTION_VIEW, parsed).apply {
+                    addCategory(Intent.CATEGORY_BROWSABLE)
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                startActivity(intent)
+            } catch (_: Exception) {
+                Toast.makeText(this, "Нет приложения для $scheme:", Toast.LENGTH_SHORT).show()
+            }
         }
-        startActivity(intent)
-        true
-    } catch (_: Exception) {
-        false
+        if (activeTab?.isPrivate == true) {
+            runOnUiThread {
+                if (isDestroyedFlag) return@runOnUiThread
+                val dlg = AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+                    .setTitle("Открыть внешнее приложение?")
+                    .setMessage("Приватная вкладка хочет открыть ссылку ($scheme:).")
+                    .setPositiveButton("Открыть") { _, _ -> launch() }
+                    .setNegativeButton("Отмена", null)
+                    .create()
+                dlg.window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+                dlg.show()
+                activeDialogs.removeAll { !it.isShowing }
+                activeDialogs.add(dlg)
+            }
+            return true
+        }
+        launch()
+        return true
     }
 
     override fun onAudioStateChanged(tabId: Long, isPlaying: Boolean) {
@@ -1954,14 +2026,23 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
     ) {
         runOnUiThread {
             if (isDestroyedFlag || !core.isOpen()) return@runOnUiThread
+            val isHttp = url.startsWith("http://", ignoreCase = true)
+            if (isHttp && privacyConfig.httpsOnly && !isLocalHttpUrl(url)) {
+                Toast.makeText(this, "HTTPS-Only: небезопасная HTTP-загрузка заблокирована", Toast.LENGTH_LONG).show()
+                return@runOnUiThread
+            }
             val cleanMime = mimeType.substringBefore(';').trim()
             val guessed = URLUtil.guessFileName(url, contentDisposition, cleanMime.ifBlank { null })
             val filename = sanitizeFilename(guessed)
-            val origin = extractCleanHost(url) ?: url
-            val privacyNote = if (isPrivate) "\n(Приватная вкладка: не сохраняется в списке загрузок)" else ""
+            val schemeLabel = if (isHttp) "http://" else "https://"
+            val origin = extractCleanHost(url)?.let { "$schemeLabel$it" } ?: url
+            val httpWarn = if (isHttp) "\nВнимание: незашифрованное HTTP-соединение" else ""
+            val privacyNote = if (isPrivate) {
+                "\nВнимание: системный DownloadManager выполняется вне приватной сессии (в истории Quell не сохраняется)."
+            } else ""
             val dlg = AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
                 .setTitle("Скачать файл?")
-                .setMessage("$filename\nИсточник: $origin$privacyNote")
+                .setMessage("$filename\nИсточник: $origin$httpWarn$privacyNote")
                 .setPositiveButton("Скачать") { _, _ ->
                     val startDl = {
                         try {
@@ -2012,6 +2093,7 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
     override fun onRequestContentPermission(
         origin: String,
         permissionLabel: String,
+        isPrivate: Boolean,
         onDecision: (Boolean) -> Unit
     ) {
         runOnUiThread {
@@ -2026,7 +2108,7 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
                 .setNegativeButton("Запретить") { _, _ -> onDecision(false) }
                 .setOnCancelListener { onDecision(false) }
                 .create()
-            if (activeTab?.isPrivate == true) {
+            if (isPrivate || activeTab?.isPrivate == true) {
                 dlg.window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
             }
             dlg.show()
@@ -2036,12 +2118,24 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
     }
 
     override fun onRequestAndroidPermissions(permissions: Array<String>, onResult: (Boolean) -> Unit) {
+        val allowed = setOf(
+            android.Manifest.permission.CAMERA,
+            android.Manifest.permission.RECORD_AUDIO,
+            android.Manifest.permission.ACCESS_FINE_LOCATION,
+            android.Manifest.permission.ACCESS_COARSE_LOCATION,
+            "android.permission.POST_NOTIFICATIONS"
+        )
         runOnUiThread {
             if (isDestroyedFlag) {
                 onResult(false)
                 return@runOnUiThread
             }
-            val missing = permissions.filter { checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }
+            val filtered = permissions.filter { it in allowed }
+            if (filtered.isEmpty()) {
+                onResult(false)
+                return@runOnUiThread
+            }
+            val missing = filtered.filter { checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }
             if (missing.isEmpty()) {
                 onResult(true)
                 return@runOnUiThread
@@ -2072,6 +2166,22 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
     private fun findTabById(tabId: Long): TabRecord? {
         if (activeTab?.id == tabId) return activeTab
         return core.listTabs(true).firstOrNull { it.id == tabId }
+    }
+
+    private fun isLocalHttpUrl(url: String): Boolean {
+        val rawHost = try { Uri.parse(url).host?.trim()?.trimEnd('.')?.lowercase() } catch (_: Exception) { null }
+            ?: return false
+        if (rawHost == "localhost" || rawHost.endsWith(".local")) return true
+        val host = rawHost.removePrefix("[").removeSuffix("]")
+        val isIpLiteral = host.all { it in '0'..'9' || it == '.' } ||
+            (host.contains(':') && host.all { it in '0'..'9' || it in 'a'..'f' || it == ':' || it == '.' })
+        if (!isIpLiteral) return false
+        return try {
+            val addr = java.net.InetAddress.getByName(host)
+            addr.isLoopbackAddress || addr.isSiteLocalAddress || addr.isLinkLocalAddress
+        } catch (_: Exception) {
+            false
+        }
     }
 
     private fun extractCleanHost(url: String): String? = try {

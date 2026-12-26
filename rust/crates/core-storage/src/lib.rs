@@ -319,7 +319,7 @@ impl Storage {
                 "SELECT id, url, title, visit_count, last_visit_ms
                  FROM history ORDER BY last_visit_ms DESC LIMIT ?1",
             )?;
-            let rows = stmt.query_map(params![limit as i64], Self::row_to_history)?;
+            let rows = stmt.query_map(params![limit.min(500) as i64], Self::row_to_history)?;
             for r in rows {
                 out.push(r?);
             }
@@ -336,7 +336,7 @@ impl Storage {
                  WHERE lower(url) LIKE ?1 ESCAPE '\\' OR lower(title) LIKE ?1 ESCAPE '\\'
                  ORDER BY visit_count DESC, last_visit_ms DESC LIMIT ?2",
             )?;
-            let rows = stmt.query_map(params![pat, limit as i64], Self::row_to_history)?;
+            let rows = stmt.query_map(params![pat, limit.min(500) as i64], Self::row_to_history)?;
             for r in rows {
                 out.push(r?);
             }
@@ -404,7 +404,7 @@ impl Storage {
             "SELECT id, url, filename, mime_type, size_bytes, status, local_path, created_ms
              FROM downloads ORDER BY created_ms DESC LIMIT ?1",
         )?;
-        let rows = stmt.query_map(params![limit as i64], |r| {
+        let rows = stmt.query_map(params![limit.min(500) as i64], |r| {
             Ok(DownloadRecord {
                 id: r.get(0)?,
                 url: r.get(1)?,
@@ -466,7 +466,7 @@ impl Storage {
             "SELECT id, url, title, folder, created_ms
              FROM bookmarks ORDER BY created_ms DESC LIMIT ?1",
         )?;
-        let rows = stmt.query_map(params![limit as i64], |r| {
+        let rows = stmt.query_map(params![limit.min(500) as i64], |r| {
             Ok(BookmarkRecord {
                 id: r.get(0)?,
                 url: r.get(1)?,

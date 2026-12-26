@@ -31,6 +31,14 @@ const BLOCKED_SCHEMES: &[&str] = &[
     "vbscript",
     "ms-msdt",
     "search-ms",
+    "intent",
+    "android-app",
+    "market",
+    "chrome",
+    "about",
+    "resource",
+    "view-source",
+    "filesystem",
 ];
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -48,25 +56,53 @@ pub struct Suggestion {
     pub source: String, // "bookmark" | "history"
 }
 
-pub fn is_blocked_scheme(raw: &str) -> Option<&'static str> {
-    // WHATWG URL parser strips ASCII tabs/newlines inside schemes; normalize before checking
-    let sanitized: String = raw
-        .trim()
+fn strip_c0_controls(raw: &str) -> String {
+    raw.trim()
         .chars()
-        .filter(|c| !matches!(c, '\t' | '\n' | '\r'))
-        .collect();
-    let (scheme, _) = sanitized.split_once(':')?;
-    if !scheme
-        .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'-' || b == b'.')
+        .filter(|c| !((*c as u32) < 0x20 || *c == '\u{007F}'))
+        .collect()
+}
+
+fn strip_controls_and_bidi(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| {
+            !c.is_control()
+                && !matches!(
+                    *c,
+                    '\u{200E}'
+                        | '\u{200F}'
+                        | '\u{061C}'
+                        | '\u{202A}'..='\u{202E}'
+                        | '\u{2066}'..='\u{2069}'
+                )
+        })
+        .collect()
+}
+
+pub fn is_blocked_scheme(raw: &str) -> Option<&'static str> {
+    // Strip ASCII C0 controls (< 0x20, keeping regular space ' '!) before checking scheme syntax
+    let sanitized = strip_c0_controls(raw);
+    let (scheme, after) = sanitized.split_once(':')?;
+    if scheme.is_empty()
+        || !scheme
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'-' || b == b'.')
     {
         return None;
     }
     let lower = scheme.to_ascii_lowercase();
-    BLOCKED_SCHEMES
-        .iter()
-        .copied()
-        .find(|blocked| *blocked == lower)
+    if matches!(lower.as_str(), "http" | "https") {
+        return None;
+    }
+    if let Some(found) = BLOCKED_SCHEMES.iter().copied().find(|b| *b == lower) {
+        return Some(found);
+    }
+    // Only treat unknown prefixes as blocked schemes when formatted like a URI (`scheme://...`);
+    // allow normal search queries like "site:github.com rust", "std::vec::Vec", "rust Error: not found".
+    if after.starts_with("//") {
+        return Some("unsupported_scheme");
+    }
+    None
 }
 
 pub fn strip_tracking_params(raw_url: &str) -> String {
@@ -110,21 +146,29 @@ pub fn resolve_input(raw: &str, search_template: Option<&str>) -> ResolvedNaviga
         };
     }
 
-    // Direct http(s) URL
+    // Direct http(s) URL (reject userinfo spoofing like user:pass@host)
     if let Ok(parsed) = Url::parse(input) {
         if matches!(parsed.scheme(), "http" | "https") && parsed.host_str().is_some() {
+            if !parsed.username().is_empty() || parsed.password().is_some() {
+                return ResolvedNavigation::Blocked {
+                    reason: "userinfo_not_allowed".to_string(),
+                };
+            }
             return ResolvedNavigation::OpenUrl {
                 url: strip_tracking_params(parsed.as_str()),
             };
         }
     }
 
-    // Domain-like or local IPv4/localhost input without scheme (no whitespace)
-    if !input.chars().any(char::is_whitespace) && looks_like_host(input) {
+    // Domain-like or local IP/localhost input without scheme (no whitespace, no userinfo '@')
+    if !input.chars().any(char::is_whitespace) && !input.contains('@') && looks_like_host(input) {
         let default_scheme = if is_local_host(input) { "http" } else { "https" };
         let candidate = format!("{default_scheme}://{input}");
         if let Ok(parsed) = Url::parse(&candidate) {
-            if parsed.host_str().is_some() {
+            if parsed.host_str().is_some()
+                && parsed.username().is_empty()
+                && parsed.password().is_none()
+            {
                 return ResolvedNavigation::OpenUrl {
                     url: strip_tracking_params(parsed.as_str()),
                 };
@@ -132,44 +176,60 @@ pub fn resolve_input(raw: &str, search_template: Option<&str>) -> ResolvedNaviga
         }
     }
 
-    // Fallback: search query
+    // Fallback: search query (strip control and BiDi override/isolate chars)
+    let clean_query = strip_controls_and_bidi(input);
     let template = search_template.unwrap_or(DEFAULT_SEARCH_TEMPLATE);
-    let encoded: String = url::form_urlencoded::byte_serialize(input.as_bytes()).collect();
+    let encoded: String = url::form_urlencoded::byte_serialize(clean_query.as_bytes()).collect();
     let search_url = template.replace("%s", &encoded);
     ResolvedNavigation::Search {
         url: search_url,
-        query: input.to_string(),
+        query: clean_query,
     }
 }
 
 fn extract_host_only(input: &str) -> &str {
-    let host_part = input.split(['/', '?', '#']).next().unwrap_or(input);
-    host_part.split(':').next().unwrap_or(host_part)
+    let host_part = input.split(['/', '?', '#', '\\']).next().unwrap_or(input);
+    let no_userinfo = host_part
+        .rsplit_once('@')
+        .map(|(_, h)| h)
+        .unwrap_or(host_part);
+    if let Some(rest) = no_userinfo.strip_prefix('[') {
+        if let Some((v6, _)) = rest.split_once(']') {
+            return v6;
+        }
+    }
+    no_userinfo.split(':').next().unwrap_or(no_userinfo)
 }
 
-fn is_ipv4(host: &str) -> bool {
-    let mut count = 0;
-    for part in host.split('.') {
-        if part.is_empty() || part.parse::<u8>().is_err() {
-            return false;
+fn is_ip_local(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => v4.is_loopback() || v4.is_private() || v4.is_link_local(),
+        std::net::IpAddr::V6(v6) => {
+            v6.is_loopback()
+                || (v6.segments()[0] & 0xfe00) == 0xfc00
+                || (v6.segments()[0] & 0xffc0) == 0xfe80
         }
-        count += 1;
     }
-    count == 4
 }
 
 fn is_local_host(input: &str) -> bool {
-    let host = extract_host_only(input);
-    host.eq_ignore_ascii_case("localhost")
-        || host.starts_with("127.")
-        || host.starts_with("192.168.")
-        || host.starts_with("10.")
-        || host.ends_with(".local")
+    let host = extract_host_only(input).trim_end_matches('.');
+    if host.eq_ignore_ascii_case("localhost") || host.to_ascii_lowercase().ends_with(".local") {
+        return true;
+    }
+    host.parse::<std::net::IpAddr>()
+        .map(is_ip_local)
+        .unwrap_or(false)
 }
 
 fn looks_like_host(input: &str) -> bool {
-    let host_only = extract_host_only(input);
-    if host_only.eq_ignore_ascii_case("localhost") || is_ipv4(host_only) {
+    if input.contains('@') {
+        return false;
+    }
+    let host_only = extract_host_only(input).trim_end_matches('.');
+    if host_only.eq_ignore_ascii_case("localhost")
+        || host_only.parse::<std::net::IpAddr>().is_ok()
+    {
         return true;
     }
     let Some((_, tld)) = host_only.rsplit_once('.') else {
@@ -178,7 +238,8 @@ fn looks_like_host(input: &str) -> bool {
     !host_only.starts_with('.')
         && !host_only.contains("..")
         && tld.len() >= 2
-        && tld.bytes().all(|b| b.is_ascii_alphabetic() || b.is_ascii_digit())
+        && tld.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        && tld.bytes().any(|b| b.is_ascii_alphabetic())
 }
 
 pub fn rank_suggestions(
@@ -296,5 +357,60 @@ mod tests {
             resolve_input("quell browser rust", None),
             ResolvedNavigation::Search { .. }
         ));
+    }
+
+    #[test]
+    fn hardens_userinfo_c0_schemes_and_local_prefix_domains() {
+        // Public domains starting with 10./127./192.168. must stay HTTPS
+        assert_eq!(
+            resolve_input("10.com", None),
+            ResolvedNavigation::OpenUrl {
+                url: "https://10.com/".to_string()
+            }
+        );
+        assert_eq!(
+            resolve_input("127.example.org", None),
+            ResolvedNavigation::OpenUrl {
+                url: "https://127.example.org/".to_string()
+            }
+        );
+        assert_eq!(
+            resolve_input("192.168.evil.com", None),
+            ResolvedNavigation::OpenUrl {
+                url: "https://192.168.evil.com/".to_string()
+            }
+        );
+        // Email must fall back to search, userinfo URLs blocked
+        assert!(matches!(
+            resolve_input("user@example.com", None),
+            ResolvedNavigation::Search { .. }
+        ));
+        assert!(matches!(
+            resolve_input("http://127.0.0.1@evil.com/", None),
+            ResolvedNavigation::Blocked { .. }
+        ));
+        // C0-prefixed and non-http schemes blocked
+        assert!(matches!(
+            resolve_input("\x01javascript:alert(1)", None),
+            ResolvedNavigation::Blocked { .. }
+        ));
+        assert!(matches!(
+            resolve_input("intent://scan/#Intent;end", None),
+            ResolvedNavigation::Blocked { .. }
+        ));
+        // Ordinary search queries containing ':' must still route to Search (never blocked!)
+        for q in [
+            "site:github.com rust",
+            "filetype:pdf report",
+            "std::vec::Vec",
+            "rust Error: not found",
+            "C++: smart pointers",
+            "12:30pm",
+        ] {
+            assert!(
+                matches!(resolve_input(q, None), ResolvedNavigation::Search { .. }),
+                "expected Search for query: {q}"
+            );
+        }
     }
 }
