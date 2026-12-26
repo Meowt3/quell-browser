@@ -14,11 +14,23 @@ import org.mozilla.geckoview.GeckoView
 import org.mozilla.geckoview.MediaSession
 import org.mozilla.geckoview.StorageController
 import org.mozilla.geckoview.WebExtension
+import org.mozilla.geckoview.WebExtensionController
 import org.mozilla.geckoview.WebRequestError
 import org.mozilla.geckoview.WebResponse
 import org.quell.browser.core.EngineEffect
 import org.quell.browser.core.TabRecord
 import java.io.File
+import java.util.concurrent.ConcurrentHashMap
+
+data class UserExtensionInfo(
+    val id: String,
+    val name: String,
+    val version: String,
+    val enabled: Boolean,
+    val hasAction: Boolean,
+    val optionsPageUrl: String?,
+    val allowedInPrivateBrowsing: Boolean,
+)
 
 /**
  * Thin GeckoView runtime + session pool controlled exclusively by Rust's memory-governor
@@ -59,6 +71,18 @@ class GeckoHost(
             onDecision: (Boolean) -> Unit
         )
         fun onRequestAndroidPermissions(permissions: Array<String>, onResult: (Boolean) -> Unit)
+        fun onExtensionsChanged()
+        fun onOpenExtensionPopup(extId: String, title: String, session: GeckoSession)
+        fun onCloseExtensionPopup(session: GeckoSession)
+        fun onOpenExtensionTab(url: String)
+        fun isCurrentTabPrivate(): Boolean
+        fun onExtensionInstallPrompt(
+            name: String,
+            permissions: List<String>,
+            origins: List<String>,
+            dataCollection: List<String>,
+            onDecision: (Boolean) -> Unit
+        )
     }
 
     private val appContext = context.applicationContext
@@ -71,15 +95,20 @@ class GeckoHost(
 
     init {
         activeCallbacks = callbacks
+        activeHost = this
         latestShieldConfig = initialShieldConfig
         if (sharedRuntime != null) {
             pushShieldConfigToPort(shieldPort, initialShieldConfig)
+            syncUserExtensions(sharedRuntime!!)
         }
     }
 
     fun detachCallbacks() {
         if (activeCallbacks === callbacks) {
             activeCallbacks = null
+        }
+        if (activeHost === this) {
+            activeHost = null
         }
     }
     private val sessions = HashMap<Long, GeckoSession>()
@@ -89,6 +118,199 @@ class GeckoHost(
     private var geckoView: GeckoView? = null
     // Normal tab IDs are >= 1, private tab IDs are <= -1; 0L means no tab attached.
     private var attachedTabId: Long = 0L
+    private var activeExtSession: GeckoSession? = null
+
+    fun listUserExtensions(): List<UserExtensionInfo> =
+        userExtensions.values
+            .filter { it.id != SHIELD_EXT_ID }
+            .sortedBy { (it.metaData.name ?: it.id).lowercase() }
+            .map { ext ->
+                val action = userActions[ext.id]
+                val meta = ext.metaData
+                UserExtensionInfo(
+                    id = ext.id,
+                    name = meta.name?.takeIf { it.isNotBlank() } ?: ext.id,
+                    version = meta.version,
+                    enabled = meta.enabled,
+                    hasAction = action != null && (action.enabled != false),
+                    optionsPageUrl = meta.optionsPageUrl?.takeIf { it.isNotBlank() },
+                    allowedInPrivateBrowsing = meta.allowedInPrivateBrowsing,
+                )
+            }
+
+    fun loadExtensionRegistry() {
+        syncUserExtensions(runtime)
+    }
+
+    fun installExtensionFromFile(
+        xpiPath: String,
+        expectedExtId: String,
+        permissions: List<String>,
+        onResult: (Result<UserExtensionInfo>) -> Unit
+    ) {
+        val file = File(xpiPath)
+        if (!file.isFile || expectedExtId.equals(SHIELD_EXT_ID, true)) {
+            onResult(Result.failure(IllegalStateException("Недопустимый файл или ID расширения")))
+            return
+        }
+        val fileUri = Uri.fromFile(file).toString()
+        val rt = runtime
+        if (installInProgress) {
+            onResult(Result.failure(IllegalStateException("Дождитесь завершения установки")))
+            return
+        }
+        installInProgress = true
+        fun finish(result: Result<UserExtensionInfo>) {
+            pendingInstalls.remove(fileUri)
+            installInProgress = false
+            onResult(result)
+        }
+        fun fail(error: Throwable?) {
+            finish(Result.failure(IllegalStateException(formatInstallError(error), error)))
+        }
+        // Installing an existing ID is a replacement in Gecko. Never implicitly grant
+        // a new package access to the previous extension's data.
+        rt.webExtensionController.list().accept({ installed ->
+            if (installed == null) return@accept fail(null)
+            val ids = installed.map { it.id }.toSet()
+            if (expectedExtId in ids) {
+                return@accept fail(IllegalStateException("Расширение с таким ID уже установлено"))
+            }
+            val approval = Approval(expectedExtId, permissions.toSet(), ids)
+            pendingInstalls[fileUri] = approval
+            try {
+                rt.webExtensionController.install(fileUri, WebExtensionController.INSTALLATION_METHOD_FROM_FILE)
+                    .accept({ ext ->
+                        if (ext == null || ext.isBuiltIn || !approval.matches(ext.id)) {
+                            fail(IllegalStateException("Не подтверждён ID расширения"))
+                        } else {
+                            registerUserExtension(ext)
+                            finish(runCatching { listUserExtensions().first { it.id == ext.id } })
+                        }
+                    }, { fail(it) })
+            } catch (e: Exception) {
+                fail(e)
+            }
+        }, { fail(it) })
+    }
+
+    fun setExtensionEnabled(extId: String, enabled: Boolean, onDone: (Boolean) -> Unit) {
+        val rt = runtime
+        val ext = userExtensions[extId]
+        if (ext == null) {
+            syncUserExtensions(rt) {
+                val refreshed = userExtensions[extId]
+                if (refreshed == null) {
+                    onDone(false)
+                } else {
+                    toggleExtensionInternal(rt, refreshed, enabled, onDone)
+                }
+            }
+            return
+        }
+        toggleExtensionInternal(rt, ext, enabled, onDone)
+    }
+
+    private fun toggleExtensionInternal(
+        rt: GeckoRuntime,
+        ext: WebExtension,
+        enabled: Boolean,
+        onDone: (Boolean) -> Unit
+    ) {
+        val res = if (enabled) {
+            rt.webExtensionController.enable(ext, WebExtensionController.EnableSource.USER)
+        } else {
+            rt.webExtensionController.disable(ext, WebExtensionController.EnableSource.USER)
+        }
+        res.accept(
+            { updated ->
+                if (updated != null) {
+                    registerUserExtension(updated)
+                }
+                if (!enabled) {
+                    userActions.remove(ext.id)
+                }
+                activeCallbacks?.onExtensionsChanged()
+                onDone(true)
+            },
+            { err ->
+                android.util.Log.e("QuellDiag", "toggleExtension($enabled) failed: ${err?.message}", err)
+                onDone(false)
+            }
+        )
+    }
+
+    fun uninstallExtension(extId: String, onDone: (Boolean) -> Unit) {
+        val rt = runtime
+        if (extId == SHIELD_EXT_ID) return onDone(false)
+        rt.webExtensionController.list().accept({ installed ->
+            if (installed == null) return@accept onDone(false)
+            val ext = installed.firstOrNull { it.id == extId }
+            fun removed() {
+                userExtensions.remove(extId)
+                userActions.remove(extId)
+                activeCallbacks?.onExtensionsChanged()
+                onDone(true)
+            }
+            if (ext == null) removed()
+            else rt.webExtensionController.uninstall(ext).accept({ removed() }, { onDone(false) })
+        }, { onDone(false) })
+    }
+
+    fun triggerExtensionAction(extId: String): Boolean {
+        val ext = userExtensions[extId] ?: return false
+        if (!canUseExtension(ext)) return false
+        val action = userActions[extId] ?: return false
+        return try {
+            action.click()
+            true
+        } catch (e: Exception) {
+            android.util.Log.e("QuellDiag", "action.click failed for $extId: ${e.message}", e)
+            false
+        }
+    }
+
+    fun openExtensionOptions(extId: String): Boolean {
+        val ext = userExtensions[extId] ?: return false
+        val url = ext.metaData.optionsPageUrl ?: return false
+        if (!canUseExtension(ext) || !isExtensionUrl(ext, url)) return false
+        callbacks.onOpenExtensionTab(url)
+        return true
+    }
+
+    private fun markActiveExtensionSession(session: GeckoSession?) {
+        val rt = sharedRuntime ?: return
+        if (activeExtSession === session) return
+        activeExtSession?.let { prev ->
+            if (prev.isOpen) {
+                try {
+                    rt.webExtensionController.setTabActive(prev, false)
+                } catch (_: Exception) {}
+            }
+        }
+        activeExtSession = session
+        if (session != null && session.isOpen) {
+            try {
+                rt.webExtensionController.setTabActive(session, true)
+            } catch (_: Exception) {}
+        }
+    }
+
+    private fun formatInstallError(err: Throwable?): String {
+        val ex = err as? WebExtension.InstallException
+        if (ex != null) {
+            return when (ex.code) {
+                WebExtension.InstallException.ErrorCodes.ERROR_CORRUPT_FILE -> "Повреждённый архив расширения"
+                WebExtension.InstallException.ErrorCodes.ERROR_INCORRECT_HASH -> "Контрольная сумма расширения не совпала"
+                WebExtension.InstallException.ErrorCodes.ERROR_SIGNEDSTATE_REQUIRED -> "Требуется подпись расширения"
+                WebExtension.InstallException.ErrorCodes.ERROR_INCOMPATIBLE -> "Расширение несовместимо с этой версией GeckoView"
+                WebExtension.InstallException.ErrorCodes.ERROR_BLOCKLISTED -> "Расширение заблокировано списком безопасности"
+                WebExtension.InstallException.ErrorCodes.ERROR_USER_CANCELED -> "Установка отменена"
+                else -> "Ошибка установки (код ${ex.code})"
+            }
+        }
+        return err?.message ?: "Неизвестная ошибка установки"
+    }
 
     fun attachView(view: GeckoView) {
         geckoView = view
@@ -224,6 +446,7 @@ class GeckoHost(
         session.settings.useTrackingProtection = protect
         attachedTabId = tabId
         session.setActive(true)
+        markActiveExtensionSession(session)
         geckoView?.let { bindSessionToView(it, session) }
         session.loadUri(url)
     }
@@ -244,6 +467,7 @@ class GeckoHost(
                 is EngineEffect.Deactivate -> {
                     sessions[effect.tabId]?.setActive(false)
                     if (attachedTabId == effect.tabId && !hasActivate) {
+                        markActiveExtensionSession(null)
                         geckoView?.releaseSession()
                         attachedTabId = 0L
                     }
@@ -285,6 +509,7 @@ class GeckoHost(
     }
 
     fun closeAllSessions() {
+        markActiveExtensionSession(null)
         geckoView?.releaseSession()
         for (session in sessions.values) {
             if (session.isOpen) {
@@ -304,12 +529,14 @@ class GeckoHost(
         val existing = sessions[tabId]
         if (existing != null) {
             existing.setActive(true)
+            markActiveExtensionSession(existing)
             geckoView?.let { bindSessionToView(it, existing) }
             return
         }
 
         // Blank New Tab: do NOT spawn a GeckoSession/content process until user actually navigates.
         if (tab == null || (tab.url.isNullOrEmpty() && tab.sessionState.isNullOrEmpty())) {
+            markActiveExtensionSession(null)
             geckoView?.releaseSession()
             return
         }
@@ -320,6 +547,7 @@ class GeckoHost(
             initialTrackingProtection = callbacks.isProtectionEnabledForUrl(tab.url)
         )
         restored.setActive(true)
+        markActiveExtensionSession(restored)
         geckoView?.let { bindSessionToView(it, restored) }
 
         val savedState = tab.sessionState
@@ -337,6 +565,9 @@ class GeckoHost(
 
     private fun evictSession(tabId: Long) {
         val session = sessions.remove(tabId) ?: return
+        if (activeExtSession === session) {
+            markActiveExtensionSession(null)
+        }
         if (attachedTabId == tabId) {
             geckoView?.releaseSession()
             attachedTabId = 0L
@@ -461,6 +692,7 @@ class GeckoHost(
                 geckoView?.post {
                     if (sessions[newId] === newSession && attachedTabId == newId) {
                         newSession.setActive(true)
+                        markActiveExtensionSession(newSession)
                         geckoView?.let { bindSessionToView(it, newSession) }
                     }
                 }
@@ -523,6 +755,7 @@ class GeckoHost(
 
             override fun onKill(s: GeckoSession) {
                 if (sessions[tabId] !== s) return
+                if (activeExtSession === s) markActiveExtensionSession(null)
                 if (attachedTabId == tabId) {
                     geckoView?.releaseSession()
                     attachedTabId = 0L
@@ -537,6 +770,7 @@ class GeckoHost(
 
             override fun onCrash(s: GeckoSession) {
                 if (sessions[tabId] !== s) return
+                if (activeExtSession === s) markActiveExtensionSession(null)
                 if (attachedTabId == tabId) {
                     geckoView?.releaseSession()
                     attachedTabId = 0L
@@ -739,6 +973,8 @@ class GeckoHost(
             .replace("'", "&#39;")
 
     companion object {
+        private const val SHIELD_EXT_ID = "quell-shield@quell.browser"
+
         @Volatile
         private var sharedRuntime: GeckoRuntime? = null
         @Volatile
@@ -752,11 +988,31 @@ class GeckoHost(
         @Volatile
         private var activeCallbacks: Callbacks? = null
         @Volatile
+        private var activeHost: GeckoHost? = null
+        @Volatile
         private var latestHttpsOnly: Boolean = true
         @Volatile
         private var latestResistFp: Boolean = false
         @Volatile
         private var latestIsLight: Boolean = false
+        private val userExtensions = ConcurrentHashMap<String, WebExtension>()
+        private val userActions = ConcurrentHashMap<String, WebExtension.Action>()
+        private var installInProgress = false
+        private data class Approval(val id: String, val permissions: Set<String>, val existing: Set<String>) {
+            fun matches(actual: String): Boolean =
+                actual !in existing && !actual.equals(SHIELD_EXT_ID, true) && (id == actual ||
+                    (id.endsWith("@local.quell.browser") && !actual.endsWith("@crx.quell.browser")))
+        }
+        private val pendingInstalls = ConcurrentHashMap<String, Approval>()
+
+        private fun canUseExtension(ext: WebExtension): Boolean =
+            ext.metaData.enabled && (activeCallbacks?.isCurrentTabPrivate() == false ||
+                ext.metaData.allowedInPrivateBrowsing)
+
+        private fun isExtensionUrl(ext: WebExtension, raw: String): Boolean {
+            val base = ext.metaData.baseUrl
+            return raw.startsWith("moz-extension://") && raw.startsWith(base.trimEnd('/') + "/")
+        }
 
         @Synchronized
         private fun obtainRuntime(
@@ -795,7 +1051,7 @@ class GeckoHost(
                 .contentBlocking(contentBlocking)
                 .fissionEnabled(fissionEnabled)
                 .lowMemoryDetection(true)
-                .extensionsProcessEnabled(false)
+                .extensionsProcessEnabled(geckoConfigYaml.contains("dom.ipc.keepProcessesAlive.extension: 1"))
                 .consoleOutput(false)
                 .debugLogging(false)
                 .build()
@@ -806,10 +1062,266 @@ class GeckoHost(
                 settings.setWebContentIsolationStrategy(GeckoRuntimeSettings.STRATEGY_ISOLATE_NOTHING)
             }
 
-            return GeckoRuntime.create(appContext, settings).also {
-                sharedRuntime = it
-                installBuiltInShield(it)
+            return GeckoRuntime.create(appContext, settings).also { rt ->
+                sharedRuntime = rt
+                wireWebExtensionDelegates(rt)
+                installBuiltInShield(rt)
+                syncUserExtensions(rt)
             }
+        }
+
+        private fun wireWebExtensionDelegates(rt: GeckoRuntime) {
+            rt.webExtensionController.setPromptDelegate(object : WebExtensionController.PromptDelegate {
+                override fun onInstallPromptRequest(
+                    extension: WebExtension,
+                    permissions: Array<out String>,
+                    origins: Array<out String>,
+                    dataCollectionPermissions: Array<out String>
+                ): GeckoResult<WebExtension.PermissionPromptResponse> {
+                    // Consume only an exact, single-use file approval. A site cannot install by ID.
+                    val approval = pendingInstalls.remove(extension.location)
+                    if (approval == null || !approval.matches(extension.id) || extension.isBuiltIn) {
+                        return GeckoResult.fromValue(WebExtension.PermissionPromptResponse(false, false, false))
+                    }
+                    if (approval.id == extension.id && dataCollectionPermissions.isEmpty() &&
+                        permissions.all { it in approval.permissions } && origins.all { it in approval.permissions }) {
+                        return GeckoResult.fromValue(WebExtension.PermissionPromptResponse(true, false, false))
+                    }
+                    val cb = activeCallbacks
+                        ?: return GeckoResult.fromValue(
+                            WebExtension.PermissionPromptResponse(false, false, false)
+                        )
+                    val result = GeckoResult<WebExtension.PermissionPromptResponse>()
+                    val answered = java.util.concurrent.atomic.AtomicBoolean(false)
+                    val name = extension.metaData.name?.takeIf { it.isNotBlank() } ?: extension.id
+                    cb.onExtensionInstallPrompt(
+                        name = name,
+                        permissions = permissions.toList(),
+                        origins = origins.toList(),
+                        dataCollection = dataCollectionPermissions.toList()
+                    ) { allow ->
+                        if (answered.compareAndSet(false, true)) {
+                            result.complete(
+                                WebExtension.PermissionPromptResponse(allow, false, false)
+                            )
+                        }
+                    }
+                    return result
+                }
+
+                override fun onUpdatePrompt(
+                    extension: WebExtension,
+                    permissions: Array<out String>,
+                    origins: Array<out String>,
+                    dataCollectionPermissions: Array<out String>
+                ): GeckoResult<AllowOrDeny> {
+                    return GeckoResult.fromValue(AllowOrDeny.DENY)
+                }
+
+                override fun onOptionalPrompt(
+                    extension: WebExtension,
+                    permissions: Array<out String>,
+                    origins: Array<out String>,
+                    dataCollectionPermissions: Array<out String>
+                ): GeckoResult<AllowOrDeny> {
+                    val cb = activeCallbacks ?: return GeckoResult.fromValue(AllowOrDeny.DENY)
+                    val result = GeckoResult<AllowOrDeny>()
+                    val answered = java.util.concurrent.atomic.AtomicBoolean(false)
+                    val name = extension.metaData.name?.takeIf { it.isNotBlank() } ?: extension.id
+                    cb.onExtensionInstallPrompt(
+                        name = "$name (доп. разрешения)",
+                        permissions = permissions.toList(),
+                        origins = origins.toList(),
+                        dataCollection = dataCollectionPermissions.toList()
+                    ) { allow ->
+                        if (answered.compareAndSet(false, true)) {
+                            result.complete(if (allow) AllowOrDeny.ALLOW else AllowOrDeny.DENY)
+                        }
+                    }
+                    return result
+                }
+            })
+
+            rt.webExtensionController.setAddonManagerDelegate(object : WebExtensionController.AddonManagerDelegate {
+                override fun onInstalled(extension: WebExtension) {
+                    if (extension.id != SHIELD_EXT_ID) {
+                        registerUserExtension(extension)
+                        activeCallbacks?.onExtensionsChanged()
+                    }
+                }
+
+                override fun onReady(extension: WebExtension) {
+                    if (extension.id != SHIELD_EXT_ID) {
+                        registerUserExtension(extension)
+                        activeCallbacks?.onExtensionsChanged()
+                    }
+                }
+
+                override fun onEnabled(extension: WebExtension) {
+                    if (extension.id != SHIELD_EXT_ID) {
+                        registerUserExtension(extension)
+                        activeCallbacks?.onExtensionsChanged()
+                    }
+                }
+
+                override fun onDisabled(extension: WebExtension) {
+                    if (extension.id != SHIELD_EXT_ID) {
+                        userExtensions[extension.id] = extension
+                        userActions.remove(extension.id)
+                        activeCallbacks?.onExtensionsChanged()
+                    }
+                }
+
+                override fun onUninstalled(extension: WebExtension) {
+                    if (extension.id != SHIELD_EXT_ID) {
+                        userExtensions.remove(extension.id)
+                        userActions.remove(extension.id)
+                        activeCallbacks?.onExtensionsChanged()
+                    }
+                }
+            })
+        }
+
+        private fun syncUserExtensions(rt: GeckoRuntime, onDone: (() -> Unit)? = null) {
+            rt.webExtensionController.list().accept(
+                { list ->
+                    val seen = HashSet<String>()
+                    if (list != null) {
+                        for (ext in list) {
+                            if (ext.id == SHIELD_EXT_ID) continue
+                            seen.add(ext.id)
+                            registerUserExtension(ext)
+                        }
+                    }
+                    userExtensions.keys.retainAll(seen)
+                    userActions.keys.retainAll(seen)
+                    activeCallbacks?.onExtensionsChanged()
+                    onDone?.invoke()
+                },
+                { err ->
+                    android.util.Log.w("QuellDiag", "webExtensionController.list failed: ${err?.message}")
+                    onDone?.invoke()
+                }
+            )
+        }
+
+        private fun registerUserExtension(ext: WebExtension) {
+            if (ext.id == SHIELD_EXT_ID) return
+            userExtensions[ext.id] = ext
+            ext.setActionDelegate(object : WebExtension.ActionDelegate {
+                override fun onBrowserAction(
+                    extension: WebExtension,
+                    session: GeckoSession?,
+                    action: WebExtension.Action
+                ) {
+                    if (session == null) {
+                        userActions[extension.id] = action
+                        activeCallbacks?.onExtensionsChanged()
+                    }
+                }
+
+                override fun onPageAction(
+                    extension: WebExtension,
+                    session: GeckoSession?,
+                    action: WebExtension.Action
+                ) {
+                    if (session == null && !userActions.containsKey(extension.id)) {
+                        userActions[extension.id] = action
+                        activeCallbacks?.onExtensionsChanged()
+                    }
+                }
+
+                override fun onTogglePopup(
+                    extension: WebExtension,
+                    action: WebExtension.Action
+                ): GeckoResult<GeckoSession> = openExtensionPopupSession(extension)
+
+                override fun onOpenPopup(
+                    extension: WebExtension,
+                    action: WebExtension.Action
+                ): GeckoResult<GeckoSession> = openExtensionPopupSession(extension)
+            })
+
+            ext.setTabDelegate(object : WebExtension.TabDelegate {
+                override fun onNewTab(
+                    source: WebExtension,
+                    createDetails: WebExtension.CreateTabDetails
+                ): GeckoResult<GeckoSession> {
+                    if (createDetails.active == false || !canUseExtension(source)) return GeckoResult.fromValue(null)
+                    val rawUrl = createDetails.url.orEmpty().trim()
+                    val lower = rawUrl.lowercase()
+                    val allowed = rawUrl.isEmpty() ||
+                        lower == "about:blank" ||
+                        lower.startsWith("http://") ||
+                        lower.startsWith("https://") ||
+                        isExtensionUrl(source, rawUrl)
+                    if (!allowed) {
+                        return GeckoResult.fromValue(null)
+                    }
+                    val host = activeHost ?: return GeckoResult.fromValue(null)
+                    val cb = activeCallbacks ?: return GeckoResult.fromValue(null)
+                    val privateTab = cb.isCurrentTabPrivate()
+                    val newId = cb.onOpenNewTabRequest(rawUrl, privateTab)
+                    if (newId == 0L) return GeckoResult.fromValue(null)
+                    val newSession = host.getOrCreateSession(
+                        newId,
+                        isPrivate = privateTab,
+                        openImmediately = false,
+                        initialTrackingProtection = cb.isProtectionEnabledForUrl(rawUrl)
+                    )
+                    host.attachedTabId = newId
+                    host.geckoView?.post {
+                        if (host.sessions[newId] === newSession && host.attachedTabId == newId) {
+                            newSession.setActive(true)
+                            host.markActiveExtensionSession(newSession)
+                            host.geckoView?.let { host.bindSessionToView(it, newSession) }
+                        }
+                    }
+                    return GeckoResult.fromValue(newSession)
+                }
+
+                override fun onOpenOptionsPage(source: WebExtension) {
+                    val url = source.metaData.optionsPageUrl?.takeIf { it.isNotBlank() } ?: return
+                    if (canUseExtension(source) && isExtensionUrl(source, url)) activeCallbacks?.onOpenExtensionTab(url)
+                }
+            })
+        }
+
+        private fun openExtensionPopupSession(extension: WebExtension): GeckoResult<GeckoSession> {
+            val rt = sharedRuntime ?: return GeckoResult.fromValue(null)
+            val cb = activeCallbacks ?: return GeckoResult.fromValue(null)
+            if (!canUseExtension(extension)) return GeckoResult.fromValue(null)
+            val popupSession = GeckoSession(
+                GeckoSessionSettings.Builder()
+                    .usePrivateMode(cb.isCurrentTabPrivate())
+                    .useTrackingProtection(false)
+                    .build()
+            )
+            popupSession.contentDelegate = object : GeckoSession.ContentDelegate {
+                override fun onCloseRequest(session: GeckoSession) {
+                    cb.onCloseExtensionPopup(session)
+                }
+            }
+            popupSession.navigationDelegate = object : GeckoSession.NavigationDelegate {
+                override fun onLoadRequest(
+                    session: GeckoSession,
+                    request: GeckoSession.NavigationDelegate.LoadRequest
+                ): GeckoResult<AllowOrDeny> {
+                    val uri = request.uri
+                    val lower = uri.lowercase()
+                    if (lower.startsWith("http://") || lower.startsWith("https://")) {
+                        cb.onOpenExtensionTab(uri)
+                        cb.onCloseExtensionPopup(session)
+                        return GeckoResult.fromValue(AllowOrDeny.DENY)
+                    }
+                    val allowed = lower == "about:blank" || isExtensionUrl(extension, uri)
+                    return GeckoResult.fromValue(if (allowed) AllowOrDeny.ALLOW else AllowOrDeny.DENY)
+                }
+            }
+            popupSession.open(rt)
+            val title = extension.metaData.name?.takeIf { it.isNotBlank() } ?: extension.id
+            cb.onOpenExtensionPopup(extension.id, title, popupSession)
+            return GeckoResult.fromValue(popupSession)
         }
 
         private fun installBuiltInShield(rt: GeckoRuntime) {

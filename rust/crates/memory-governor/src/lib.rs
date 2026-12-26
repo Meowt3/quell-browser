@@ -163,6 +163,7 @@ pub fn generate_geckoview_config_yaml(preset: RamPreset, active_extensions: usiz
          \x20\x20extensions.systemAddon.update.enabled: false\n\
          \x20\x20extensions.getAddons.cache.enabled: false\n\
          \x20\x20extensions.formautofill.addresses.capture.enabled: false\n\
+         \x20\x20xpinstall.signatures.required: false\n\
          \x20\x20devtools.console.stdout.chrome: false\n\
          \x20\x20browser.dom.window.dump.enabled: false\n\
          \x20\x20dom.security.https_only_mode.upgrade_local_requests: false\n\

@@ -1,8 +1,9 @@
-#!/data/user/0/com.agy/files/usr/bin/bash
+#!/usr/bin/env bash
 set -euo pipefail
 
-export PATH="/data/user/0/com.agy/files/usr/lib/jvm/java-21-openjdk/bin:/data/user/0/com.agy/files/usr/bin:$PATH"
-export HOME="/data/user/0/com.agy/files"
+: "${PREFIX:=$HOME/usr}"
+export JAVA_HOME="${JAVA_HOME:-$PREFIX/lib/jvm/java-21-openjdk}"
+export PATH="$JAVA_HOME/bin:$PREFIX/bin:$PATH"
 export CC=clang
 export CFLAGS_aarch64_linux_android="--target=aarch64-linux-android26 -march=armv8.1-a"
 
@@ -18,10 +19,10 @@ APP_ID="org.quell.browser"
 mkdir -p "$BUILD_DIR"/{gen,obj,classes,dex,res_flat,lib/arm64-v8a,apk_stage}
 
 echo "=== [1/7] Build Rust staticlib (ffi-bridge release) ==="
-(cd "$RUST_DIR" && RUSTFLAGS="-C force-unwind-tables=no" cargo build --release -p ffi-bridge)
+(cd "$RUST_DIR" && RUSTFLAGS="-C force-unwind-tables=no" cargo build --locked --release -p ffi-bridge)
 
 echo "=== [2/7] Link 16KB-page-aligned libquell_core.so ==="
-JNI_INC="/data/user/0/com.agy/files/usr/lib/jvm/java-21-openjdk/include"
+JNI_INC="$JAVA_HOME/include"
 STATIC_LIB="$RUST_DIR/target/release/libquell_core.a"
 OUT_SO="$BUILD_DIR/lib/arm64-v8a/libquell_core.so"
 
@@ -218,8 +219,8 @@ mkdir -p "$BUILD_DIR/dex"
 # Locate Kotlin stdlib shipped with kotlinc
 KOTLIN_STDLIB=""
 for candidate in \
-  "/data/user/0/com.agy/files/usr/opt/kotlin/lib/kotlin-stdlib.jar" \
-  "/data/user/0/com.agy/files/usr/share/kotlin/lib/kotlin-stdlib.jar" \
+  "$PREFIX/opt/kotlin/lib/kotlin-stdlib.jar" \
+  "$PREFIX/share/kotlin/lib/kotlin-stdlib.jar" \
   "$(dirname "$(readlink -f "$(command -v kotlinc)")")/../lib/kotlin-stdlib.jar"; do
   if [ -f "$candidate" ]; then
     KOTLIN_STDLIB="$candidate"
@@ -248,7 +249,16 @@ done
 jar cf "$BUILD_DIR/app_classes.jar" -C "$BUILD_DIR/classes" .
 D8_INPUTS[0]="$BUILD_DIR/app_classes.jar"
 
-d8 --min-api 26 --release --lib "$ANDROID_JAR" --output "$BUILD_DIR/dex" "${D8_INPUTS[@]}"
+# Kotlin 2.5 metadata requires a newer D8 than the Android shell currently ships.
+R8_JAR="$ANDROID_DIR/sdk/r8-9.6.3.jar"
+R8_SHA256=1b6a1ae2e088c7821256c71e1e5df7b0d0b1e4ed397bede779bfe116754895ac
+if [[ ! -f "$R8_JAR" ]]; then
+  curl -fsSL "https://dl.google.com/dl/android/maven2/com/android/tools/r8/9.6.3/r8-9.6.3.jar" -o "$R8_JAR.tmp"
+  echo "$R8_SHA256  $R8_JAR.tmp" | sha256sum -c -
+  mv "$R8_JAR.tmp" "$R8_JAR"
+fi
+echo "$R8_SHA256  $R8_JAR" | sha256sum -c -
+java -cp "$R8_JAR" com.android.tools.r8.D8 --min-api 26 --release --lib "$ANDROID_JAR" --output "$BUILD_DIR/dex" "${D8_INPUTS[@]}"
 ls -lh "$BUILD_DIR/dex"
 
 echo "=== [7/7] Package, 16KB zipalign, and sign Quell.apk ==="

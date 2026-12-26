@@ -63,6 +63,21 @@ impl Default for PrivacyConfig {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ExtensionRecord {
+    pub ext_id: String,
+    pub name: String,
+    pub version: String,
+    /// "amo" | "crx" | "local_xpi"
+    pub source: String,
+    pub enabled: bool,
+    pub converted_from_crx: bool,
+    pub compatibility: String,
+    pub warnings: Vec<String>,
+    pub local_path: Option<String>,
+    pub installed_ms: i64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ThemeConfig {
     /// "dark" | "oled" | "light"
@@ -174,12 +189,26 @@ impl Storage {
                 created_ms INTEGER NOT NULL
             );
 
+            CREATE TABLE IF NOT EXISTS extensions (
+                ext_id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                version TEXT NOT NULL DEFAULT '',
+                source TEXT NOT NULL DEFAULT 'amo',
+                enabled INTEGER NOT NULL DEFAULT 1,
+                converted_from_crx INTEGER NOT NULL DEFAULT 0,
+                compatibility TEXT NOT NULL DEFAULT 'full',
+                warnings_json TEXT NOT NULL DEFAULT '[]',
+                local_path TEXT,
+                installed_ms INTEGER NOT NULL
+            );
+
             CREATE TABLE IF NOT EXISTS kv_settings (
                 key TEXT PRIMARY KEY,
                 value_json TEXT NOT NULL
             );
 
             DELETE FROM tabs WHERE is_private = 1;
+            DELETE FROM history WHERE url LIKE 'moz-extension:%';
             ",
         )?;
         Ok(())
@@ -305,6 +334,12 @@ impl Storage {
     }
 
     pub fn record_history(&self, url: &str, title: &str) -> Result<()> {
+        // Title callbacks also record navigation. Never index internal extension origins.
+        if !url.get(..8).is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+            && !url.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("http://"))
+        {
+            return Ok(());
+        }
         let ts = now_ms();
         self.conn.execute(
             "INSERT INTO history (url, title, visit_count, last_visit_ms)
@@ -489,6 +524,95 @@ impl Storage {
         Ok(out)
     }
 
+    pub fn upsert_extension(&self, rec: &ExtensionRecord) -> Result<()> {
+        let warnings_json = serde_json::to_string(&rec.warnings)?;
+        let ts = if rec.installed_ms > 0 {
+            rec.installed_ms
+        } else {
+            now_ms()
+        };
+        self.conn.execute(
+            "INSERT INTO extensions (
+                ext_id, name, version, source, enabled, converted_from_crx,
+                compatibility, warnings_json, local_path, installed_ms
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+             ON CONFLICT(ext_id) DO UPDATE SET
+                name = excluded.name,
+                version = excluded.version,
+                source = excluded.source,
+                enabled = excluded.enabled,
+                converted_from_crx = excluded.converted_from_crx,
+                compatibility = excluded.compatibility,
+                warnings_json = excluded.warnings_json,
+                local_path = COALESCE(excluded.local_path, extensions.local_path)",
+            params![
+                rec.ext_id,
+                rec.name,
+                rec.version,
+                rec.source,
+                if rec.enabled { 1i64 } else { 0i64 },
+                if rec.converted_from_crx { 1i64 } else { 0i64 },
+                rec.compatibility,
+                warnings_json,
+                rec.local_path,
+                ts,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_extensions(&self) -> Result<Vec<ExtensionRecord>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT ext_id, name, version, source, enabled, converted_from_crx,
+                    compatibility, warnings_json, local_path, installed_ms
+             FROM extensions ORDER BY installed_ms DESC LIMIT 200",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            let warn_raw: String = r.get(7)?;
+            let warnings: Vec<String> = serde_json::from_str(&warn_raw).unwrap_or_default();
+            Ok(ExtensionRecord {
+                ext_id: r.get(0)?,
+                name: r.get(1)?,
+                version: r.get(2)?,
+                source: r.get(3)?,
+                enabled: r.get::<_, i64>(4)? != 0,
+                converted_from_crx: r.get::<_, i64>(5)? != 0,
+                compatibility: r.get(6)?,
+                warnings,
+                local_path: r.get(8)?,
+                installed_ms: r.get(9)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn set_extension_enabled(&self, ext_id: &str, enabled: bool) -> Result<()> {
+        self.conn.execute(
+            "UPDATE extensions SET enabled = ?2 WHERE ext_id = ?1",
+            params![ext_id, if enabled { 1i64 } else { 0i64 }],
+        )?;
+        Ok(())
+    }
+
+    pub fn remove_extension(&self, ext_id: &str) -> Result<()> {
+        self.conn
+            .execute("DELETE FROM extensions WHERE ext_id = ?1", params![ext_id])?;
+        Ok(())
+    }
+
+    pub fn count_enabled_extensions(&self) -> Result<usize> {
+        let cnt: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM extensions WHERE enabled = 1",
+            [],
+            |r| r.get(0),
+        )?;
+        Ok(cnt.max(0) as usize)
+    }
+
     pub fn get_theme(&self) -> Result<ThemeConfig> {
         let raw: Option<String> = self
             .conn
@@ -576,6 +700,23 @@ mod tests {
     }
 
     #[test]
+    fn history_excludes_extension_pages_even_after_migration() -> Result<()> {
+        let db = Storage::open_in_memory()?;
+        db.record_history("https://example.org/", "Web")?;
+        db.record_history("moz-extension://abc/settings.html", "Settings")?;
+        assert_eq!(db.list_history("", 10)?.len(), 1);
+        db.conn.execute(
+            "INSERT INTO history(url, title, last_visit_ms) VALUES('MOZ-EXTENSION://old/p', 'old', 0)",
+            [],
+        )?;
+        db.configure_and_migrate()?;
+        let rows = db.list_history("", 10)?;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].title, "Web");
+        Ok(())
+    }
+
+    #[test]
     fn tabs_history_and_bookmarks_crud() -> Result<()> {
         let db = Storage::open_in_memory()?;
         let t1 = db.ensure_initial_tab()?;
@@ -645,6 +786,43 @@ mod tests {
         assert_eq!(db.list_downloads(10)?.len(), 1);
         db.clear_downloads()?;
         assert!(db.list_downloads(10)?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn extensions_crud_and_enabled_count() -> Result<()> {
+        let db = Storage::open_in_memory()?;
+        assert_eq!(db.count_enabled_extensions()?, 0);
+        assert!(db.list_extensions()?.is_empty());
+
+        let rec = ExtensionRecord {
+            ext_id: "eimadpbcbfnmbkopoojfekhnkhdbieeh@crx.quell.browser".to_string(),
+            name: "Dark Reader".to_string(),
+            version: "4.9.100".to_string(),
+            source: "crx".to_string(),
+            enabled: true,
+            converted_from_crx: true,
+            compatibility: "partial".to_string(),
+            warnings: vec!["chrome.offscreen".to_string()],
+            local_path: Some("/tmp/dr.xpi".to_string()),
+            installed_ms: 0,
+        };
+        db.upsert_extension(&rec)?;
+        let listed = db.list_extensions()?;
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].name, "Dark Reader");
+        assert!(listed[0].converted_from_crx);
+        assert_eq!(db.count_enabled_extensions()?, 1);
+
+        db.set_extension_enabled(&rec.ext_id, false)?;
+        assert_eq!(db.count_enabled_extensions()?, 0);
+
+        db.set_extension_enabled(&rec.ext_id, true)?;
+        assert_eq!(db.count_enabled_extensions()?, 1);
+
+        db.remove_extension(&rec.ext_id)?;
+        assert!(db.list_extensions()?.is_empty());
+        assert_eq!(db.count_enabled_extensions()?, 0);
         Ok(())
     }
 }

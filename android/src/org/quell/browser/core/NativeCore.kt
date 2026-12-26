@@ -97,6 +97,50 @@ data class DownloadRecord(
     val createdMs: Long
 )
 
+data class StoreInputResult(
+    val kind: String, // "amo_slug" | "amo_direct_xpi" | "chrome_id" | "invalid"
+    val value: String
+)
+
+data class XpiInspectReport(
+    val extId: String,
+    val name: String,
+    val version: String,
+    val manifestVersion: Int,
+    val permissions: List<String>,
+    val sha256Hex: String,
+    val sha256Verified: Boolean,
+    val warnings: List<String>
+)
+
+data class CrxConversionReport(
+    val chromeId: String,
+    val geckoId: String,
+    val name: String,
+    val version: String,
+    val manifestVersion: Int,
+    val permissions: List<String>,
+    val signatureVerified: Boolean,
+    val proofCount: Int,
+    val compatibility: String,
+    val unsupportedApis: List<String>,
+    val warnings: List<String>,
+    val outputXpiPath: String
+)
+
+data class ExtensionRecord(
+    val extId: String,
+    val name: String,
+    val version: String,
+    val source: String, // "amo" | "crx" | "local_xpi"
+    val enabled: Boolean,
+    val convertedFromCrx: Boolean,
+    val compatibility: String,
+    val warnings: List<String>,
+    val localPath: String?,
+    val installedMs: Long = 0L
+)
+
 data class BootstrapState(
     val activeTab: TabRecord,
     val tabCount: Int,
@@ -460,6 +504,127 @@ class BrowserCore(dbPath: String) {
         val arr = JSONArray()
         for (p in paths) arr.put(p)
         return parseShieldState(dispatch(JSONObject().put("cmd", "reload_filter_lists").put("paths", arr)))
+    }
+
+    fun parseExtensionInput(raw: String): StoreInputResult {
+        val data = dispatch(JSONObject().put("cmd", "parse_extension_input").put("raw", raw))
+        val p = data.getJSONObject("parsed")
+        val kind = p.getString("kind")
+        val value = when (kind) {
+            "amo_slug" -> p.optString("slug", "")
+            "amo_direct_xpi" -> p.optString("url", "")
+            "chrome_id" -> p.optString("id", "")
+            else -> p.optString("reason", "Неверный формат")
+        }
+        return StoreInputResult(kind, value)
+    }
+
+    fun inspectXpi(xpiPath: String, expectedSha256: String? = null): XpiInspectReport {
+        val cmd = JSONObject().put("cmd", "inspect_xpi").put("xpi_path", xpiPath)
+        if (!expectedSha256.isNullOrBlank()) cmd.put("expected_sha256", expectedSha256)
+        val r = dispatch(cmd).getJSONObject("report")
+        return XpiInspectReport(
+            extId = r.getString("ext_id"),
+            name = r.optString("name", "Расширение"),
+            version = r.optString("version", "0.0.0"),
+            manifestVersion = r.optInt("manifest_version", 2),
+            permissions = parseStringList(r.optJSONArray("permissions")),
+            sha256Hex = r.optString("sha256_hex", ""),
+            sha256Verified = r.optBoolean("sha256_verified", false),
+            warnings = parseStringList(r.optJSONArray("warnings"))
+        )
+    }
+
+    fun verifyAndConvertCrx(crxPath: String, outDir: String, storeId: String? = null): CrxConversionReport {
+        val r = dispatch(
+            JSONObject()
+                .put("cmd", "verify_and_convert_crx")
+                .put("crx_path", crxPath)
+                .put("out_dir", outDir)
+                .put("store_id", storeId)
+        ).getJSONObject("report")
+        return CrxConversionReport(
+            chromeId = r.getString("chrome_id"),
+            geckoId = r.getString("gecko_id"),
+            name = r.optString("name", r.getString("chrome_id")),
+            version = r.optString("version", "1.0.0"),
+            manifestVersion = r.optInt("manifest_version", 3),
+            permissions = parseStringList(r.optJSONArray("permissions")),
+            signatureVerified = r.optBoolean("signature_verified", false),
+            proofCount = r.optInt("proof_count", 0),
+            compatibility = r.optString("compatibility", "partial"),
+            unsupportedApis = parseStringList(r.optJSONArray("unsupported_apis")),
+            warnings = parseStringList(r.optJSONArray("warnings")),
+            outputXpiPath = r.getString("output_xpi_path")
+        )
+    }
+
+    fun upsertExtension(record: ExtensionRecord): Pair<List<ExtensionRecord>, String> {
+        val warns = JSONArray()
+        for (w in record.warnings) warns.put(w)
+        val recObj = JSONObject()
+            .put("ext_id", record.extId)
+            .put("name", record.name)
+            .put("version", record.version)
+            .put("source", record.source)
+            .put("enabled", record.enabled)
+            .put("converted_from_crx", record.convertedFromCrx)
+            .put("compatibility", record.compatibility)
+            .put("warnings", warns)
+            .put("local_path", record.localPath ?: JSONObject.NULL)
+            .put("installed_ms", record.installedMs)
+        return parseExtensionsResponse(dispatch(JSONObject().put("cmd", "upsert_extension").put("record", recObj)))
+    }
+
+    fun listExtensions(): Pair<List<ExtensionRecord>, String> =
+        parseExtensionsResponse(dispatch(JSONObject().put("cmd", "list_extensions")))
+
+    fun setExtensionEnabled(extId: String, enabled: Boolean): Pair<List<ExtensionRecord>, String> =
+        parseExtensionsResponse(
+            dispatch(
+                JSONObject()
+                    .put("cmd", "set_extension_enabled")
+                    .put("ext_id", extId)
+                    .put("enabled", enabled)
+            )
+        )
+
+    fun removeExtension(extId: String): Pair<List<ExtensionRecord>, String> =
+        parseExtensionsResponse(dispatch(JSONObject().put("cmd", "remove_extension").put("ext_id", extId)))
+
+    private fun parseExtensionsResponse(data: JSONObject): Pair<List<ExtensionRecord>, String> {
+        val arr = data.optJSONArray("items")
+        val out = ArrayList<ExtensionRecord>(arr?.length() ?: 0)
+        if (arr != null) {
+            for (i in 0 until arr.length()) {
+                val o = arr.getJSONObject(i)
+                out.add(
+                    ExtensionRecord(
+                        extId = o.getString("ext_id"),
+                        name = o.optString("name", o.getString("ext_id")),
+                        version = o.optString("version", ""),
+                        source = o.optString("source", "amo"),
+                        enabled = o.optBoolean("enabled", true),
+                        convertedFromCrx = o.optBoolean("converted_from_crx", false),
+                        compatibility = o.optString("compatibility", "full"),
+                        warnings = parseStringList(o.optJSONArray("warnings")),
+                        localPath = if (o.isNull("local_path")) null else o.optString("local_path"),
+                        installedMs = o.optLong("installed_ms", 0L)
+                    )
+                )
+            }
+        }
+        return out to data.optString("gecko_config_yaml", "")
+    }
+
+    private fun parseStringList(arr: JSONArray?): List<String> {
+        if (arr == null) return emptyList()
+        val out = ArrayList<String>(arr.length())
+        for (i in 0 until arr.length()) {
+            val s = arr.optString(i)
+            if (s.isNotEmpty()) out.add(s)
+        }
+        return out
     }
 
     @Synchronized

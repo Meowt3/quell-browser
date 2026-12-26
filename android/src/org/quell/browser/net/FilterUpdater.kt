@@ -83,7 +83,7 @@ object FilterUpdater {
                     }
                     break
                 }
-                val activeConn = conn ?: throw IllegalStateException("no connection")
+                val activeConn = conn
                 val code = activeConn.responseCode
                 if (code !in 200..299) {
                     errors.add("$filename: HTTP $code")

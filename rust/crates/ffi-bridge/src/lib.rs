@@ -1,7 +1,12 @@
 use adblock_net::{AdblockEngine, MatchOutcome, ShieldExport};
-use anyhow::Result;
+use anyhow::{bail, Result};
 use core_storage::{
-    BookmarkRecord, DownloadRecord, HistoryRecord, PrivacyConfig, Storage, TabRecord, ThemeConfig,
+    BookmarkRecord, DownloadRecord, ExtensionRecord, HistoryRecord, PrivacyConfig, Storage,
+    TabRecord, ThemeConfig,
+};
+use ext_converter::{
+    inspect_xpi, parse_store_input, verify_and_convert_crx, CrxConversionReport,
+    StoreInput, XpiInspectReport,
 };
 use memory_governor::{
     generate_geckoview_config_yaml, plan_low_memory, plan_tab_switch, EngineEffect, RamPreset,
@@ -125,6 +130,29 @@ pub enum Command {
     ReloadFilterLists {
         paths: Vec<String>,
     },
+    ParseExtensionInput {
+        raw: String,
+    },
+    InspectXpi {
+        xpi_path: String,
+        expected_sha256: Option<String>,
+    },
+    VerifyAndConvertCrx {
+        crx_path: String,
+        out_dir: String,
+        store_id: Option<String>,
+    },
+    UpsertExtension {
+        record: ExtensionRecord,
+    },
+    ListExtensions,
+    SetExtensionEnabled {
+        ext_id: String,
+        enabled: bool,
+    },
+    RemoveExtension {
+        ext_id: String,
+    },
 }
 
 #[derive(Debug, Serialize)]
@@ -200,6 +228,19 @@ pub enum ResponseData {
         rule_count: usize,
         export: ShieldExport,
     },
+    StoreInputParsed {
+        parsed: StoreInput,
+    },
+    XpiInspected {
+        report: XpiInspectReport,
+    },
+    CrxConverted {
+        report: CrxConversionReport,
+    },
+    Extensions {
+        items: Vec<ExtensionRecord>,
+        gecko_config_yaml: String,
+    },
     Ok,
 }
 
@@ -232,6 +273,7 @@ pub struct QuellCore {
     closed_tabs: Vec<TabRecord>,
     adblock: AdblockEngine,
     filter_dir: Option<std::path::PathBuf>,
+    ext_dir: Option<std::path::PathBuf>,
     shield_enabled: bool,
     shield_whitelist: HashSet<String>,
     shield_total_blocked: u64,
@@ -266,6 +308,9 @@ impl QuellCore {
         let filter_dir = std::path::Path::new(db_path)
             .parent()
             .map(|p| p.join("filters"));
+        let ext_dir = std::path::Path::new(db_path)
+            .parent()
+            .map(|p| p.join("extensions"));
         Ok(Self {
             storage,
             preset,
@@ -277,6 +322,7 @@ impl QuellCore {
             closed_tabs: Vec::new(),
             adblock: AdblockEngine::new_default(),
             filter_dir,
+            ext_dir,
             shield_enabled,
             shield_whitelist,
             shield_total_blocked,
@@ -296,6 +342,7 @@ impl QuellCore {
             closed_tabs: Vec::new(),
             adblock: AdblockEngine::new_default(),
             filter_dir: None,
+            ext_dir: None,
             shield_enabled: true,
             shield_whitelist: HashSet::new(),
             shield_total_blocked: 0,
@@ -337,10 +384,9 @@ impl QuellCore {
                 let tab_count = self.all_tabs(true)?.len();
                 let theme = self.storage.get_theme()?;
                 let privacy = self.storage.get_privacy()?;
-                let gecko_config_yaml = generate_geckoview_config_yaml(
-                    self.preset,
-                    if self.shield_enabled { 1 } else { 0 },
-                );
+                let active_user_exts = self.storage.count_enabled_extensions()?;
+                let gecko_config_yaml =
+                    generate_geckoview_config_yaml(self.preset, active_user_exts);
                 let shield_export = self
                     .adblock
                     .export_for_extension(self.shield_enabled, &self.shield_whitelist);
@@ -643,11 +689,9 @@ impl QuellCore {
                 self.preset = preset;
                 self.storage
                     .set_setting("ram_preset", &serde_json::to_string(&preset)?)?;
+                let active_user_exts = self.storage.count_enabled_extensions()?;
                 Ok(ResponseData::GeckoConfig {
-                    yaml: generate_geckoview_config_yaml(
-                        preset,
-                        if self.shield_enabled { 1 } else { 0 },
-                    ),
+                    yaml: generate_geckoview_config_yaml(preset, active_user_exts),
                 })
             }
             Command::ToggleBookmark { url, title } => Ok(ResponseData::BookmarkToggled {
@@ -905,7 +949,93 @@ impl QuellCore {
                 }
                 Ok(self.build_shield_state(None))
             }
+            Command::ParseExtensionInput { raw } => Ok(ResponseData::StoreInputParsed {
+                parsed: parse_store_input(&raw),
+            }),
+            Command::InspectXpi {
+                xpi_path,
+                expected_sha256,
+            } => {
+                let safe_xpi = self.validate_ext_file_path(&xpi_path)?;
+                let report = inspect_xpi(&safe_xpi, expected_sha256.as_deref())?;
+                Ok(ResponseData::XpiInspected { report })
+            }
+            Command::VerifyAndConvertCrx { crx_path, out_dir, store_id } => {
+                let safe_crx = self.validate_ext_file_path(&crx_path)?;
+                let safe_out = self.validate_ext_dir_path(&out_dir)?;
+                let report = verify_and_convert_crx(&safe_crx, &safe_out, store_id.as_deref())?;
+                Ok(ResponseData::CrxConverted { report })
+            }
+            Command::UpsertExtension { record } => {
+                self.storage.upsert_extension(&record)?;
+                self.build_extensions_response()
+            }
+            Command::ListExtensions => self.build_extensions_response(),
+            Command::SetExtensionEnabled { ext_id, enabled } => {
+                self.storage.set_extension_enabled(&ext_id, enabled)?;
+                self.build_extensions_response()
+            }
+            Command::RemoveExtension { ext_id } => {
+                self.storage.remove_extension(&ext_id)?;
+                self.build_extensions_response()
+            }
         }
+    }
+
+    fn build_extensions_response(&self) -> Result<ResponseData> {
+        let items = self.storage.list_extensions()?;
+        let active_user_exts = items.iter().filter(|e| e.enabled).count();
+        let gecko_config_yaml = generate_geckoview_config_yaml(self.preset, active_user_exts);
+        Ok(ResponseData::Extensions {
+            items,
+            gecko_config_yaml,
+        })
+    }
+
+    fn validate_ext_file_path(&self, raw_path: &str) -> Result<std::path::PathBuf> {
+        let Some(ref base) = self.ext_dir else {
+            bail!("extensions directory unavailable in in-memory mode");
+        };
+        std::fs::create_dir_all(base)?;
+        let canon_base = std::fs::canonicalize(base)?;
+        let canon_file = std::fs::canonicalize(raw_path)?;
+        if !canon_file.is_file() || !canon_file.starts_with(&canon_base) {
+            bail!("path escapes extensions directory");
+        }
+        Ok(canon_file)
+    }
+
+    fn validate_ext_dir_path(&self, raw_dir: &str) -> Result<std::path::PathBuf> {
+        use std::path::Component;
+        let Some(ref base) = self.ext_dir else {
+            bail!("extensions directory unavailable in in-memory mode");
+        };
+        std::fs::create_dir_all(base)?;
+        let canon_base = std::fs::canonicalize(base)?;
+        let target = std::path::PathBuf::from(raw_dir);
+        if target
+            .components()
+            .any(|c| matches!(c, Component::ParentDir))
+        {
+            bail!("target directory contains '..'");
+        }
+        // Check containment against nearest existing ancestor BEFORE creating directories
+        let mut probe = target.as_path();
+        while !probe.exists() {
+            probe = probe
+                .parent()
+                .ok_or_else(|| anyhow::anyhow!("target directory has no valid parent"))?;
+        }
+        let canon_ancestor = std::fs::canonicalize(probe)?;
+        if !canon_ancestor.starts_with(&canon_base) {
+            bail!("target directory escapes extensions directory");
+        }
+        std::fs::create_dir_all(&target)?;
+        let canon_target = std::fs::canonicalize(&target)?;
+        if canon_target == canon_base || !canon_target.starts_with(&canon_base) {
+            bail!("target directory escapes extensions directory");
+        }
+        Ok(canon_target)
     }
 
     fn all_tabs(&self, include_private: bool) -> Result<Vec<TabRecord>> {
@@ -1090,7 +1220,11 @@ mod tests {
         assert!(boot["data"]["gecko_config_yaml"]
             .as_str()
             .unwrap()
-            .contains("dom.ipc.keepProcessesAlive.extension: 1"));
+            .contains("dom.ipc.keepProcessesAlive.extension: 0"));
+        assert!(boot["data"]["gecko_config_yaml"]
+            .as_str()
+            .unwrap()
+            .contains("xpinstall.signatures.required: false"));
 
         let nav: serde_json::Value = serde_json::from_str(&core.dispatch_json(&format!(
             r#"{{"cmd":"resolve_and_navigate","tab_id":{tab_id},"raw_input":"example.org/?utm_source=x&q=1"}}"#
@@ -1183,6 +1317,58 @@ mod tests {
         assert_eq!(closed_priv["ok"], true);
         assert!(core.private_tabs.is_empty());
         assert!(core.closed_tabs.is_empty());
+
+        // Phase 4: Store URL parsing + extension lifecycle toggles extension keepalive 0 -> 1 -> 0
+        let parsed_amo: serde_json::Value = serde_json::from_str(&core.dispatch_json(
+            r#"{"cmd":"parse_extension_input","raw":"https://addons.mozilla.org/ru/firefox/addon/darkreader/"}"#,
+        ))?;
+        assert_eq!(parsed_amo["ok"], true);
+        assert_eq!(parsed_amo["data"]["parsed"]["kind"], "amo_slug");
+        assert_eq!(parsed_amo["data"]["parsed"]["slug"], "darkreader");
+
+        let parsed_cws: serde_json::Value = serde_json::from_str(&core.dispatch_json(
+            r#"{"cmd":"parse_extension_input","raw":"https://chromewebstore.google.com/detail/json-viewer/eimadpbcbfnmbkopoojfekhnkhdbieeh"}"#,
+        ))?;
+        assert_eq!(parsed_cws["ok"], true);
+        assert_eq!(parsed_cws["data"]["parsed"]["kind"], "chrome_id");
+        assert_eq!(parsed_cws["data"]["parsed"]["id"], "eimadpbcbfnmbkopoojfekhnkhdbieeh");
+
+        let upsert: serde_json::Value = serde_json::from_str(&core.dispatch_json(
+            r#"{"cmd":"upsert_extension","record":{"ext_id":"addon@darkreader.org","name":"Dark Reader","version":"4.9.138","source":"amo","enabled":true,"converted_from_crx":false,"compatibility":"full","warnings":[],"local_path":null,"installed_ms":0}}"#,
+        ))?;
+        assert_eq!(upsert["ok"], true);
+        assert!(upsert["data"]["gecko_config_yaml"]
+            .as_str()
+            .unwrap()
+            .contains("dom.ipc.keepProcessesAlive.extension: 1"));
+
+        let listed: serde_json::Value = serde_json::from_str(&core.dispatch_json(
+            r#"{"cmd":"list_extensions"}"#,
+        ))?;
+        assert_eq!(listed["data"]["items"].as_array().unwrap().len(), 1);
+
+        let disabled: serde_json::Value = serde_json::from_str(&core.dispatch_json(
+            r#"{"cmd":"set_extension_enabled","ext_id":"addon@darkreader.org","enabled":false}"#,
+        ))?;
+        assert_eq!(disabled["ok"], true);
+        assert!(disabled["data"]["gecko_config_yaml"]
+            .as_str()
+            .unwrap()
+            .contains("dom.ipc.keepProcessesAlive.extension: 0"));
+
+        let removed: serde_json::Value = serde_json::from_str(&core.dispatch_json(
+            r#"{"cmd":"remove_extension","ext_id":"addon@darkreader.org"}"#,
+        ))?;
+        assert_eq!(removed["ok"], true);
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(
+                &core.dispatch_json(r#"{"cmd":"list_extensions"}"#)
+            )?["data"]["items"]
+                .as_array()
+                .unwrap()
+                .len(),
+            0
+        );
         Ok(())
     }
 }

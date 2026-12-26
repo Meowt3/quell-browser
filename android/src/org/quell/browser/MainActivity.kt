@@ -36,16 +36,21 @@ import android.widget.ProgressBar
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
+import org.mozilla.geckoview.GeckoSession
 import org.mozilla.geckoview.GeckoView
 import org.quell.browser.core.BrowserCore
 import org.quell.browser.core.EngineEffect
+import org.quell.browser.core.ExtensionRecord
 import org.quell.browser.core.PrivacyConfig
 import org.quell.browser.core.ShieldState
 import org.quell.browser.core.SuggestionItem
 import org.quell.browser.core.TabRecord
 import org.quell.browser.core.ThemeConfig
 import org.quell.browser.gecko.GeckoHost
+import org.quell.browser.gecko.UserExtensionInfo
+import org.quell.browser.net.ExtensionInstaller
 import org.quell.browser.net.FilterUpdater
+import org.quell.browser.net.PreparedExtension
 import org.quell.browser.ui.AppearanceSheet
 import org.quell.browser.ui.QuellOverlays
 import org.quell.browser.ui.ThemePalette
@@ -68,6 +73,7 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
         private const val REQ_PICK_WALLPAPER = 3001
         private const val REQ_ANDROID_PERMS = 3002
         private const val REQ_STORAGE_PERM = 3003
+        private const val REQ_PICK_EXTENSION = 3004
     }
 
     private val bgExecutor = Executors.newSingleThreadExecutor()
@@ -129,6 +135,13 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
     private var tabsSwitcher: LinearLayout? = null
     private val tabsCatBtns = HashMap<TabsCategory, TextView>()
     private var tabsListContainer: LinearLayout? = null
+
+    private var extPopupOverlay: FrameLayout? = null
+    private var extPopupSheet: LinearLayout? = null
+    private var extPopupTitle: TextView? = null
+    private var extPopupClose: TextView? = null
+    private var extPopupGeckoView: GeckoView? = null
+    private var extPopupSession: GeckoSession? = null
 
     private var activeTab: TabRecord? = null
     private var themeConfig: ThemeConfig = ThemeConfig()
@@ -234,8 +247,25 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
             override fun isCoreOpen(): Boolean = !isDestroyedFlag && core.isOpen()
             override fun onVisibilityChanged(anyVisible: Boolean) = syncChromeVisibility()
             override fun isCurrentTabPrivate(): Boolean = activeTab?.isPrivate == true
+            override fun listLiveExtensions(): List<UserExtensionInfo> = geckoHost.listUserExtensions()
+            override fun onInstallExtensionInput(rawInput: String) = startExtensionInstallFromInput(rawInput)
+            override fun onPickExtensionFile() = launchExtensionPicker()
+            override fun onToggleExtension(extId: String, enabled: Boolean) = toggleUserExtension(extId, enabled)
+            override fun onUninstallExtension(extId: String) = uninstallUserExtension(extId)
+            override fun onTriggerExtensionAction(extId: String) {
+                if (!geckoHost.triggerExtensionAction(extId)) {
+                    Toast.makeText(this@MainActivity, "У расширения нет активного всплывающего окна", Toast.LENGTH_SHORT).show()
+                }
+            }
+            override fun onOpenExtensionOptions(extId: String) {
+                if (!geckoHost.openExtensionOptions(extId)) {
+                    Toast.makeText(this@MainActivity, "У расширения нет страницы настроек", Toast.LENGTH_SHORT).show()
+                }
+            }
         })
 
+        ExtensionInstaller.cleanAfterProcessRestart(applicationContext)
+        if (core.listExtensions().first.isNotEmpty()) geckoHost.loadExtensionRegistry()
         wireControls()
         registerBackNavigation()
         applyThemeVisuals()
@@ -258,6 +288,7 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
         val incoming = intent?.dataString
         if (!incoming.isNullOrBlank()) {
             closeFindBar()
+            closeExtensionPopup()
             if (searchOverlay.visibility == View.VISIBLE) closeSearchOverlay()
             if (tabsOverlay?.visibility == View.VISIBLE) closeTabsOverlay()
             if (overlays.isAnyVisible()) overlays.closeAll()
@@ -383,6 +414,7 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
     override fun onDestroy() {
         isDestroyedFlag = true
         flushShieldCounter()
+        closeExtensionPopup()
         for (dlg in activeDialogs) {
             if (dlg.isShowing) dlg.dismiss()
         }
@@ -434,6 +466,9 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
                     }
                 }
             }
+        } else if (requestCode == REQ_PICK_EXTENSION && resultCode == RESULT_OK) {
+            val uri = data?.data ?: return
+            startExtensionInstallFromUri(uri)
         }
     }
 
@@ -488,6 +523,280 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
         }
     }
 
+    private fun launchExtensionPicker() {
+        try {
+            val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                addCategory(Intent.CATEGORY_OPENABLE)
+                type = "*/*"
+            }
+            @Suppress("DEPRECATION")
+            startActivityForResult(intent, REQ_PICK_EXTENSION)
+        } catch (_: Exception) {
+            Toast.makeText(this, "Не найден файловый менеджер", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun startExtensionInstallFromInput(rawInput: String) =
+        prepareExtension { ExtensionInstaller.prepareFromStoreInput(applicationContext, core, rawInput) }
+
+    private fun startExtensionInstallFromUri(uri: Uri) =
+        prepareExtension { ExtensionInstaller.prepareFromLocalUri(applicationContext, core, uri) }
+
+    private fun prepareExtension(prepare: () -> PreparedExtension) {
+        overlays.setExtensionBusy("Загрузка и проверка…")
+        bgExecutor.execute {
+            if (isDestroyedFlag || !core.isOpen()) return@execute
+            val result = runCatching(prepare)
+            runOnUiThread {
+                if (isDestroyedFlag || !core.isOpen()) {
+                    result.getOrNull()?.discard()
+                    return@runOnUiThread
+                }
+                overlays.setExtensionBusy(null)
+                result.onSuccess(::showExtensionConfirmDialog).onFailure { err ->
+                    Toast.makeText(this, err.message ?: "Ошибка проверки расширения", Toast.LENGTH_LONG).show()
+                }
+            }
+        }
+    }
+
+    private fun showExtensionConfirmDialog(prepared: PreparedExtension) {
+        val sb = StringBuilder()
+        sb.append("Версия: ").append(prepared.version.ifBlank { "—" }).append("\n")
+        sb.append("Проверка: ").append(prepared.verificationLabel).append("\n")
+        if (prepared.convertedFromCrx) {
+            val compatRu = when (prepared.compatibility) {
+                "full" -> "Полная по статической проверке"
+                "partial" -> "Частичная (часть Chrome API отсутствует)"
+                else -> "Ограниченная (требует Chrome-only API)"
+            }
+            sb.append("Совместимость: ").append(compatRu).append("\n")
+        }
+        if (prepared.unsupportedApis.isNotEmpty()) {
+            sb.append("\nНе поддерживаются в GeckoView:\n")
+            for (api in prepared.unsupportedApis) {
+                sb.append("• ").append(api).append("\n")
+            }
+        }
+        if (prepared.warnings.isNotEmpty()) {
+            sb.append("\nПримечания:\n")
+            for (w in prepared.warnings) {
+                sb.append("• ").append(w).append("\n")
+            }
+        }
+        if (prepared.permissions.isNotEmpty()) {
+            sb.append("\nРазрешения: ")
+            sb.append(prepared.permissions.joinToString(", "))
+        }
+        var installing = false
+        val dlg = AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+            .setTitle("Установить «${prepared.name}»?")
+            .setMessage(sb.toString().trim())
+            .setPositiveButton("Установить") { _, _ ->
+                installing = true
+                installPreparedExtension(prepared)
+            }
+            .setNegativeButton("Отмена", null)
+            .setOnDismissListener { if (!installing) prepared.discard() }
+            .create()
+        if (activeTab?.isPrivate == true) {
+            dlg.window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        }
+        dlg.show()
+        activeDialogs.removeAll { !it.isShowing }
+        activeDialogs.add(dlg)
+    }
+
+    private fun installPreparedExtension(prepared: PreparedExtension) {
+        overlays.setExtensionBusy("Установка в GeckoView…")
+        geckoHost.installExtensionFromFile(
+            xpiPath = prepared.xpiFilePath,
+            expectedExtId = prepared.extId,
+            permissions = prepared.permissions,
+            onResult = { result ->
+                prepared.discard()
+                runOnUiThread {
+                    if (isDestroyedFlag || !core.isOpen()) return@runOnUiThread
+                    result.onSuccess { info ->
+                        val rec = ExtensionRecord(
+                            extId = info.id,
+                            name = info.name.ifBlank { prepared.name },
+                            version = info.version.ifBlank { prepared.version },
+                            source = prepared.source,
+                            enabled = info.enabled,
+                            convertedFromCrx = prepared.convertedFromCrx,
+                            compatibility = prepared.compatibility,
+                            warnings = (prepared.unsupportedApis + prepared.warnings).distinct(),
+                            localPath = null,
+                            installedMs = System.currentTimeMillis()
+                        )
+                        val (_, yaml) = core.upsertExtension(rec)
+                        geckoHost.persistConfigYaml(yaml)
+                        overlays.setExtensionBusy(null, clearDraft = true)
+                        Toast.makeText(this, "Установлено: ${rec.name}", Toast.LENGTH_SHORT).show()
+                    }.onFailure { err ->
+                        overlays.setExtensionBusy(null)
+                        Toast.makeText(this, err.message ?: "Ошибка установки", Toast.LENGTH_LONG).show()
+                    }
+                }
+            }
+        )
+    }
+
+    private fun toggleUserExtension(extId: String, enabled: Boolean) {
+        geckoHost.setExtensionEnabled(extId, enabled) { ok ->
+            runOnUiThread {
+                if (isDestroyedFlag || !core.isOpen()) return@runOnUiThread
+                if (ok) {
+                    val (_, yaml) = core.setExtensionEnabled(extId, enabled)
+                    geckoHost.persistConfigYaml(yaml)
+                } else {
+                    Toast.makeText(this, "Не удалось изменить состояние расширения", Toast.LENGTH_SHORT).show()
+                }
+                overlays.refreshExtensionsIfVisible()
+            }
+        }
+    }
+
+    private fun uninstallUserExtension(extId: String) {
+        geckoHost.uninstallExtension(extId) { ok ->
+            runOnUiThread {
+                if (isDestroyedFlag || !core.isOpen()) return@runOnUiThread
+                if (ok) {
+                    val (_, yaml) = core.removeExtension(extId)
+                    geckoHost.persistConfigYaml(yaml)
+                    Toast.makeText(this, "Расширение удалено", Toast.LENGTH_SHORT).show()
+                } else {
+                    Toast.makeText(this, "Не удалось удалить расширение", Toast.LENGTH_SHORT).show()
+                }
+                overlays.refreshExtensionsIfVisible()
+            }
+        }
+    }
+
+    private fun showExtensionPopup(title: String, session: GeckoSession) {
+        closeExtensionPopup()
+        val pal = ThemePalette.from(themeConfig)
+        if (extPopupOverlay == null) {
+            val backdrop = FrameLayout(this).apply {
+                setBackgroundColor(Color.parseColor("#88000000"))
+                isClickable = true
+                isFocusable = true
+                visibility = View.GONE
+                setOnClickListener { closeExtensionPopup() }
+            }
+            val sheet = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                isClickable = true
+                background = GradientDrawable().apply {
+                    setColor(pal.sheetFill)
+                    cornerRadii = floatArrayOf(
+                        dp(22).toFloat(), dp(22).toFloat(),
+                        dp(22).toFloat(), dp(22).toFloat(),
+                        0f, 0f, 0f, 0f
+                    )
+                    setStroke(dp(1), pal.dividerStrong)
+                }
+                layoutParams = FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.MATCH_PARENT,
+                    FrameLayout.LayoutParams.MATCH_PARENT,
+                    Gravity.BOTTOM
+                ).apply {
+                    topMargin = statusBarInsetPx + dp(72)
+                    leftMargin = leftInsetPx
+                    rightMargin = rightInsetPx
+                }
+            }
+            val hdr = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(18), dp(12), dp(10), dp(10))
+            }
+            val titleView = TextView(this).apply {
+                setTextColor(pal.textPrimary)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            }
+            val closeBtn = TextView(this).apply {
+                text = "×"
+                contentDescription = "Закрыть окно расширения"
+                setTextColor(pal.textMuted)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 24f)
+                gravity = Gravity.CENTER
+                layoutParams = LinearLayout.LayoutParams(dp(44), dp(44))
+                setOnClickListener { closeExtensionPopup() }
+            }
+            hdr.addView(titleView)
+            hdr.addView(closeBtn)
+            sheet.addView(hdr)
+
+            val gv = GeckoView(this).apply {
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    0,
+                    1f
+                )
+            }
+            sheet.addView(gv)
+            backdrop.addView(sheet)
+            rootContainer.addView(
+                backdrop,
+                FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.MATCH_PARENT,
+                    FrameLayout.LayoutParams.MATCH_PARENT
+                )
+            )
+            extPopupOverlay = backdrop
+            extPopupSheet = sheet
+            extPopupTitle = titleView
+            extPopupClose = closeBtn
+            extPopupGeckoView = gv
+        }
+        extPopupSheet?.let { sh ->
+            sh.background = GradientDrawable().apply {
+                setColor(pal.sheetFill)
+                cornerRadii = floatArrayOf(
+                    dp(22).toFloat(), dp(22).toFloat(),
+                    dp(22).toFloat(), dp(22).toFloat(),
+                    0f, 0f, 0f, 0f
+                )
+                setStroke(dp(1), pal.dividerStrong)
+            }
+            sh.setPadding(0, 0, 0, maxOf(navBarInsetPx, imeInsetPx))
+            (sh.layoutParams as? FrameLayout.LayoutParams)?.let { lp ->
+                lp.topMargin = statusBarInsetPx + dp(72)
+                lp.leftMargin = leftInsetPx
+                lp.rightMargin = rightInsetPx
+                sh.layoutParams = lp
+            }
+        }
+        extPopupTitle?.apply {
+            text = title
+            setTextColor(pal.textPrimary)
+        }
+        extPopupClose?.setTextColor(pal.textMuted)
+        extPopupSession = session
+        extPopupGeckoView?.setSession(session)
+        extPopupOverlay?.visibility = View.VISIBLE
+        syncChromeVisibility()
+    }
+
+    private fun closeExtensionPopup() {
+        val gv = extPopupGeckoView
+        val s = extPopupSession
+        extPopupSession = null
+        try {
+            if (gv?.session != null) gv.releaseSession()
+        } catch (_: Exception) {}
+        try {
+            if (s != null && s.isOpen) s.close()
+        } catch (_: Exception) {}
+        extPopupOverlay?.visibility = View.GONE
+        syncChromeVisibility()
+    }
+
     private fun registerBackNavigation() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             onBackInvokedDispatcher.registerOnBackInvokedCallback(
@@ -501,6 +810,10 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
     }
 
     private fun handleBackAction(): Boolean = when {
+        extPopupOverlay?.visibility == View.VISIBLE -> {
+            closeExtensionPopup()
+            true
+        }
         isFullScreen && activeTab != null -> {
             geckoHost.exitFullScreen(activeTab!!.id)
             true
@@ -687,6 +1000,15 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
         }
         if (::overlays.isInitialized) overlays.updateInsets(statusBarInsetPx, overlayBottomPx, leftInsetPx, rightInsetPx)
         if (::appearance.isInitialized) appearance.updateInsets(statusBarInsetPx, overlayBottomPx, leftInsetPx, rightInsetPx)
+        extPopupSheet?.let { sh ->
+            sh.setPadding(0, 0, 0, overlayBottomPx)
+            (sh.layoutParams as? FrameLayout.LayoutParams)?.let { lp ->
+                lp.topMargin = statusBarInsetPx + dp(72)
+                lp.leftMargin = leftInsetPx
+                lp.rightMargin = rightInsetPx
+                sh.layoutParams = lp
+            }
+        }
     }
 
     private fun applyAndPersistTheme(next: ThemeConfig) {
@@ -1214,6 +1536,7 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
     private fun syncChromeVisibility() {
         val overlayOpen = searchOverlay.visibility == View.VISIBLE ||
             tabsOverlay?.visibility == View.VISIBLE ||
+            extPopupOverlay?.visibility == View.VISIBLE ||
             (::overlays.isInitialized && overlays.isAnyVisible()) ||
             (::appearance.isInitialized && appearance.isVisible())
         val findCoversTop = findBar?.visibility == View.VISIBLE &&
@@ -1912,10 +2235,25 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
             val isWeb = url.startsWith("http://", ignoreCase = true) ||
                 url.startsWith("https://", ignoreCase = true)
             if (!isWeb) {
+                val isExtPage = url.startsWith("moz-extension://", ignoreCase = true)
+                if (isExtPage) {
+                    tabUrls[tabId] = url
+                    tabTitles.remove(tabId)
+                    if (activeTab?.id == tabId) activeTab = activeTab?.copy(url = url, title = "")
+                }
                 if (activeTab?.id == tabId) {
-                    val label = url.substringBefore(':').ifBlank { "page" }.take(24)
+                    val label = if (isExtPage) {
+                        "Расширение"
+                    } else {
+                        url.substringBefore(':').ifBlank { "page" }.take(24)
+                    }
                     urlDisplay.text = label
                     urlDisplay.setTextColor(ThemePalette.from(themeConfig).textMuted)
+                    if (isExtPage) {
+                        geckoContainer.visibility = View.VISIBLE
+                        defaultLogoGroup.visibility = View.GONE
+                        speedDialContainer.visibility = View.GONE
+                    }
                 }
                 return@runOnUiThread
             }
@@ -1943,7 +2281,7 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
             if (isDestroyedFlag || !core.isOpen()) return@runOnUiThread
             tabTitles[tabId] = title
             val knownUrl = tabUrls[tabId] ?: if (activeTab?.id == tabId) activeTab?.url else null
-            if (!knownUrl.isNullOrEmpty()) {
+            if (!knownUrl.isNullOrEmpty() && !knownUrl.startsWith("moz-extension:", true)) {
                 core.recordNavigation(tabId, knownUrl, title)
             }
             if (activeTab?.id == tabId) {
@@ -2251,6 +2589,91 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
             pendingPermCallback?.invoke(false)
             pendingPermCallback = onResult
             requestPermissions(missing.toTypedArray(), REQ_ANDROID_PERMS)
+        }
+    }
+
+    override fun onExtensionsChanged() {
+        runOnUiThread {
+            if (isDestroyedFlag || !::overlays.isInitialized) return@runOnUiThread
+            overlays.refreshExtensionsIfVisible()
+        }
+    }
+
+    override fun onOpenExtensionPopup(extId: String, title: String, session: GeckoSession) {
+        runOnUiThread {
+            if (isDestroyedFlag) {
+                try { if (session.isOpen) session.close() } catch (_: Exception) {}
+                return@runOnUiThread
+            }
+            closeFindBar()
+            if (overlays.isAnyVisible()) overlays.closeAll()
+            showExtensionPopup(title, session)
+        }
+    }
+
+    override fun onCloseExtensionPopup(session: GeckoSession) {
+        runOnUiThread {
+            if (isDestroyedFlag) return@runOnUiThread
+            if (extPopupSession === session) {
+                closeExtensionPopup()
+            }
+        }
+    }
+
+    override fun isCurrentTabPrivate(): Boolean = activeTab?.isPrivate == true
+
+    override fun onOpenExtensionTab(url: String) {
+        runOnUiThread {
+            if (isDestroyedFlag || !core.isOpen()) return@runOnUiThread
+            val lower = url.lowercase()
+            val allowed = lower.startsWith("http://") ||
+                lower.startsWith("https://") ||
+                lower.startsWith("moz-extension://")
+            if (!allowed) return@runOnUiThread
+            closeExtensionPopup()
+            closeFindBar()
+            if (overlays.isAnyVisible()) overlays.closeAll()
+            val (newTab, effects) = core.createTab(isPrivate = isCurrentTabPrivate(), isPopup = false, initialUrl = url)
+            val created = newTab.copy(url = url)
+            activeTab = created
+            tabUrls[created.id] = url
+            ensureGeckoViewAttached()
+            geckoHost.applyEffects(effects, skipActivateTabId = created.id) { id -> findTabById(id) }
+            geckoHost.loadUrl(created.id, created.isPrivate, url)
+            renderActiveTab(created, core.listTabs(true).size)
+        }
+    }
+
+    override fun onExtensionInstallPrompt(
+        name: String,
+        permissions: List<String>,
+        origins: List<String>,
+        dataCollection: List<String>,
+        onDecision: (Boolean) -> Unit
+    ) {
+        runOnUiThread {
+            if (isDestroyedFlag) {
+                onDecision(false)
+                return@runOnUiThread
+            }
+            val parts = ArrayList<String>()
+            if (permissions.isNotEmpty()) parts.add("Разрешения: ${permissions.joinToString(", ")}")
+            if (origins.isNotEmpty()) parts.add("Доступ к сайтам: ${origins.joinToString(", ")}")
+            if (dataCollection.isNotEmpty()) parts.add("Сбор данных: ${dataCollection.joinToString(", ")}")
+            val msg = if (parts.isEmpty()) "Разрешить установку расширения «$name»?" else parts.joinToString("\n\n")
+            val dlg = AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+                .setTitle("Установить «$name»?")
+                .setMessage(msg)
+                .setPositiveButton("Разрешить") { _, _ -> onDecision(true) }
+                .setNegativeButton("Запретить") { _, _ -> onDecision(false) }
+                .setOnDismissListener { onDecision(false) }
+                .create()
+            if (activeTab?.isPrivate == true) {
+                dlg.window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+            }
+            dlg.show()
+            activeDialogs.removeAll { !it.isShowing }
+            activeDialogs.add(dlg)
         }
     }
 

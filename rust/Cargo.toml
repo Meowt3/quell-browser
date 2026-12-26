@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/adblock-net",
     "crates/core-storage",
+    "crates/ext-converter",
     "crates/omnibox-sec",
     "crates/memory-governor",
     "crates/ffi-bridge",
@@ -16,7 +17,7 @@ edition = "2021"
 anyhow = "1.0"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
-rusqlite = { version = "0.32", features = ["bundled"] }
+rusqlite = { version = "0.44", features = ["bundled"] }
 url = "2.5"
 
 [profile.release]
