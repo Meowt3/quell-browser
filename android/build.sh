@@ -256,10 +256,10 @@ UNALIGNED_APK="$BUILD_DIR/Quell-unaligned.apk"
 ALIGNED_APK="$BUILD_DIR/Quell-aligned.apk"
 FINAL_APK="$BUILD_DIR/Quell.apk"
 
-python3 - "$RES_APK" "$BUILD_DIR/dex" "$BUILD_DIR/lib" "$DEPS_DIR/extracted" "$UNALIGNED_APK" <<'PY'
+python3 - "$RES_APK" "$BUILD_DIR/dex" "$BUILD_DIR/lib" "$DEPS_DIR/extracted" "$ANDROID_DIR/assets" "$UNALIGNED_APK" <<'PY'
 import os, sys, zipfile
 
-res_apk, dex_dir, our_lib_dir, extracted_dir, out_apk = sys.argv[1:6]
+res_apk, dex_dir, our_lib_dir, extracted_dir, app_assets_dir, out_apk = sys.argv[1:7]
 
 with zipfile.ZipFile(res_apk, "r") as zin, zipfile.ZipFile(out_apk, "w") as zout:
     seen = set()
@@ -287,6 +287,17 @@ with zipfile.ZipFile(res_apk, "r") as zin, zipfile.ZipFile(out_apk, "w") as zout
                 arc = f"lib/{rel}"
                 if arc not in seen:
                     zout.write(full, arc, compress_type=zipfile.ZIP_STORED)
+                    seen.add(arc)
+
+    # 3b. Add app assets (built-in extensions like quell_shield)
+    if os.path.isdir(app_assets_dir):
+        for root, _, files in os.walk(app_assets_dir):
+            for fn in sorted(files):
+                full = os.path.join(root, fn)
+                rel = os.path.relpath(full, app_assets_dir)
+                arc = f"assets/{rel}"
+                if arc not in seen:
+                    zout.write(full, arc, compress_type=zipfile.ZIP_DEFLATED)
                     seen.add(arc)
 
     # 4. Add GeckoView & AAR native libs (arm64-v8a, UNCOMPRESSED) and assets (omni.ja UNCOMPRESSED)

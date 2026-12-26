@@ -1,0 +1,8 @@
+[package]
+name = "adblock-net"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+serde.workspace = true
+url.workspace = true

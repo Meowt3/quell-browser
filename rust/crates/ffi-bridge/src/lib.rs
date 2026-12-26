@@ -1,3 +1,4 @@
+use adblock_net::{AdblockEngine, MatchOutcome, ShieldExport};
 use anyhow::Result;
 use core_storage::{BookmarkRecord, HistoryRecord, Storage, TabRecord, ThemeConfig};
 use memory_governor::{
@@ -6,7 +7,7 @@ use memory_governor::{
 };
 use omnibox_sec::{rank_suggestions, resolve_input, ResolvedNavigation, Suggestion};
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, CString};
 use std::os::raw::c_char;
 use std::sync::Mutex;
@@ -67,6 +68,27 @@ pub enum Command {
     GenerateGeckoConfig {
         active_extensions: usize,
     },
+    SetTabFlags {
+        tab_id: i64,
+        is_playing_audio: Option<bool>,
+        has_unsaved_draft: Option<bool>,
+        keep_awake: Option<bool>,
+    },
+    CheckAdblock {
+        url: String,
+        page_url: Option<String>,
+    },
+    GetShieldState {
+        host: Option<String>,
+    },
+    ToggleShieldGlobal,
+    ToggleShieldSite {
+        host: String,
+    },
+    RecordShieldBlocked {
+        count: u64,
+    },
+    ClearHistory,
 }
 
 #[derive(Debug, Serialize)]
@@ -78,6 +100,10 @@ pub enum ResponseData {
         theme: ThemeConfig,
         preset: RamPreset,
         gecko_config_yaml: String,
+        shield_enabled: bool,
+        shield_total_blocked: u64,
+        shield_rule_count: usize,
+        shield_export: Box<ShieldExport>,
     },
     Navigation {
         resolved: ResolvedNavigation,
@@ -112,6 +138,17 @@ pub enum ResponseData {
     GeckoConfig {
         yaml: String,
     },
+    AdblockCheck {
+        outcome: MatchOutcome,
+        total_blocked: u64,
+    },
+    ShieldState {
+        enabled: bool,
+        host_whitelisted: bool,
+        total_blocked: u64,
+        rule_count: usize,
+        export: ShieldExport,
+    },
     Ok,
 }
 
@@ -124,11 +161,23 @@ struct Envelope {
     error: Option<String>,
 }
 
+#[derive(Debug, Default, Clone, Copy)]
+struct TabFlags {
+    is_playing_audio: bool,
+    has_unsaved_draft: bool,
+    keep_awake: bool,
+}
+
 pub struct QuellCore {
     storage: Storage,
     preset: RamPreset,
     live_tabs: HashSet<i64>,
+    tab_flags: HashMap<i64, TabFlags>,
     active_tab_id: Option<i64>,
+    adblock: AdblockEngine,
+    shield_enabled: bool,
+    shield_whitelist: HashSet<String>,
+    shield_total_blocked: u64,
 }
 
 impl QuellCore {
@@ -138,11 +187,30 @@ impl QuellCore {
             .get_setting("ram_preset")?
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_default();
+        let shield_enabled = storage
+            .get_setting("shield_enabled")?
+            .and_then(|s| serde_json::from_str::<bool>(&s).ok())
+            .unwrap_or(true);
+        let shield_whitelist: HashSet<String> = storage
+            .get_setting("shield_whitelist")?
+            .and_then(|s| serde_json::from_str::<Vec<String>>(&s).ok())
+            .unwrap_or_default()
+            .into_iter()
+            .collect();
+        let shield_total_blocked = storage
+            .get_setting("shield_total_blocked")?
+            .and_then(|s| serde_json::from_str::<u64>(&s).ok())
+            .unwrap_or(0);
         Ok(Self {
             storage,
             preset,
             live_tabs: HashSet::new(),
+            tab_flags: HashMap::new(),
             active_tab_id: None,
+            adblock: AdblockEngine::new_default(),
+            shield_enabled,
+            shield_whitelist,
+            shield_total_blocked,
         })
     }
 
@@ -151,7 +219,12 @@ impl QuellCore {
             storage: Storage::open_in_memory()?,
             preset: RamPreset::default(),
             live_tabs: HashSet::new(),
+            tab_flags: HashMap::new(),
             active_tab_id: None,
+            adblock: AdblockEngine::new_default(),
+            shield_enabled: true,
+            shield_whitelist: HashSet::new(),
+            shield_total_blocked: 0,
         })
     }
 
@@ -189,12 +262,19 @@ impl QuellCore {
                 let tab_count = self.storage.list_tabs(false)?.len();
                 let theme = self.storage.get_theme()?;
                 let gecko_config_yaml = generate_geckoview_config_yaml(self.preset, 0);
+                let shield_export = self
+                    .adblock
+                    .export_for_extension(self.shield_enabled, &self.shield_whitelist);
                 Ok(ResponseData::Bootstrap {
                     active_tab,
                     tab_count,
                     theme,
                     preset: self.preset,
                     gecko_config_yaml,
+                    shield_enabled: self.shield_enabled,
+                    shield_total_blocked: self.shield_total_blocked,
+                    shield_rule_count: self.adblock.rule_count(),
+                    shield_export: Box::new(shield_export),
                 })
             }
             Command::ResolveAndNavigate { tab_id, raw_input } => {
@@ -280,6 +360,7 @@ impl QuellCore {
             }
             Command::CloseTab { tab_id } => {
                 self.live_tabs.remove(&tab_id);
+                self.tab_flags.remove(&tab_id);
                 let next_active = self.storage.close_tab(tab_id)?;
                 self.active_tab_id = next_active.as_ref().map(|t| t.id);
                 let mut effects = vec![EngineEffect::EvictAndClose { tab_id }];
@@ -341,6 +422,99 @@ impl QuellCore {
             Command::GenerateGeckoConfig { active_extensions } => Ok(ResponseData::GeckoConfig {
                 yaml: generate_geckoview_config_yaml(self.preset, active_extensions),
             }),
+            Command::SetTabFlags {
+                tab_id,
+                is_playing_audio,
+                has_unsaved_draft,
+                keep_awake,
+            } => {
+                let entry = self.tab_flags.entry(tab_id).or_default();
+                if let Some(a) = is_playing_audio {
+                    entry.is_playing_audio = a;
+                }
+                if let Some(d) = has_unsaved_draft {
+                    entry.has_unsaved_draft = d;
+                }
+                if let Some(k) = keep_awake {
+                    entry.keep_awake = k;
+                }
+                Ok(ResponseData::Ok)
+            }
+            Command::CheckAdblock { url, page_url } => {
+                let outcome = if self.shield_enabled {
+                    self.adblock
+                        .check(&url, page_url.as_deref(), &self.shield_whitelist)
+                } else {
+                    MatchOutcome {
+                        blocked: false,
+                        rule: None,
+                    }
+                };
+                if outcome.blocked {
+                    self.shield_total_blocked = self.shield_total_blocked.saturating_add(1);
+                    let _ = self.storage.set_setting(
+                        "shield_total_blocked",
+                        &self.shield_total_blocked.to_string(),
+                    );
+                }
+                Ok(ResponseData::AdblockCheck {
+                    outcome,
+                    total_blocked: self.shield_total_blocked,
+                })
+            }
+            Command::GetShieldState { host } => Ok(self.build_shield_state(host.as_deref())),
+            Command::ToggleShieldGlobal => {
+                self.shield_enabled = !self.shield_enabled;
+                self.storage.set_setting(
+                    "shield_enabled",
+                    if self.shield_enabled { "true" } else { "false" },
+                )?;
+                Ok(self.build_shield_state(None))
+            }
+            Command::ToggleShieldSite { host } => {
+                let clean = normalize_host(&host);
+                if !clean.is_empty() {
+                    if !self.shield_whitelist.remove(&clean) {
+                        self.shield_whitelist.insert(clean.clone());
+                    }
+                    let mut list: Vec<String> = self.shield_whitelist.iter().cloned().collect();
+                    list.sort();
+                    self.storage
+                        .set_setting("shield_whitelist", &serde_json::to_string(&list)?)?;
+                }
+                Ok(self.build_shield_state(Some(&host)))
+            }
+            Command::RecordShieldBlocked { count } => {
+                if count > 0 {
+                    self.shield_total_blocked = self.shield_total_blocked.saturating_add(count);
+                    self.storage.set_setting(
+                        "shield_total_blocked",
+                        &self.shield_total_blocked.to_string(),
+                    )?;
+                }
+                Ok(self.build_shield_state(None))
+            }
+            Command::ClearHistory => {
+                self.storage.clear_history()?;
+                Ok(ResponseData::Ok)
+            }
+        }
+    }
+
+    fn build_shield_state(&self, host: Option<&str>) -> ResponseData {
+        let host_whitelisted = host
+            .map(normalize_host)
+            .filter(|h| !h.is_empty())
+            .map(|h| self.shield_whitelist.contains(&h))
+            .unwrap_or(false);
+        ResponseData::ShieldState {
+            enabled: self.shield_enabled,
+            host_whitelisted,
+            total_blocked: self.shield_total_blocked,
+            rule_count: self.adblock.rule_count(),
+            export: self
+                .adblock
+                .export_for_extension(self.shield_enabled, &self.shield_whitelist),
         }
     }
 
@@ -348,13 +522,16 @@ impl QuellCore {
         let tabs = self.storage.list_tabs(true)?;
         Ok(tabs
             .into_iter()
-            .map(|t| TabRuntimeMeta {
-                is_live: self.live_tabs.contains(&t.id),
-                tab_id: t.id,
-                last_active_ms: t.last_active_ms,
-                is_playing_audio: false,
-                has_unsaved_draft: false,
-                keep_awake: false,
+            .map(|t| {
+                let flags = self.tab_flags.get(&t.id).copied().unwrap_or_default();
+                TabRuntimeMeta {
+                    is_live: self.live_tabs.contains(&t.id),
+                    tab_id: t.id,
+                    last_active_ms: t.last_active_ms,
+                    is_playing_audio: flags.is_playing_audio,
+                    has_unsaved_draft: flags.has_unsaved_draft,
+                    keep_awake: flags.keep_awake,
+                }
             })
             .collect())
     }
@@ -372,6 +549,12 @@ impl QuellCore {
             }
         }
     }
+}
+
+fn normalize_host(raw: &str) -> String {
+    raw.trim()
+        .trim_start_matches("www.")
+        .to_ascii_lowercase()
 }
 
 // =========================================================================
@@ -509,6 +692,23 @@ mod tests {
             &core.dispatch_json(r#"{"cmd":"query_suggestions","prefix":"вики","limit":5}"#),
         )?;
         assert_eq!(sug_ru["data"]["items"].as_array().unwrap().len(), 1);
+
+        // Adblock check + per-site whitelist toggle + counter
+        let blk: serde_json::Value = serde_json::from_str(&core.dispatch_json(
+            r#"{"cmd":"check_adblock","url":"https://mc.yandex.ru/metrika/tag.js","page_url":"https://habr.com/ru/"}"#,
+        ))?;
+        assert_eq!(blk["data"]["outcome"]["blocked"], true);
+        assert_eq!(blk["data"]["total_blocked"], 1);
+
+        let wl: serde_json::Value = serde_json::from_str(&core.dispatch_json(
+            r#"{"cmd":"toggle_shield_site","host":"habr.com"}"#,
+        ))?;
+        assert_eq!(wl["data"]["host_whitelisted"], true);
+
+        let allow_after_wl: serde_json::Value = serde_json::from_str(&core.dispatch_json(
+            r#"{"cmd":"check_adblock","url":"https://mc.yandex.ru/metrika/tag.js","page_url":"https://habr.com/ru/"}"#,
+        ))?;
+        assert_eq!(allow_after_wl["data"]["outcome"]["blocked"], false);
         Ok(())
     }
 }

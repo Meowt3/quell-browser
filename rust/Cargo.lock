@@ -3,6 +3,14 @@
 version = 4
 
 [[package]]
+name = "adblock-net"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "url",
+]
+
+[[package]]
 name = "ahash"
 version = "0.8.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -103,6 +111,7 @@ checksum = "da7c62ceae207dd37ea5b845da6a0696c799f85e97da1ab5b7910be3c1c80223"
 name = "ffi-bridge"
 version = "0.1.0"
 dependencies = [
+ "adblock-net",
  "anyhow",
  "core-storage",
  "memory-governor",

@@ -2,25 +2,31 @@ package org.quell.browser.gecko
 
 import android.content.Context
 import android.net.Uri
+import org.json.JSONObject
 import org.mozilla.geckoview.AllowOrDeny
+import org.mozilla.geckoview.ContentBlocking
 import org.mozilla.geckoview.GeckoResult
 import org.mozilla.geckoview.GeckoRuntime
 import org.mozilla.geckoview.GeckoRuntimeSettings
 import org.mozilla.geckoview.GeckoSession
 import org.mozilla.geckoview.GeckoSessionSettings
 import org.mozilla.geckoview.GeckoView
+import org.mozilla.geckoview.MediaSession
+import org.mozilla.geckoview.WebExtension
 import org.mozilla.geckoview.WebRequestError
 import org.quell.browser.core.EngineEffect
 import org.quell.browser.core.TabRecord
 import java.io.File
 
 /**
- * Thin GeckoView runtime + session pool controlled exclusively by Rust's memory-governor effects.
- * Holds zero state of its own beyond live GeckoSession handles.
+ * Thin GeckoView runtime + session pool controlled exclusively by Rust's memory-governor
+ * and adblock-net crates. Lazily instantiates GeckoRuntime on first real navigation so
+ * Blank New Tab stays ~50 MB with 1 process.
  */
 class GeckoHost(
     context: Context,
     geckoConfigYaml: String,
+    initialShieldConfig: JSONObject,
     private val callbacks: Callbacks
 ) {
     interface Callbacks {
@@ -28,18 +34,31 @@ class GeckoHost(
         fun onTitleChange(tabId: Long, title: String)
         fun onProgressChange(tabId: Long, progress: Int)
         fun onNavigationStateChange(tabId: Long, canGoBack: Boolean, canGoForward: Boolean)
-        fun onSessionStateChange(tabId: Long, serializedState: String)
+        fun onSessionStateChange(tabId: Long, serializedState: String, scrollY: Double)
         fun onOpenNewTabRequest(url: String): Long
         fun onFullScreen(tabId: Long, fullScreen: Boolean)
         fun onContentProcessKilled(tabId: Long)
         fun onExternalScheme(uri: String): Boolean
+        fun onAudioStateChanged(tabId: Long, isPlaying: Boolean)
+        fun shouldBlockSubframe(tabId: Long, url: String): Boolean
+        fun onShieldBlocked(count: Long)
     }
 
     private val appContext = context.applicationContext
-    private val runtime: GeckoRuntime by lazy { obtainRuntime(appContext, geckoConfigYaml) }
+    @Volatile
+    private var latestShieldConfig: JSONObject = initialShieldConfig
+    @Volatile
+    private var shieldPort: WebExtension.Port? = null
+
+    private val runtime: GeckoRuntime by lazy {
+        obtainRuntime(appContext, geckoConfigYaml).also { rt ->
+            installBuiltInShield(rt)
+        }
+    }
     private val sessions = HashMap<Long, GeckoSession>()
     private val canGoBackMap = HashMap<Long, Boolean>()
     private val canGoForwardMap = HashMap<Long, Boolean>()
+    private val scrollYMap = HashMap<Long, Double>()
     private var geckoView: GeckoView? = null
     private var attachedTabId: Long = -1L
 
@@ -65,6 +84,15 @@ class GeckoHost(
     fun canGoBack(tabId: Long): Boolean = canGoBackMap[tabId] == true
 
     fun canGoForward(tabId: Long): Boolean = canGoForwardMap[tabId] == true
+
+    fun updateShieldConfig(config: JSONObject) {
+        latestShieldConfig = config
+        pushShieldConfigToPort(shieldPort, config)
+    }
+
+    fun persistConfigYaml(geckoConfigYaml: String) {
+        File(appContext.filesDir, "geckoview-config.yaml").writeText(geckoConfigYaml)
+    }
 
     fun loadUrl(tabId: Long, isPrivate: Boolean, url: String) {
         val session = getOrCreateSession(tabId, isPrivate)
@@ -125,10 +153,6 @@ class GeckoHost(
         sessions[tabId]?.exitFullScreen()
     }
 
-    fun setActiveSessionActive(tabId: Long, active: Boolean) {
-        sessions[tabId]?.setActive(active)
-    }
-
     fun closeAllSessions() {
         geckoView?.releaseSession()
         for (session in sessions.values) {
@@ -139,7 +163,54 @@ class GeckoHost(
         sessions.clear()
         canGoBackMap.clear()
         canGoForwardMap.clear()
+        scrollYMap.clear()
         attachedTabId = -1L
+    }
+
+    private fun installBuiltInShield(rt: GeckoRuntime) {
+        rt.webExtensionController
+            .ensureBuiltIn("resource://android/assets/extensions/quell_shield/", "quell-shield@quell.browser")
+            .accept { ext ->
+                if (ext == null) return@accept
+                ext.setMessageDelegate(
+                    object : WebExtension.MessageDelegate {
+                        override fun onConnect(port: WebExtension.Port) {
+                            shieldPort = port
+                            port.setDelegate(object : WebExtension.PortDelegate {
+                                override fun onPortMessage(message: Any, p: WebExtension.Port) {
+                                    val obj = message as? JSONObject ?: return
+                                    when (obj.optString("type")) {
+                                        "ready" -> pushShieldConfigToPort(p, latestShieldConfig)
+                                        "blocked" -> {
+                                            val count = obj.optLong("count", 0L)
+                                            if (count > 0L) {
+                                                callbacks.onShieldBlocked(count)
+                                            }
+                                        }
+                                    }
+                                }
+
+                                override fun onDisconnect(p: WebExtension.Port) {
+                                    if (shieldPort === p) {
+                                        shieldPort = null
+                                    }
+                                }
+                            })
+                            pushShieldConfigToPort(port, latestShieldConfig)
+                        }
+                    },
+                    "quell_shield"
+                )
+            }
+    }
+
+    private fun pushShieldConfigToPort(port: WebExtension.Port?, config: JSONObject) {
+        if (port == null) return
+        try {
+            port.postMessage(JSONObject().put("type", "config").put("config", config))
+        } catch (_: Exception) {
+            // Port may be disconnecting during shutdown
+        }
     }
 
     private fun activateTab(tabId: Long, tab: TabRecord?) {
@@ -185,6 +256,7 @@ class GeckoHost(
         }
         canGoBackMap.remove(tabId)
         canGoForwardMap.remove(tabId)
+        scrollYMap.remove(tabId)
     }
 
     private fun bindSessionToView(view: GeckoView, session: GeckoSession) {
@@ -216,6 +288,19 @@ class GeckoHost(
                 val uri = request.uri
                 if (request.hasUserGesture && (uri.startsWith("mailto:") || uri.startsWith("tel:"))) {
                     if (callbacks.onExternalScheme(uri)) {
+                        return GeckoResult.fromValue(AllowOrDeny.DENY)
+                    }
+                }
+                return GeckoResult.fromValue(AllowOrDeny.ALLOW)
+            }
+
+            override fun onSubframeLoadRequest(
+                s: GeckoSession,
+                request: GeckoSession.NavigationDelegate.LoadRequest
+            ): GeckoResult<AllowOrDeny> {
+                val uri = request.uri
+                if (uri.startsWith("http://") || uri.startsWith("https://")) {
+                    if (callbacks.shouldBlockSubframe(tabId, uri)) {
                         return GeckoResult.fromValue(AllowOrDeny.DENY)
                     }
                 }
@@ -338,8 +423,41 @@ class GeckoHost(
             ) {
                 val serialized = sessionState.toString()
                 if (serialized.isNotEmpty()) {
-                    callbacks.onSessionStateChange(tabId, serialized)
+                    callbacks.onSessionStateChange(tabId, serialized, scrollYMap[tabId] ?: 0.0)
                 }
+            }
+        }
+
+        session.scrollDelegate = object : GeckoSession.ScrollDelegate {
+            override fun onScrollChanged(s: GeckoSession, scrollX: Int, scrollY: Int) {
+                scrollYMap[tabId] = scrollY.toDouble()
+            }
+        }
+
+        session.mediaSessionDelegate = object : MediaSession.Delegate {
+            override fun onPlay(s: GeckoSession, mediaSession: MediaSession) {
+                callbacks.onAudioStateChanged(tabId, true)
+            }
+
+            override fun onPause(s: GeckoSession, mediaSession: MediaSession) {
+                callbacks.onAudioStateChanged(tabId, false)
+            }
+
+            override fun onStop(s: GeckoSession, mediaSession: MediaSession) {
+                callbacks.onAudioStateChanged(tabId, false)
+            }
+
+            override fun onDeactivated(s: GeckoSession, mediaSession: MediaSession) {
+                callbacks.onAudioStateChanged(tabId, false)
+            }
+        }
+
+        session.contentBlockingDelegate = object : ContentBlocking.Delegate {
+            override fun onContentBlocked(
+                s: GeckoSession,
+                event: ContentBlocking.BlockEvent
+            ) {
+                callbacks.onShieldBlocked(1L)
             }
         }
 
@@ -369,9 +487,18 @@ class GeckoHost(
             configFile.writeText(geckoConfigYaml)
 
             val fissionEnabled = geckoConfigYaml.contains("fission.autostart: true")
+            val contentBlocking = ContentBlocking.Settings.Builder()
+                .antiTracking(ContentBlocking.AntiTracking.STRICT)
+                .enhancedTrackingProtectionLevel(ContentBlocking.EtpLevel.STRICT)
+                .strictSocialTrackingProtection(true)
+                .cookiePurging(true)
+                .queryParameterStrippingEnabled(true)
+                .build()
+
             val settings = GeckoRuntimeSettings.Builder()
                 .configFilePath(configFile.absolutePath)
                 .preferredColorScheme(GeckoRuntimeSettings.COLOR_SCHEME_DARK)
+                .contentBlocking(contentBlocking)
                 .fissionEnabled(fissionEnabled)
                 .lowMemoryDetection(true)
                 .extensionsProcessEnabled(false)

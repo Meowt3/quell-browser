@@ -14,6 +14,7 @@ serde_json.workspace = true
 core-storage = { path = "../core-storage" }
 omnibox-sec = { path = "../omnibox-sec" }
 memory-governor = { path = "../memory-governor" }
+adblock-net = { path = "../adblock-net" }
 
 [dev-dependencies]
 tempfile = "3.13"

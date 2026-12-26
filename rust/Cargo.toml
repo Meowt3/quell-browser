@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = [
+    "crates/adblock-net",
     "crates/core-storage",
     "crates/omnibox-sec",
     "crates/memory-governor",

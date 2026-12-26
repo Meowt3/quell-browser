@@ -324,6 +324,11 @@ impl Storage {
         Ok(out)
     }
 
+    pub fn clear_history(&self) -> Result<()> {
+        self.conn.execute("DELETE FROM history", [])?;
+        Ok(())
+    }
+
     pub fn toggle_bookmark(&self, url: &str, title: &str) -> Result<bool> {
         let exists: Option<i64> = self
             .conn

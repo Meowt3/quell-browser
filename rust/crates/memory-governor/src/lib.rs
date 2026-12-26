@@ -272,4 +272,47 @@ mod tests {
         assert!(yaml2.contains("dom.ipc.keepProcessesAlive.extension: 1"));
         assert!(yaml2.contains("image.mem.surfacecache.max_size_kb: 65536"));
     }
+
+    #[test]
+    fn fifteen_tab_stress_caps_live_sessions_strictly() {
+        let mut live = std::collections::HashSet::new();
+        let mut active: Option<i64> = None;
+        let mut tabs: Vec<TabRuntimeMeta> = (1..=15)
+            .map(|id| TabRuntimeMeta {
+                tab_id: id,
+                last_active_ms: id * 100,
+                is_live: false,
+                is_playing_audio: id == 3, // Tab 3 is playing audio -> must stay protected!
+                has_unsaved_draft: false,
+                keep_awake: false,
+            })
+            .collect();
+
+        for target in 1..=15 {
+            for t in &mut tabs {
+                t.is_live = live.contains(&t.tab_id);
+            }
+            let effects = plan_tab_switch(&tabs, active, target, RamPreset::MinRam);
+            for e in effects {
+                match e {
+                    EngineEffect::ActivateOrRestore { tab_id } => {
+                        live.insert(tab_id);
+                    }
+                    EngineEffect::EvictAndClose { tab_id } => {
+                        assert_ne!(tab_id, 3, "audio tab must never be evicted");
+                        live.remove(&tab_id);
+                    }
+                    EngineEffect::Deactivate { .. } => {}
+                }
+            }
+            active = Some(target);
+            if let Some(t) = tabs.iter_mut().find(|t| t.tab_id == target) {
+                t.last_active_ms = 10_000 + target * 100;
+            }
+            // At most 2 normal tabs + 1 protected audio tab = 3 live max across 15 tabs
+            assert!(live.len() <= 3, "live sessions grew unbounded: {}", live.len());
+        }
+        assert!(live.contains(&3), "audio tab must survive 15-tab stress");
+        assert!(live.contains(&15), "active tab must be live");
+    }
 }

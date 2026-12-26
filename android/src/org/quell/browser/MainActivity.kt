@@ -28,9 +28,11 @@ import android.widget.TextView
 import android.widget.Toast
 import org.mozilla.geckoview.GeckoView
 import org.quell.browser.core.BrowserCore
+import org.quell.browser.core.ShieldState
 import org.quell.browser.core.SuggestionItem
 import org.quell.browser.core.TabRecord
 import org.quell.browser.gecko.GeckoHost
+import org.quell.browser.ui.QuellOverlays
 import java.io.File
 
 /**
@@ -48,6 +50,7 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
 
     private lateinit var core: BrowserCore
     private lateinit var geckoHost: GeckoHost
+    private lateinit var overlays: QuellOverlays
     private var geckoView: GeckoView? = null
 
     private lateinit var rootContainer: FrameLayout
@@ -77,8 +80,11 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
     private var tabsListContainer: LinearLayout? = null
 
     private var activeTab: TabRecord? = null
+    private var currentPreset: String = "min_ram"
+    private var shieldTotalBlocked: Long = 0L
     private val tabTitles = HashMap<Long, String>()
     private val tabUrls = HashMap<Long, String>()
+    private val tabAudioPlaying = HashMap<Long, Boolean>()
     private val lastRecoveryMs = HashMap<Long, Long>()
     private var isDestroyedFlag: Boolean = false
     private var isFullScreen: Boolean = false
@@ -97,8 +103,36 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
         core = BrowserCore(dbFile.absolutePath)
         val boot = core.bootstrap()
         activeTab = boot.activeTab
+        currentPreset = boot.preset
+        shieldTotalBlocked = boot.shieldTotalBlocked
 
-        geckoHost = GeckoHost(this, boot.geckoConfigYaml, this)
+        geckoHost = GeckoHost(this, boot.geckoConfigYaml, boot.shieldExportJson, this)
+        overlays = QuellOverlays(this, rootContainer, core, object : QuellOverlays.Callbacks {
+            override fun onOpenUrl(url: String) = navigateInput(url)
+            override fun onShieldStateChanged(state: ShieldState, reloadActivePage: Boolean) {
+                shieldTotalBlocked = state.totalBlocked
+                geckoHost.updateShieldConfig(state.exportJson)
+                if (reloadActivePage) {
+                    activeTab?.let { tab ->
+                        if (!tab.url.isNullOrBlank()) geckoHost.reload(tab.id)
+                    }
+                }
+            }
+            override fun onRamPresetSelected(preset: String) {
+                currentPreset = preset
+                val yaml = core.setRamPreset(preset)
+                geckoHost.persistConfigYaml(yaml)
+                Toast.makeText(
+                    this@MainActivity,
+                    "Режим ОЗУ сохранён (Fission применится при следующем запуске)",
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
+            override fun currentHost(): String? = activeTab?.url?.let { displayHost(it) }
+            override fun activeSessionCount(): Int = geckoHost.activeSessionCount()
+            override fun totalTabCount(): Int = core.listTabs(true).size
+            override fun currentPreset(): String = currentPreset
+        })
 
         wireControls()
         registerBackNavigation()
@@ -106,28 +140,39 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
 
         // Handle incoming ACTION_VIEW intent if launched from an external link,
         // otherwise restore active tab lazily ONLY if it has a URL (zero Gecko on blank New Tab).
-        val initialUri = intent?.dataString
-        if (!initialUri.isNullOrBlank()) {
-            navigateInput(initialUri)
-        } else if (!boot.activeTab.url.isNullOrBlank() || !boot.activeTab.sessionState.isNullOrBlank()) {
-            ensureGeckoViewAttached()
-            geckoHost.applyEffects(
-                listOf(org.quell.browser.core.EngineEffect.ActivateOrRestore(boot.activeTab.id))
-            ) { id -> findTabById(id) }
-        }
+        handleIntentNavigation(intent, isLaunch = true, boot = boot)
     }
 
     override fun onNewIntent(intent: android.content.Intent?) {
         super.onNewIntent(intent)
         setIntent(intent)
+        handleIntentNavigation(intent, isLaunch = false, boot = null)
+    }
+
+    private fun handleIntentNavigation(
+        intent: android.content.Intent?,
+        isLaunch: Boolean,
+        boot: org.quell.browser.core.BootstrapState?
+    ) {
         val incoming = intent?.dataString
         if (!incoming.isNullOrBlank()) {
             if (searchOverlay.visibility == View.VISIBLE) closeSearchOverlay()
             if (tabsOverlay?.visibility == View.VISIBLE) closeTabsOverlay()
+            if (overlays.isAnyVisible()) overlays.closeAll()
             if (isFullScreen) {
                 activeTab?.let { geckoHost.exitFullScreen(it.id) }
             }
+            if (intent.getBooleanExtra("org.quell.browser.OPEN_NEW_TAB", false)) {
+                createAndSwitchNewTab()
+            }
             navigateInput(incoming)
+        } else if (isLaunch && boot != null) {
+            if (!boot.activeTab.url.isNullOrBlank() || !boot.activeTab.sessionState.isNullOrBlank()) {
+                ensureGeckoViewAttached()
+                geckoHost.applyEffects(
+                    listOf(org.quell.browser.core.EngineEffect.ActivateOrRestore(boot.activeTab.id))
+                ) { id -> findTabById(id) }
+            }
         }
     }
 
@@ -184,6 +229,10 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
         }
         tabsOverlay?.visibility == View.VISIBLE -> {
             closeTabsOverlay()
+            true
+        }
+        overlays.isAnyVisible() -> {
+            overlays.closeAll()
             true
         }
         activeTab != null && geckoHost.goBack(activeTab!!.id) -> true
@@ -260,6 +309,9 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
         topBar.setPadding(pad12, statusBarInsetPx + pad8, pad12, pad8)
         searchOverlay.setPadding(pad12, statusBarInsetPx + pad8, pad12, navBarInsetPx + pad8)
         tabsContentCol?.setPadding(dp(16), statusBarInsetPx + dp(16), dp(16), navBarInsetPx + dp(16))
+        if (::overlays.isInitialized) {
+            overlays.updateInsets(statusBarInsetPx, navBarInsetPx)
+        }
 
         val progressLp = pageProgress.layoutParams as FrameLayout.LayoutParams
         progressLp.topMargin = statusBarInsetPx + dp(60)
@@ -293,11 +345,10 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
             activeTab?.let { geckoHost.goForward(it.id) }
         }
         navPanel.setOnClickListener {
-            // Phase 1 quick toggle: open a fresh blank New Tab or show status
-            Toast.makeText(this, "Панель модулей и закладок — Фаза 3", Toast.LENGTH_SHORT).show()
+            overlays.openPanel(startOnHistory = false)
         }
         btnModules.setOnClickListener {
-            Toast.makeText(this, "Расширения Firefox (.xpi) и Chrome (.crx) — Фаза 4", Toast.LENGTH_SHORT).show()
+            overlays.openShieldSheet()
         }
         navTabs.setOnClickListener { openTabsOverlay() }
         btnMenu.setOnClickListener { showQuickMenu(it) }
@@ -330,13 +381,39 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
     private fun showQuickMenu(anchor: View) {
         val popup = PopupMenu(this, anchor)
         popup.menu.add(0, 1, 0, "Новая вкладка")
-        popup.menu.add(0, 2, 1, "Обновить страницу")
-        popup.menu.add(0, 3, 2, "Освободить ОЗУ (Trim)")
-        popup.menu.add(0, 4, 3, "О Quell")
+        popup.menu.add(0, 5, 1, "Приватная вкладка")
+        popup.menu.add(0, 6, 2, "В закладки / убрать")
+        popup.menu.add(0, 7, 3, "Щит Quell ($shieldTotalBlocked) и ОЗУ")
+        popup.menu.add(0, 2, 4, "Обновить страницу")
+        popup.menu.add(0, 3, 5, "Освободить ОЗУ (Trim)")
+        popup.menu.add(0, 4, 6, "О Quell")
         popup.setOnMenuItemClickListener { item ->
             when (item.itemId) {
                 1 -> {
-                    createAndSwitchNewTab()
+                    createAndSwitchNewTab(isPrivate = false)
+                    true
+                }
+                5 -> {
+                    createAndSwitchNewTab(isPrivate = true)
+                    true
+                }
+                6 -> {
+                    val tab = activeTab
+                    val url = tab?.url
+                    if (!url.isNullOrBlank()) {
+                        val saved = core.toggleBookmark(url, tab.title.ifBlank { displayHost(url) })
+                        Toast.makeText(
+                            this,
+                            if (saved) "Добавлено в закладки" else "Удалено из закладок",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    } else {
+                        Toast.makeText(this, "Сначала откройте сайт", Toast.LENGTH_SHORT).show()
+                    }
+                    true
+                }
+                7 -> {
+                    overlays.openShieldSheet()
                     true
                 }
                 2 -> {
@@ -354,10 +431,10 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
                     true
                 }
                 4 -> {
-                    val tabs = core.listTabs()
+                    val tabs = core.listTabs(true)
                     Toast.makeText(
                         this,
-                        "Quell 0.1 • Вкладок: ${tabs.size}, активных сессий: ${geckoHost.activeSessionCount()}",
+                        "Quell 0.2 • Вкладок: ${tabs.size}, сессий: ${geckoHost.activeSessionCount()}, заблокировано: $shieldTotalBlocked",
                         Toast.LENGTH_LONG
                     ).show()
                     true
@@ -500,14 +577,16 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
         // Skip ActivateOrRestore for target tab so loadUrl() is called strictly ONCE (prevents double TLS/load abort)
         geckoHost.applyEffects(result.effects, skipActivateTabId = tab.id) { id -> findTabById(id) }
         geckoHost.loadUrl(tab.id, tab.isPrivate, targetUrl)
-        renderActiveTab(updatedTab, core.listTabs().size)
+        val totalTabs = core.listTabs(true).size
+        renderActiveTab(updatedTab, totalTabs)
+        android.util.Log.i("QuellDiag", "nav tabs=$totalTabs liveSessions=${geckoHost.activeSessionCount()} shieldBlocked=$shieldTotalBlocked")
     }
 
-    private fun createAndSwitchNewTab() {
-        val (newTab, effects) = core.createTab(false)
+    private fun createAndSwitchNewTab(isPrivate: Boolean = false) {
+        val (newTab, effects) = core.createTab(isPrivate)
         activeTab = newTab
         geckoHost.applyEffects(effects) { id -> findTabById(id) }
-        renderActiveTab(newTab, core.listTabs().size)
+        renderActiveTab(newTab, core.listTabs(true).size)
     }
 
     private fun selectTabById(tabId: Long) {
@@ -518,13 +597,14 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
                 ensureGeckoViewAttached()
             }
             geckoHost.applyEffects(effects) { id -> findTabById(id) }
-            renderActiveTab(selected, core.listTabs().size)
+            renderActiveTab(selected, core.listTabs(true).size)
         }
     }
 
     private fun closeTabById(tabId: Long) {
         tabTitles.remove(tabId)
         tabUrls.remove(tabId)
+        tabAudioPlaying.remove(tabId)
         lastRecoveryMs.remove(tabId)
         val (nextActive, effects) = core.closeTab(tabId)
         if (nextActive != null) {
@@ -533,7 +613,7 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
                 ensureGeckoViewAttached()
             }
             geckoHost.applyEffects(effects) { id -> findTabById(id) }
-            renderActiveTab(nextActive, core.listTabs().size)
+            renderActiveTab(nextActive, core.listTabs(true).size)
         }
         if (tabsOverlay?.visibility == View.VISIBLE) {
             refreshTabsOverlayList()
@@ -667,10 +747,11 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
     private fun refreshTabsOverlayList() {
         val list = tabsListContainer ?: return
         list.removeAllViews()
-        val tabs = core.listTabs()
+        val tabs = core.listTabs(true)
         for (tab in tabs) {
             val isActive = tab.id == activeTab?.id
             val isLive = geckoHost.hasLiveSession(tab.id)
+            val isAudio = tabAudioPlaying[tab.id] == true
             val card = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
@@ -698,11 +779,16 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
                 layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
             }
             val label = TextView(this).apply {
-                text = when {
+                val baseTitle = when {
                     tab.title.isNotBlank() -> tab.title
                     !tab.url.isNullOrBlank() -> displayHost(tab.url)
                     else -> "Новая вкладка"
                 }
+                val prefix = buildString {
+                    if (tab.isPrivate) append("[Приватная] ")
+                    if (isAudio) append("🔊 ")
+                }
+                text = "$prefix$baseTitle"
                 setTextColor(Color.parseColor("#FFEEF0F4"))
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
                 maxLines = 1
@@ -794,10 +880,10 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
         }
     }
 
-    override fun onSessionStateChange(tabId: Long, serializedState: String) {
+    override fun onSessionStateChange(tabId: Long, serializedState: String, scrollY: Double) {
         runOnUiThread {
             if (isDestroyedFlag || !core.isOpen()) return@runOnUiThread
-            core.saveTabState(tabId, serializedState, 0.0)
+            core.saveTabState(tabId, serializedState, scrollY)
         }
     }
 
@@ -872,6 +958,33 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
             true
         } catch (_: Exception) {
             false
+        }
+    }
+
+    override fun onAudioStateChanged(tabId: Long, isPlaying: Boolean) {
+        runOnUiThread {
+            if (isDestroyedFlag || !core.isOpen()) return@runOnUiThread
+            tabAudioPlaying[tabId] = isPlaying
+            core.setTabFlags(tabId, isPlayingAudio = isPlaying)
+        }
+    }
+
+    override fun shouldBlockSubframe(tabId: Long, url: String): Boolean {
+        if (isDestroyedFlag || !core.isOpen()) return false
+        val pageUrl = tabUrls[tabId] ?: activeTab?.url
+        val (blocked, total) = core.checkAdblock(url, pageUrl)
+        if (blocked) {
+            shieldTotalBlocked = total
+        }
+        return blocked
+    }
+
+    override fun onShieldBlocked(count: Long) {
+        runOnUiThread {
+            if (isDestroyedFlag || !core.isOpen()) return@runOnUiThread
+            val updated = core.recordShieldBlocked(count)
+            shieldTotalBlocked = updated.totalBlocked
+            android.util.Log.i("QuellDiag", "shield +$count total=$shieldTotalBlocked")
         }
     }
 
