@@ -30,7 +30,7 @@ class GeckoHost(
     }
 
     private val appContext = context.applicationContext
-    private val runtime: GeckoRuntime = obtainRuntime(appContext, geckoConfigYaml)
+    private val runtime: GeckoRuntime by lazy { obtainRuntime(appContext, geckoConfigYaml) }
     private val sessions = HashMap<Long, GeckoSession>()
     private val canGoBackMap = HashMap<Long, Boolean>()
     private val canGoForwardMap = HashMap<Long, Boolean>()

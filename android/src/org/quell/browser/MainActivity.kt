@@ -49,7 +49,7 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
 
     private lateinit var core: BrowserCore
     private lateinit var geckoHost: GeckoHost
-    private lateinit var geckoView: GeckoView
+    private var geckoView: GeckoView? = null
 
     private lateinit var rootContainer: FrameLayout
     private lateinit var defaultLogoGroup: LinearLayout
@@ -95,24 +95,44 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
         activeTab = boot.activeTab
 
         geckoHost = GeckoHost(this, boot.geckoConfigYaml, this)
-        geckoView = GeckoView(this).apply {
+
+        wireControls()
+        renderActiveTab(boot.activeTab, boot.tabCount)
+
+        // Handle incoming ACTION_VIEW intent if launched from an external link,
+        // otherwise restore active tab lazily ONLY if it has a URL (zero Gecko on blank New Tab).
+        val initialUri = intent?.dataString
+        if (!initialUri.isNullOrBlank()) {
+            navigateInput(initialUri)
+        } else if (!boot.activeTab.url.isNullOrBlank() || !boot.activeTab.sessionState.isNullOrBlank()) {
+            ensureGeckoViewAttached()
+            geckoHost.applyEffects(
+                listOf(org.quell.browser.core.EngineEffect.ActivateOrRestore(boot.activeTab.id))
+            ) { id -> findTabById(id) }
+        }
+    }
+
+    override fun onNewIntent(intent: android.content.Intent?) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        val incoming = intent?.dataString
+        if (!incoming.isNullOrBlank()) {
+            navigateInput(incoming)
+        }
+    }
+
+    private fun ensureGeckoViewAttached() {
+        if (geckoView != null) return
+        val gv = GeckoView(this).apply {
             layoutParams = FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.MATCH_PARENT
             )
             setBackgroundColor(Color.parseColor("#FF090A0C"))
         }
-        geckoContainer.addView(geckoView)
-        geckoHost.attachView(geckoView)
-
-        wireControls()
-        renderActiveTab(boot.activeTab, boot.tabCount)
-
-        // Handle incoming ACTION_VIEW intent if launched from an external link
-        val initialUri = intent?.dataString
-        if (!initialUri.isNullOrBlank()) {
-            navigateInput(initialUri)
-        }
+        geckoContainer.addView(gv)
+        geckoView = gv
+        geckoHost.attachView(gv)
     }
 
     override fun onDestroy() {
@@ -423,6 +443,7 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
         val targetUrl = result.url
         val updatedTab = tab.copy(url = targetUrl)
         activeTab = updatedTab
+        ensureGeckoViewAttached()
         geckoHost.applyEffects(result.effects) { id -> findTabById(id) }
         geckoHost.loadUrl(tab.id, tab.isPrivate, targetUrl)
         renderActiveTab(updatedTab, core.listTabs().size)
@@ -439,6 +460,9 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
         val (selected, effects) = core.selectTab(tabId)
         if (selected != null) {
             activeTab = selected
+            if (!selected.url.isNullOrEmpty() || !selected.sessionState.isNullOrEmpty()) {
+                ensureGeckoViewAttached()
+            }
             geckoHost.applyEffects(effects) { id -> findTabById(id) }
             renderActiveTab(selected, core.listTabs().size)
         }
