@@ -138,8 +138,8 @@ pub fn generate_geckoview_config_yaml(preset: RamPreset, active_extensions: usiz
          \x20\x20browser.sessionhistory.contentViewerTimeout: 60\n\
          \x20\x20javascript.options.mem.high_water_mark: 64\n\
          \x20\x20network.prefetch-next: false\n\
-         \x20\x20network.http.speculative-parallel-limit: 0\n\
-         \x20\x20network.dns.disablePrefetch: true\n\
+         \x20\x20network.http.speculative-parallel-limit: 6\n\
+         \x20\x20network.dns.disablePrefetch: false\n\
          \x20\x20toolkit.telemetry.enabled: false\n\
          \x20\x20datareporting.healthreport.uploadEnabled: false\n"
     )

@@ -68,7 +68,16 @@ class GeckoHost(
         session.loadUri(url)
     }
 
-    fun applyEffects(effects: List<EngineEffect>, tabLookup: (Long) -> TabRecord?) {
+    fun warmUp() {
+        // Trigger lazy GeckoRuntime creation when user opens omnibox so first Enter is instant
+        runtime.warmUp()
+    }
+
+    fun applyEffects(
+        effects: List<EngineEffect>,
+        skipActivateTabId: Long = -1L,
+        tabLookup: (Long) -> TabRecord?
+    ) {
         for (effect in effects) {
             when (effect) {
                 is EngineEffect.Deactivate -> {
@@ -78,6 +87,7 @@ class GeckoHost(
                     evictSession(effect.tabId)
                 }
                 is EngineEffect.ActivateOrRestore -> {
+                    if (effect.tabId == skipActivateTabId) continue
                     val tab = tabLookup(effect.tabId)
                     activateTab(effect.tabId, tab)
                 }

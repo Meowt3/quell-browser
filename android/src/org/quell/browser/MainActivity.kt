@@ -335,6 +335,8 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
         refreshSuggestions(currentUrl)
         val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
         imm?.showSoftInput(searchInput, InputMethodManager.SHOW_IMPLICIT)
+        // Warm up GeckoRuntime after the overlay draws while user is typing (zero delay on Enter)
+        searchOverlay.post { geckoHost.warmUp() }
     }
 
     private fun closeSearchOverlay() {
@@ -444,7 +446,8 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
         val updatedTab = tab.copy(url = targetUrl)
         activeTab = updatedTab
         ensureGeckoViewAttached()
-        geckoHost.applyEffects(result.effects) { id -> findTabById(id) }
+        // Skip ActivateOrRestore for target tab so loadUrl() is called strictly ONCE (prevents double TLS/load abort)
+        geckoHost.applyEffects(result.effects, skipActivateTabId = tab.id) { id -> findTabById(id) }
         geckoHost.loadUrl(tab.id, tab.isPrivate, targetUrl)
         renderActiveTab(updatedTab, core.listTabs().size)
     }
