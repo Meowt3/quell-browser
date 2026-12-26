@@ -278,13 +278,19 @@ class GeckoHost(
             val configFile = File(appContext.filesDir, "geckoview-config.yaml")
             configFile.writeText(geckoConfigYaml)
 
+            val fissionEnabled = geckoConfigYaml.contains("fission.autostart: true")
             val settings = GeckoRuntimeSettings.Builder()
                 .configFilePath(configFile.absolutePath)
                 .preferredColorScheme(GeckoRuntimeSettings.COLOR_SCHEME_DARK)
+                .fissionEnabled(fissionEnabled)
+                .lowMemoryDetection(true)
                 .extensionsProcessEnabled(false)
                 .consoleOutput(false)
                 .debugLogging(false)
                 .build()
+            if (!fissionEnabled) {
+                settings.setWebContentIsolationStrategy(GeckoRuntimeSettings.STRATEGY_ISOLATE_NOTHING)
+            }
 
             return GeckoRuntime.create(appContext, settings).also {
                 sharedRuntime = it

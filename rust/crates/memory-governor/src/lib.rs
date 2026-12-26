@@ -121,14 +121,16 @@ pub fn generate_geckoview_config_yaml(preset: RamPreset, active_extensions: usiz
         keep_web,
         prelaunch,
         fission,
+        isolation_strategy,
         mem_cache_kb,
         img_cache_kb,
         max_viewers,
         isolated_procs,
         proc_count,
     ) = match preset {
-        RamPreset::MinRam => (0, false, false, 16384, 32768, 0, 1, 1),
-        RamPreset::Balance => (1, true, true, 32768, 65536, 1, 2, 2),
+        // isolation_strategy: 0 = ISOLATE_NOTHING (1 shared content process), 2 = ISOLATE_HIGH_VALUE
+        RamPreset::MinRam => (0, false, false, 0, 16384, 32768, 0, 1, 1),
+        RamPreset::Balance => (1, true, true, 2, 32768, 65536, 1, 2, 2),
     };
 
     format!(
@@ -137,8 +139,10 @@ pub fn generate_geckoview_config_yaml(preset: RamPreset, active_extensions: usiz
          \x20\x20# Process & GPU memory tuning\n\
          \x20\x20layers.gpu-process.enabled: true\n\
          \x20\x20fission.autostart: {fission}\n\
+         \x20\x20fission.webContentIsolationStrategy: {isolation_strategy}\n\
          \x20\x20dom.ipc.keepProcessesAlive.extension: {keep_ext}\n\
          \x20\x20dom.ipc.keepProcessesAlive.web: {keep_web}\n\
+         \x20\x20dom.ipc.keepProcessesAlive.privilegedabout: 0\n\
          \x20\x20dom.ipc.processPrelaunch.enabled: {prelaunch}\n\
          \x20\x20dom.ipc.processCount: {proc_count}\n\
          \x20\x20dom.ipc.processCount.webIsolated: {isolated_procs}\n\
