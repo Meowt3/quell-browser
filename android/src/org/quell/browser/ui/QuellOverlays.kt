@@ -70,12 +70,16 @@ class QuellOverlays(
 
     private var topInset: Int = 0
     private var bottomInset: Int = 0
+    private var leftInset: Int = 0
+    private var rightInset: Int = 0
 
-    fun updateInsets(statusTop: Int, navBottom: Int) {
+    fun updateInsets(statusTop: Int, navBottom: Int, insetLeft: Int = 0, insetRight: Int = 0) {
         topInset = statusTop
         bottomInset = navBottom
-        panelCol?.setPadding(dp(16), topInset + dp(16), dp(16), bottomInset + dp(16))
-        shieldCol?.setPadding(dp(16), topInset + dp(16), dp(16), bottomInset + dp(16))
+        leftInset = insetLeft
+        rightInset = insetRight
+        panelCol?.setPadding(leftInset + dp(16), topInset + dp(16), rightInset + dp(16), bottomInset + dp(16))
+        shieldCol?.setPadding(leftInset + dp(16), topInset + dp(16), rightInset + dp(16), bottomInset + dp(16))
     }
 
     fun isAnyVisible(): Boolean =
@@ -114,7 +118,7 @@ class QuellOverlays(
 
         val col = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(16), topInset + dp(16), dp(16), bottomInset + dp(16))
+            setPadding(leftInset + dp(16), topInset + dp(16), rightInset + dp(16), bottomInset + dp(16))
             layoutParams = FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.MATCH_PARENT
@@ -375,9 +379,10 @@ class QuellOverlays(
                         }
                     )
                 )
-                val canTranslate = !fullUrl.isNullOrBlank() &&
-                    (fullUrl.startsWith("http://", ignoreCase = true) || fullUrl.startsWith("https://", ignoreCase = true))
-                if (canTranslate && fullUrl != null) {
+                val translateUrl = fullUrl?.takeIf {
+                    it.startsWith("http://", ignoreCase = true) || it.startsWith("https://", ignoreCase = true)
+                }
+                if (translateUrl != null) {
                     val isPriv = callbacks.isCurrentTabPrivate()
                     list.addView(
                         buildActionCard(
@@ -392,7 +397,7 @@ class QuellOverlays(
                             onClick = {
                                 val openTranslate = {
                                     val target = "https://translate.google.com/translate?sl=auto&tl=ru&u=" +
-                                        android.net.Uri.encode(fullUrl)
+                                        android.net.Uri.encode(translateUrl)
                                     panelOverlay?.visibility = View.GONE
                                     callbacks.onVisibilityChanged(isAnyVisible())
                                     callbacks.onOpenUrl(target)
@@ -455,7 +460,7 @@ class QuellOverlays(
 
         val col = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(16), topInset + dp(16), dp(16), bottomInset + dp(16))
+            setPadding(leftInset + dp(16), topInset + dp(16), rightInset + dp(16), bottomInset + dp(16))
             layoutParams = FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.MATCH_PARENT

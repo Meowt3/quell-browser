@@ -87,6 +87,8 @@ pub enum Command {
     CheckAdblock {
         url: String,
         page_url: Option<String>,
+        #[serde(default)]
+        is_private: bool,
     },
     GetShieldState {
         host: Option<String>,
@@ -685,7 +687,11 @@ impl QuellCore {
                 }
                 Ok(ResponseData::Ok)
             }
-            Command::CheckAdblock { url, page_url } => {
+            Command::CheckAdblock {
+                url,
+                page_url,
+                is_private,
+            } => {
                 let outcome = if self.shield_enabled {
                     self.adblock
                         .check(&url, page_url.as_deref(), &self.shield_whitelist)
@@ -695,7 +701,7 @@ impl QuellCore {
                         rule: None,
                     }
                 };
-                if outcome.blocked {
+                if outcome.blocked && !is_private {
                     self.shield_total_blocked = self.shield_total_blocked.saturating_add(1);
                 }
                 Ok(ResponseData::AdblockCheck {

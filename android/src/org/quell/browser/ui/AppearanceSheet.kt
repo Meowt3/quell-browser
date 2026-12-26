@@ -39,6 +39,8 @@ class AppearanceSheet(
     private var closeView: TextView? = null
     private var topInset: Int = 0
     private var bottomInset: Int = 0
+    private var leftInset: Int = 0
+    private var rightInset: Int = 0
 
     fun isVisible(): Boolean = overlay?.visibility == View.VISIBLE
 
@@ -49,10 +51,12 @@ class AppearanceSheet(
         }
     }
 
-    fun updateInsets(statusTop: Int, navBottom: Int) {
+    fun updateInsets(statusTop: Int, navBottom: Int, insetLeft: Int = 0, insetRight: Int = 0) {
         topInset = statusTop
         bottomInset = navBottom
-        col?.setPadding(dp(16), topInset + dp(16), dp(16), bottomInset + dp(16))
+        leftInset = insetLeft
+        rightInset = insetRight
+        col?.setPadding(leftInset + dp(16), topInset + dp(16), rightInset + dp(16), bottomInset + dp(16))
     }
 
     fun open() {
@@ -74,7 +78,7 @@ class AppearanceSheet(
         }
         val c = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(16), topInset + dp(16), dp(16), bottomInset + dp(16))
+            setPadding(leftInset + dp(16), topInset + dp(16), rightInset + dp(16), bottomInset + dp(16))
             layoutParams = FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.MATCH_PARENT

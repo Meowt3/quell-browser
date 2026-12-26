@@ -455,20 +455,29 @@ fn format_cosmetic_rules(selectors: &[String]) -> String {
     if selectors.is_empty() {
         return String::new();
     }
-    // Chunk into small rulesets (25 selectors) so one unusual selector cannot invalidate all others.
+    // Emit one isolated rule per selector so a single unsupported selector can never invalidate others.
     let mut out = String::new();
-    for chunk in selectors.chunks(25) {
-        out.push_str(&chunk.join(","));
-        out.push_str("{display:none !important;visibility:hidden !important;}");
+    for sel in selectors {
+        out.push_str(sel);
+        out.push_str("{display:none!important;visibility:hidden!important;}");
     }
     out
 }
 
 fn is_safe_css_selector(sel: &str) -> bool {
-    if sel.is_empty() || sel.len() > 260 {
+    let trimmed = sel.trim();
+    if trimmed.is_empty() || trimmed.len() > 260 {
         return false;
     }
-    let lower = sel.to_ascii_lowercase();
+    if trimmed.starts_with('^')
+        || trimmed.starts_with('>')
+        || trimmed.starts_with(',')
+        || trimmed.ends_with(',')
+        || trimmed.contains(",,")
+    {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
     let bad = [
         "{",
         "}",
@@ -476,9 +485,16 @@ fn is_safe_css_selector(sel: &str) -> bool {
         ":style(",
         ":upward(",
         ":matches-css(",
+        ":matches-css-before(",
+        ":matches-css-after(",
         ":matches-path(",
         ":matches-attr(",
+        ":matches-property(",
         ":min-text-length(",
+        ":watch-attr(",
+        ":others(",
+        ":if(",
+        ":if-not(",
         ":remove(",
         ":remove-attr(",
         ":nth-ancestor(",
@@ -850,6 +866,23 @@ mod tests {
         assert!(!engine
             .check("https://cdn.example.org/app.js", Some("https://site.org/"), &empty)
             .blocked);
+        // CSS comments, semicolons, backslashes, HTML filters (##^), and extended pseudo-classes must be rejected
+        let engine2 = AdblockEngine::from_filter_lists(&[
+            "example.net##.ok-box\n\
+             example.net##^script:has-text(ad)\n\
+             example.net##div:matches-css-before(content:ad)\n\
+             example.net##,bad-leading\n",
+        ]);
+        let css2 = engine2
+            .export_for_extension(true, &empty)
+            .domain_cosmetic
+            .get("example.net")
+            .cloned()
+            .unwrap_or_default();
+        assert!(css2.contains(".ok-box"));
+        assert!(!css2.contains("script"));
+        assert!(!css2.contains("matches-css-before"));
+        assert!(!css2.contains("bad-leading"));
         // CSS comments, semicolons, backslashes must be rejected
         let export = engine.export_for_extension(true, &empty);
         let css = export.domain_cosmetic.get("example.net").unwrap();

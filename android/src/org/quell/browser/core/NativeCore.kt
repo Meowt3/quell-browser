@@ -289,10 +289,11 @@ class BrowserCore(dbPath: String) {
         return data.getString("yaml")
     }
 
-    fun checkAdblock(url: String, pageUrl: String?): Pair<Boolean, Long> {
+    fun checkAdblock(url: String, pageUrl: String?, isPrivate: Boolean = false): Pair<Boolean, Long> {
         val cmd = JSONObject()
             .put("cmd", "check_adblock")
             .put("url", url)
+            .put("is_private", isPrivate)
         if (pageUrl != null) cmd.put("page_url", pageUrl)
         val data = dispatch(cmd)
         val blocked = data.getJSONObject("outcome").optBoolean("blocked", false)

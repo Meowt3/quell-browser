@@ -87,11 +87,12 @@ class GeckoHost(
     private val canGoForwardMap = HashMap<Long, Boolean>()
     private val scrollYMap = HashMap<Long, Double>()
     private var geckoView: GeckoView? = null
-    private var attachedTabId: Long = -1L
+    // Normal tab IDs are >= 1, private tab IDs are <= -1; 0L means no tab attached.
+    private var attachedTabId: Long = 0L
 
     fun attachView(view: GeckoView) {
         geckoView = view
-        if (attachedTabId != -1L) {
+        if (attachedTabId != 0L) {
             val session = sessions[attachedTabId]
             if (session != null) {
                 bindSessionToView(view, session)
@@ -182,7 +183,7 @@ class GeckoHost(
         )
     }
 
-    fun clearAllBrowserData(onDone: () -> Unit) {
+    fun clearAllBrowserData(onDone: (Boolean) -> Unit) {
         // Trigger lazy runtime if not yet created so disk-persisted cookies/cache/DOM storage are genuinely cleared!
         val rt = runtime
         val flags = StorageController.ClearFlags.COOKIES or
@@ -192,10 +193,10 @@ class GeckoHost(
             StorageController.ClearFlags.PERMISSIONS or
             StorageController.ClearFlags.SITE_SETTINGS
         rt.storageController.clearData(flags).accept(
-            { onDone() },
+            { onDone(true) },
             { err ->
                 android.util.Log.e("QuellDiag", "clearData failed: ${err?.message}", err)
-                onDone()
+                onDone(false)
             }
         )
     }
@@ -234,13 +235,18 @@ class GeckoHost(
 
     fun applyEffects(
         effects: List<EngineEffect>,
-        skipActivateTabId: Long = -1L,
+        skipActivateTabId: Long = 0L,
         tabLookup: (Long) -> TabRecord?
     ) {
+        val hasActivate = effects.any { it is EngineEffect.ActivateOrRestore && it.tabId != skipActivateTabId }
         for (effect in effects) {
             when (effect) {
                 is EngineEffect.Deactivate -> {
                     sessions[effect.tabId]?.setActive(false)
+                    if (attachedTabId == effect.tabId && !hasActivate) {
+                        geckoView?.releaseSession()
+                        attachedTabId = 0L
+                    }
                 }
                 is EngineEffect.EvictAndClose -> {
                     evictSession(effect.tabId)
@@ -289,7 +295,7 @@ class GeckoHost(
         canGoBackMap.clear()
         canGoForwardMap.clear()
         scrollYMap.clear()
-        attachedTabId = -1L
+        attachedTabId = 0L
     }
 
 
@@ -333,7 +339,7 @@ class GeckoHost(
         val session = sessions.remove(tabId) ?: return
         if (attachedTabId == tabId) {
             geckoView?.releaseSession()
-            attachedTabId = -1L
+            attachedTabId = 0L
         }
         if (session.isOpen) {
             session.close()
@@ -519,7 +525,7 @@ class GeckoHost(
                 if (sessions[tabId] !== s) return
                 if (attachedTabId == tabId) {
                     geckoView?.releaseSession()
-                    attachedTabId = -1L
+                    attachedTabId = 0L
                 }
                 sessions.remove(tabId)
                 canGoBackMap.remove(tabId)
@@ -533,7 +539,7 @@ class GeckoHost(
                 if (sessions[tabId] !== s) return
                 if (attachedTabId == tabId) {
                     geckoView?.releaseSession()
-                    attachedTabId = -1L
+                    attachedTabId = 0L
                 }
                 sessions.remove(tabId)
                 canGoBackMap.remove(tabId)
@@ -694,7 +700,10 @@ class GeckoHost(
                 s: GeckoSession,
                 event: ContentBlocking.BlockEvent
             ) {
-                callbacks.onShieldBlocked(1L, "cb")
+                // Do not persist private-browsing block counters to SQLite
+                if (!s.settings.usePrivateMode) {
+                    callbacks.onShieldBlocked(1L, "cb")
+                }
             }
         }
 

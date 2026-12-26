@@ -157,6 +157,14 @@ function shouldBlockRequest(details) {
   if (pageHost && hostMatchesSet(normalizeHost(pageHost), whitelist)) {
     return false;
   }
+  // Check top-level ancestor for subresources inside third-party iframes on whitelisted pages
+  if (Array.isArray(details.frameAncestors) && details.frameAncestors.length > 0) {
+    const topFrame = details.frameAncestors[details.frameAncestors.length - 1];
+    const topHost = extractHost(topFrame && topFrame.url ? topFrame.url : "").replace(/\.+$/, "");
+    if (topHost && hostMatchesSet(normalizeHost(topHost), whitelist)) {
+      return false;
+    }
+  }
   if (hostMatchesSet(reqHost, allowDomains)) {
     return false;
   }
@@ -188,7 +196,10 @@ browser.webRequest.onBeforeRequest.addListener(
   (details) => {
     try {
       if (shouldBlockRequest(details)) {
-        reportBlocked();
+        // Never persist private-browsing block counts to disk
+        if (!details.incognito) {
+          reportBlocked();
+        }
         return { cancel: true };
       }
     } catch (e) {
@@ -234,14 +245,34 @@ function buildCosmeticResponse(rawHost) {
   return { css };
 }
 
-browser.runtime.onMessage.addListener((msg) => {
-  if (!msg) return undefined;
+browser.runtime.onMessage.addListener((msg, sender) => {
+  if (!msg || !sender || sender.id !== browser.runtime.id) return undefined;
   if (msg.type === "debug" && msg.msg) {
     sendDebug(`cs: ${msg.msg}`);
     return undefined;
   }
   if (msg.type === "get_cosmetic") {
-    return waitForConfig().then(() => buildCosmeticResponse(msg.host));
+    const senderHost = extractHost(sender.url || "") || msg.host || "";
+    return waitForConfig().then(() => {
+      const resp = buildCosmeticResponse(senderHost);
+      if (!resp.css) return resp;
+      // Inject as user stylesheet from background so strict page CSP `style-src` cannot block it
+      if (sender.tab && typeof sender.tab.id === "number" && browser.tabs && browser.tabs.insertCSS) {
+        const opts = {
+          code: resp.css,
+          cssOrigin: "user",
+          runAt: "document_start"
+        };
+        if (typeof sender.frameId === "number") {
+          opts.frameId = sender.frameId;
+        }
+        return browser.tabs
+          .insertCSS(sender.tab.id, opts)
+          .then(() => ({ css: "", injected: true }))
+          .catch(() => resp);
+      }
+      return resp;
+    });
   }
   return undefined;
 });

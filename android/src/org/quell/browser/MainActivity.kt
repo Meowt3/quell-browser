@@ -148,6 +148,9 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
     private var isFullScreen: Boolean = false
     private var statusBarInsetPx: Int = 0
     private var navBarInsetPx: Int = 0
+    private var leftInsetPx: Int = 0
+    private var rightInsetPx: Int = 0
+    private val tabProgress = HashMap<Long, Int>()
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -291,8 +294,11 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
                 val updated = core.reloadFilterLists(existing)
                 runOnUiThread {
                     if (isDestroyedFlag || !core.isOpen()) return@runOnUiThread
-                    shieldWhitelist = parseWhitelist(updated.exportJson)
-                    geckoHost.updateShieldConfig(updated.exportJson)
+                    // Read fresh ShieldState on UI thread so any newer user Shield/whitelist toggle is preserved
+                    val fresh = core.getShieldState(null)
+                    shieldEnabled = fresh.enabled
+                    shieldWhitelist = parseWhitelist(fresh.exportJson)
+                    geckoHost.updateShieldConfig(fresh.exportJson)
                     android.util.Log.i("QuellDiag", "cached filters loaded rules=${updated.ruleCount}")
                 }
             } catch (_: Exception) {
@@ -319,8 +325,10 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
             act.runOnUiThread {
                 if (act.isDestroyedFlag || !act.core.isOpen()) return@runOnUiThread
                 if (state != null) {
-                    act.shieldWhitelist = act.parseWhitelist(state.exportJson)
-                    act.geckoHost.updateShieldConfig(state.exportJson)
+                    val fresh = act.core.getShieldState(null)
+                    act.shieldEnabled = fresh.enabled
+                    act.shieldWhitelist = act.parseWhitelist(fresh.exportJson)
+                    act.geckoHost.updateShieldConfig(fresh.exportJson)
                     val msg = if (err == null) {
                         "Фильтры обновлены: ${state.ruleCount} правил"
                     } else {
@@ -340,11 +348,15 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
 
     private fun performClearAllData() {
         core.clearAllBrowserData()
-        geckoHost.clearAllBrowserData {
+        geckoHost.clearAllBrowserData { ok ->
             runOnUiThread {
                 if (isDestroyedFlag) return@runOnUiThread
                 refreshSpeedDial()
-                Toast.makeText(this, "Данные браузера очищены", Toast.LENGTH_SHORT).show()
+                Toast.makeText(
+                    this,
+                    if (ok) "Данные браузера очищены" else "История очищена, но очистка кэша GeckoView не удалась",
+                    Toast.LENGTH_SHORT
+                ).show()
             }
         }
     }
@@ -589,15 +601,21 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
     private fun setupInsets() {
         rootContainer.setOnApplyWindowInsetsListener { _, insets ->
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                val sys = insets.getInsets(WindowInsets.Type.systemBars())
+                val sys = insets.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout())
                 statusBarInsetPx = sys.top
                 navBarInsetPx = sys.bottom
+                leftInsetPx = sys.left
+                rightInsetPx = sys.right
                 imeInsetPx = insets.getInsets(WindowInsets.Type.ime()).bottom
             } else {
                 @Suppress("DEPRECATION")
                 statusBarInsetPx = insets.systemWindowInsetTop
                 @Suppress("DEPRECATION")
                 navBarInsetPx = insets.systemWindowInsetBottom
+                @Suppress("DEPRECATION")
+                leftInsetPx = insets.systemWindowInsetLeft
+                @Suppress("DEPRECATION")
+                rightInsetPx = insets.systemWindowInsetRight
                 imeInsetPx = 0
             }
             applyChromeInsets()
@@ -620,26 +638,38 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
             topLp.gravity = Gravity.BOTTOM
             topLp.bottomMargin = navBarInsetPx + dp(70)
             topLp.topMargin = 0
-            topBar.setPadding(pad12, pad8, pad12, pad8)
+            topBar.setPadding(leftInsetPx + pad12, pad8, rightInsetPx + pad12, pad8)
             dockLp.bottomMargin = navBarInsetPx + dp(12)
+            dockLp.leftMargin = leftInsetPx + pad12
+            dockLp.rightMargin = rightInsetPx + pad12
             progLp.gravity = Gravity.TOP
             progLp.topMargin = if (findOpen) statusBarInsetPx + dp(60) else statusBarInsetPx
+            progLp.leftMargin = leftInsetPx
+            progLp.rightMargin = rightInsetPx
             geckoLp.topMargin = when {
                 isFullScreen -> 0
                 findOpen -> statusBarInsetPx + dp(62)
                 else -> statusBarInsetPx
             }
             geckoLp.bottomMargin = if (isFullScreen) 0 else navBarInsetPx + dp(132)
+            geckoLp.leftMargin = if (isFullScreen) 0 else leftInsetPx
+            geckoLp.rightMargin = if (isFullScreen) 0 else rightInsetPx
         } else {
             topLp.gravity = Gravity.TOP
             topLp.topMargin = 0
             topLp.bottomMargin = 0
-            topBar.setPadding(pad12, statusBarInsetPx + pad8, pad12, pad8)
+            topBar.setPadding(leftInsetPx + pad12, statusBarInsetPx + pad8, rightInsetPx + pad12, pad8)
             dockLp.bottomMargin = navBarInsetPx + dp(12)
+            dockLp.leftMargin = leftInsetPx + pad12
+            dockLp.rightMargin = rightInsetPx + pad12
             progLp.gravity = Gravity.TOP
             progLp.topMargin = statusBarInsetPx + dp(60)
+            progLp.leftMargin = leftInsetPx
+            progLp.rightMargin = rightInsetPx
             geckoLp.topMargin = if (isFullScreen) 0 else statusBarInsetPx + dp(62)
             geckoLp.bottomMargin = if (isFullScreen) 0 else navBarInsetPx + dp(74)
+            geckoLp.leftMargin = if (isFullScreen) 0 else leftInsetPx
+            geckoLp.rightMargin = if (isFullScreen) 0 else rightInsetPx
         }
         topBar.layoutParams = topLp
         pageProgress.layoutParams = progLp
@@ -647,14 +677,16 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
         geckoContainer.layoutParams = geckoLp
 
         val overlayBottomPx = maxOf(navBarInsetPx, imeInsetPx)
-        searchOverlay.setPadding(pad12, statusBarInsetPx + pad8, pad12, overlayBottomPx + pad8)
-        tabsContentCol?.setPadding(dp(16), statusBarInsetPx + dp(16), dp(16), overlayBottomPx + dp(16))
+        searchOverlay.setPadding(leftInsetPx + pad12, statusBarInsetPx + pad8, rightInsetPx + pad12, overlayBottomPx + pad8)
+        tabsContentCol?.setPadding(leftInsetPx + dp(16), statusBarInsetPx + dp(16), rightInsetPx + dp(16), overlayBottomPx + dp(16))
         (findBar?.layoutParams as? FrameLayout.LayoutParams)?.let { flp ->
             flp.topMargin = statusBarInsetPx + dp(8)
+            flp.leftMargin = leftInsetPx + pad12
+            flp.rightMargin = rightInsetPx + pad12
             findBar?.layoutParams = flp
         }
-        if (::overlays.isInitialized) overlays.updateInsets(statusBarInsetPx, overlayBottomPx)
-        if (::appearance.isInitialized) appearance.updateInsets(statusBarInsetPx, overlayBottomPx)
+        if (::overlays.isInitialized) overlays.updateInsets(statusBarInsetPx, overlayBottomPx, leftInsetPx, rightInsetPx)
+        if (::appearance.isInitialized) appearance.updateInsets(statusBarInsetPx, overlayBottomPx, leftInsetPx, rightInsetPx)
     }
 
     private fun applyAndPersistTheme(next: ThemeConfig) {
@@ -1139,8 +1171,8 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
                     dp(48),
                     Gravity.TOP
                 ).apply {
-                    leftMargin = dp(12)
-                    rightMargin = dp(12)
+                    leftMargin = leftInsetPx + dp(12)
+                    rightMargin = rightInsetPx + dp(12)
                     topMargin = statusBarInsetPx + dp(8)
                 }
             )
@@ -1330,6 +1362,7 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
         activeTab = updatedTab
         tabTitles.remove(tab.id)
         tabUrls[tab.id] = targetUrl
+        tabProgress[tab.id] = 12
         pageProgress.visibility = View.VISIBLE
         pageProgress.progress = 12
         ensureGeckoViewAttached()
@@ -1398,6 +1431,7 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
         tabTitles.remove(tabId)
         tabUrls.remove(tabId)
         tabAudioPlaying.remove(tabId)
+        tabProgress.remove(tabId)
         lastRecoveryMs.remove(tabId)
         geckoHost.removeDesktopMode(tabId)
         val (nextActive, effects) = core.closeTab(tabId)
@@ -1439,6 +1473,13 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
             defaultLogoGroup.translationY = 0f
             urlDisplay.text = displayHost(tab.url.orEmpty())
             urlDisplay.setTextColor(pal.textPrimary)
+            val prog = tabProgress[tab.id] ?: 100
+            if (prog in 1..99 && !isFullScreen) {
+                pageProgress.visibility = View.VISIBLE
+                pageProgress.progress = prog
+            } else {
+                pageProgress.visibility = View.GONE
+            }
         }
 
         tabCountBadge.text = tabCount.coerceAtLeast(1).toString()
@@ -1485,7 +1526,7 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
         }
         val col = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(16), statusBarInsetPx + dp(16), dp(16), navBarInsetPx + dp(16))
+            setPadding(leftInsetPx + dp(16), statusBarInsetPx + dp(16), rightInsetPx + dp(16), maxOf(navBarInsetPx, imeInsetPx) + dp(16))
             layoutParams = FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.MATCH_PARENT
@@ -1659,6 +1700,7 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
                             tabUrls.keys.removeAll { it < 0L }
                             tabTitles.keys.removeAll { it < 0L }
                             tabAudioPlaying.keys.removeAll { it < 0L }
+                            tabProgress.keys.removeAll { it < 0L }
                             lastRecoveryMs.keys.removeAll { it < 0L }
                             geckoHost.clearPrivateDesktopModes()
                             geckoHost.applyEffects(effects) { id -> findTabById(id) }
@@ -1912,7 +1954,9 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
 
     override fun onProgressChange(tabId: Long, progress: Int) {
         runOnUiThread {
-            if (isDestroyedFlag || activeTab?.id != tabId) return@runOnUiThread
+            if (isDestroyedFlag) return@runOnUiThread
+            tabProgress[tabId] = progress
+            if (activeTab?.id != tabId) return@runOnUiThread
             if (progress in 1..99 && !isFullScreen) {
                 pageProgress.visibility = View.VISIBLE
                 pageProgress.progress = progress
@@ -2045,8 +2089,8 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
     override fun shouldBlockSubframe(tabId: Long, url: String, triggerUri: String?): Boolean {
         if (isDestroyedFlag || !core.isOpen()) return false
         val pageUrl = triggerUri?.takeIf { it.isNotBlank() } ?: tabUrls[tabId]
-        val (blocked, total) = core.checkAdblock(url, pageUrl)
-        if (blocked) {
+        val (blocked, total) = core.checkAdblock(url, pageUrl, isPrivate = tabId < 0L)
+        if (blocked && tabId > 0L) {
             shieldTotalBlocked = total
             shieldDirty = true
             android.util.Log.i("QuellDiag", "shield +1 (subframe) total=$shieldTotalBlocked")
