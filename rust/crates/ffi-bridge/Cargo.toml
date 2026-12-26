@@ -1,0 +1,19 @@
+[package]
+name = "ffi-bridge"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+name = "quell_core"
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+core-storage = { path = "../core-storage" }
+omnibox-sec = { path = "../omnibox-sec" }
+memory-governor = { path = "../memory-governor" }
+
+[dev-dependencies]
+tempfile = "3.13"

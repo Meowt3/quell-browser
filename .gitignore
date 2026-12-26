@@ -1,0 +1,11 @@
+# Build & cache artifacts
+/rust/target/
+/android/build/
+/android/deps/
+/android/sdk/
+/android/*.apk
+/android/*.apk.idsig
+/android/*.keystore
+
+# Design reference demos stay isolated and never enter app builds
+/design-demos/

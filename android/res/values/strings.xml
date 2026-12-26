@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Quell</string>
+    <string name="omnibox_hint">Введите запрос или адрес</string>
+    <string name="wordmark">QUELL</string>
+</resources>

@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Approved Design System Tokens (Dark Default + Pure White Accent) -->
+    <color name="quell_bg">#FF090A0C</color>
+    <color name="quell_wp_center">#FF2A2C30</color>
+    <color name="quell_wp_mid">#FF212226</color>
+    <color name="quell_wp_edge">#FF1A1B1F</color>
+
+    <color name="quell_chrome_translucent">#B31B1C20</color>
+    <color name="quell_chrome_btn">#9E1B1C20</color>
+    <color name="quell_sheet_translucent">#DB141518</color>
+    <color name="quell_card_translucent">#CC22242A</color>
+    <color name="quell_card_inner">#FF131418</color>
+
+    <color name="quell_text">#FFEEF0F4</color>
+    <color name="quell_muted">#FF9397A3</color>
+    <color name="quell_divider">#18FFFFFF</color>
+    <color name="quell_divider_strong">#24FFFFFF</color>
+
+    <color name="quell_accent">#FFFFFFFF</color>
+    <color name="quell_accent_on">#FF0C0D10</color>
+    <color name="quell_logo_watermark">#57FFFFFF</color>
+</resources>
