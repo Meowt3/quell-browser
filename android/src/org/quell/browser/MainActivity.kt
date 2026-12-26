@@ -445,6 +445,9 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
         val targetUrl = result.url
         val updatedTab = tab.copy(url = targetUrl)
         activeTab = updatedTab
+        // Instant visual feedback (<16ms) before Gecko finishes process/TLS startup
+        pageProgress.visibility = View.VISIBLE
+        pageProgress.progress = 12
         ensureGeckoViewAttached()
         // Skip ActivateOrRestore for target tab so loadUrl() is called strictly ONCE (prevents double TLS/load abort)
         geckoHost.applyEffects(result.effects, skipActivateTabId = tab.id) { id -> findTabById(id) }
