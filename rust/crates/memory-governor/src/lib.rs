@@ -119,8 +119,8 @@ pub fn generate_geckoview_config_yaml(preset: RamPreset, active_extensions: usiz
     let keep_ext = if active_extensions > 0 { 1 } else { 0 };
     let (keep_web, prelaunch, mem_cache_kb, img_cache_kb, max_viewers, isolated_procs, proc_count) =
         match preset {
-            RamPreset::MinRam => (0, false, 16384, 32768, 1, 1, 1),
-            RamPreset::Balance => (1, true, 32768, 65536, 2, 2, 2),
+            RamPreset::MinRam => (0, false, 16384, 32768, 0, 1, 1),
+            RamPreset::Balance => (1, true, 32768, 65536, 1, 2, 2),
         };
 
     format!(
@@ -143,11 +143,11 @@ pub fn generate_geckoview_config_yaml(preset: RamPreset, active_extensions: usiz
          \x20\x20browser.sessionhistory.max_entries: 15\n\
          \x20\x20browser.sessionhistory.contentViewerTimeout: 60\n\
          \x20\x20javascript.options.mem.high_water_mark: 64\n\
-         \x20\x20# Fast JS bytecode cache, shaders & resilient mobile networking\n\
+         \x20\x20# Fast JS bytecode cache & resilient mobile networking\n\
+         \x20\x20# Note: gfx.webrender.precache-shaders was reverted after testing (+125 MB GPU PSS)\n\
          \x20\x20dom.script_loader.bytecode_cache.enabled: true\n\
          \x20\x20dom.script_loader.bytecode_cache.strategy: -1\n\
-         \x20\x20gfx.webrender.precache-shaders: true\n\
-         \x20\x20network.prefetch-next: false\n\
+         \x20\x20network.prefetch-next: false\n\\
          \x20\x20network.http.speculative-parallel-limit: 6\n\
          \x20\x20network.dns.disablePrefetch: false\n\
          \x20\x20network.http.fast-fallback-to-IPv4: true\n\
