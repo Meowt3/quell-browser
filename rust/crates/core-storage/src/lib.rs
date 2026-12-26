@@ -100,6 +100,7 @@ impl Storage {
             "
             PRAGMA journal_mode = WAL;
             PRAGMA synchronous = NORMAL;
+            PRAGMA busy_timeout = 5000;
             PRAGMA foreign_keys = ON;
             PRAGMA temp_store = MEMORY;
             PRAGMA cache_size = -2000;
@@ -156,13 +157,15 @@ impl Storage {
 
     pub fn create_tab(&self, url: Option<&str>, is_private: bool) -> Result<TabRecord> {
         let ts = now_ms();
-        self.conn.execute("UPDATE tabs SET is_active = 0", [])?;
-        self.conn.execute(
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute("UPDATE tabs SET is_active = 0", [])?;
+        tx.execute(
             "INSERT INTO tabs (url, title, is_private, is_active, last_active_ms)
              VALUES (?1, '', ?2, 1, ?3)",
             params![url, is_private as i64, ts],
         )?;
-        let id = self.conn.last_insert_rowid();
+        let id = tx.last_insert_rowid();
+        tx.commit()?;
         self.get_tab(id)?.context("failed to read created tab")
     }
 
@@ -197,18 +200,30 @@ impl Storage {
 
     pub fn set_active_tab(&self, id: i64) -> Result<()> {
         let ts = now_ms();
-        self.conn.execute("UPDATE tabs SET is_active = 0", [])?;
-        self.conn.execute(
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute("UPDATE tabs SET is_active = 0", [])?;
+        tx.execute(
             "UPDATE tabs SET is_active = 1, last_active_ms = ?2 WHERE id = ?1",
             params![id, ts],
         )?;
+        tx.commit()?;
         Ok(())
     }
 
     pub fn update_tab_navigation(&self, id: i64, url: &str, title: &str) -> Result<()> {
         let ts = now_ms();
+        // Preserve existing title if navigating/updating the exact same URL with an empty title;
+        // reset title cleanly when moving to a new URL.
         self.conn.execute(
-            "UPDATE tabs SET url = ?2, title = ?3, last_active_ms = ?4 WHERE id = ?1",
+            "UPDATE tabs
+             SET title = CASE
+                   WHEN length(?3) > 0 THEN ?3
+                   WHEN url = ?2 THEN title
+                   ELSE ''
+                 END,
+                 url = ?2,
+                 last_active_ms = ?4
+             WHERE id = ?1",
             params![id, url, title, ts],
         )?;
         Ok(())
@@ -223,7 +238,9 @@ impl Storage {
     }
 
     pub fn close_tab(&self, id: i64) -> Result<Option<TabRecord>> {
-        self.conn.execute("DELETE FROM tabs WHERE id = ?1", params![id])?;
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute("DELETE FROM tabs WHERE id = ?1", params![id])?;
+        tx.commit()?;
         let remaining = self.list_tabs(true)?;
         if remaining.is_empty() {
             return Ok(Some(self.create_tab(None, false)?));
@@ -264,17 +281,44 @@ impl Storage {
             for r in rows {
                 out.push(r?);
             }
-        } else {
-            let pat = format!("%{}%", q.to_lowercase());
+        } else if q.is_ascii() {
+            let escaped = q
+                .to_ascii_lowercase()
+                .replace('\\', "\\\\")
+                .replace('%', "\\%")
+                .replace('_', "\\_");
+            let pat = format!("%{escaped}%");
             let mut stmt = self.conn.prepare(
                 "SELECT id, url, title, visit_count, last_visit_ms
                  FROM history
-                 WHERE lower(url) LIKE ?1 OR lower(title) LIKE ?1
+                 WHERE lower(url) LIKE ?1 ESCAPE '\\' OR lower(title) LIKE ?1 ESCAPE '\\'
                  ORDER BY visit_count DESC, last_visit_ms DESC LIMIT ?2",
             )?;
             let rows = stmt.query_map(params![pat, limit as i64], Self::row_to_history)?;
             for r in rows {
                 out.push(r?);
+            }
+        } else {
+            // SQLite's built-in lower() is ASCII-only; perform full Unicode case-folding in Rust
+            // so Cyrillic/CJK/emoji searches match regardless of case.
+            let q_lower = q.to_lowercase();
+            let mut stmt = self.conn.prepare(
+                "SELECT id, url, title, visit_count, last_visit_ms
+                 FROM history
+                 ORDER BY visit_count DESC, last_visit_ms DESC
+                 LIMIT 500",
+            )?;
+            let rows = stmt.query_map([], Self::row_to_history)?;
+            for r in rows {
+                let rec = r?;
+                if rec.url.to_lowercase().contains(&q_lower)
+                    || rec.title.to_lowercase().contains(&q_lower)
+                {
+                    out.push(rec);
+                    if out.len() >= limit {
+                        break;
+                    }
+                }
             }
         }
         Ok(out)
@@ -429,6 +473,26 @@ mod tests {
         assert_eq!(db.list_bookmarks(10)?.len(), 1);
         assert!(!db.toggle_bookmark("https://example.org/", "Example")?);
         assert!(db.list_bookmarks(10)?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn cyrillic_case_insensitive_and_like_escape_history_search() -> Result<()> {
+        let db = Storage::open_in_memory()?;
+        db.record_history("https://ru.wikipedia.org/wiki/Rust", "Википедия 🚀 Язык Rust")?;
+        db.record_history("https://example.org/100%25", "100% discount")?;
+
+        let ru = db.list_history("вики", 10)?;
+        assert_eq!(ru.len(), 1);
+        assert!(ru[0].title.contains("Википедия"));
+
+        let emoji = db.list_history("🚀", 10)?;
+        assert_eq!(emoji.len(), 1);
+
+        // Literal '%' must not match unrelated entries
+        let pct = db.list_history("100%", 10)?;
+        assert_eq!(pct.len(), 1);
+        assert_eq!(pct[0].url, "https://example.org/100%25");
         Ok(())
     }
 }

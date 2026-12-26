@@ -1,18 +1,13 @@
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum RamPreset {
     /// 1 active + 1 warm background session; disables prelaunch & spare process.
+    #[default]
     MinRam,
     /// 1 active + 2 warm background sessions; balanced responsiveness.
     Balance,
-}
-
-impl Default for RamPreset {
-    fn default() -> Self {
-        Self::MinRam
-    }
 }
 
 impl RamPreset {

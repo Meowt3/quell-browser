@@ -27,6 +27,7 @@ const BLOCKED_SCHEMES: &[&str] = &[
     "data",
     "file",
     "content",
+    "blob",
     "vbscript",
     "ms-msdt",
     "search-ms",
@@ -48,8 +49,13 @@ pub struct Suggestion {
 }
 
 pub fn is_blocked_scheme(raw: &str) -> Option<&'static str> {
-    let trimmed = raw.trim();
-    let (scheme, _) = trimmed.split_once(':')?;
+    // WHATWG URL parser strips ASCII tabs/newlines inside schemes; normalize before checking
+    let sanitized: String = raw
+        .trim()
+        .chars()
+        .filter(|c| !matches!(c, '\t' | '\n' | '\r'))
+        .collect();
+    let (scheme, _) = sanitized.split_once(':')?;
     if !scheme
         .bytes()
         .all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'-' || b == b'.')
@@ -113,9 +119,10 @@ pub fn resolve_input(raw: &str, search_template: Option<&str>) -> ResolvedNaviga
         }
     }
 
-    // Domain-like input without scheme (no whitespace, contains a dot or localhost)
+    // Domain-like or local IPv4/localhost input without scheme (no whitespace)
     if !input.chars().any(char::is_whitespace) && looks_like_host(input) {
-        let candidate = format!("https://{input}");
+        let default_scheme = if is_local_host(input) { "http" } else { "https" };
+        let candidate = format!("{default_scheme}://{input}");
         if let Ok(parsed) = Url::parse(&candidate) {
             if parsed.host_str().is_some() {
                 return ResolvedNavigation::OpenUrl {
@@ -135,10 +142,34 @@ pub fn resolve_input(raw: &str, search_template: Option<&str>) -> ResolvedNaviga
     }
 }
 
+fn extract_host_only(input: &str) -> &str {
+    let host_part = input.split(['/', '?', '#']).next().unwrap_or(input);
+    host_part.split(':').next().unwrap_or(host_part)
+}
+
+fn is_ipv4(host: &str) -> bool {
+    let mut count = 0;
+    for part in host.split('.') {
+        if part.is_empty() || part.parse::<u8>().is_err() {
+            return false;
+        }
+        count += 1;
+    }
+    count == 4
+}
+
+fn is_local_host(input: &str) -> bool {
+    let host = extract_host_only(input);
+    host.eq_ignore_ascii_case("localhost")
+        || host.starts_with("127.")
+        || host.starts_with("192.168.")
+        || host.starts_with("10.")
+        || host.ends_with(".local")
+}
+
 fn looks_like_host(input: &str) -> bool {
-    let host_part = input.split('/').next().unwrap_or(input);
-    let host_only = host_part.split(':').next().unwrap_or(host_part);
-    if host_only.eq_ignore_ascii_case("localhost") {
+    let host_only = extract_host_only(input);
+    if host_only.eq_ignore_ascii_case("localhost") || is_ipv4(host_only) {
         return true;
     }
     let Some((_, tld)) = host_only.rsplit_once('.') else {
@@ -164,28 +195,36 @@ pub fn rank_suggestions(
         if results.len() >= limit {
             break;
         }
-        if q.is_empty() || url.to_lowercase().contains(&q) || title.to_lowercase().contains(&q) {
-            if seen.insert(url.clone()) {
-                results.push(Suggestion {
-                    url: url.clone(),
-                    title: if title.is_empty() { url.clone() } else { title.clone() },
-                    source: "bookmark".to_string(),
-                });
-            }
+        if (q.is_empty() || url.to_lowercase().contains(&q) || title.to_lowercase().contains(&q))
+            && seen.insert(url.clone())
+        {
+            results.push(Suggestion {
+                url: url.clone(),
+                title: if title.is_empty() {
+                    url.clone()
+                } else {
+                    title.clone()
+                },
+                source: "bookmark".to_string(),
+            });
         }
     }
     for (url, title) in history {
         if results.len() >= limit {
             break;
         }
-        if q.is_empty() || url.to_lowercase().contains(&q) || title.to_lowercase().contains(&q) {
-            if seen.insert(url.clone()) {
-                results.push(Suggestion {
-                    url: url.clone(),
-                    title: if title.is_empty() { url.clone() } else { title.clone() },
-                    source: "history".to_string(),
-                });
-            }
+        if (q.is_empty() || url.to_lowercase().contains(&q) || title.to_lowercase().contains(&q))
+            && seen.insert(url.clone())
+        {
+            results.push(Suggestion {
+                url: url.clone(),
+                title: if title.is_empty() {
+                    url.clone()
+                } else {
+                    title.clone()
+                },
+                source: "history".to_string(),
+            });
         }
     }
     results
@@ -213,6 +252,36 @@ mod tests {
             resolve_input("file:///etc/passwd", None),
             ResolvedNavigation::Blocked { .. }
         ));
+        assert!(matches!(
+            resolve_input("java\nscript:alert(1)", None),
+            ResolvedNavigation::Blocked { .. }
+        ));
+        assert!(matches!(
+            resolve_input("blob:https://example.org/123", None),
+            ResolvedNavigation::Blocked { .. }
+        ));
+    }
+
+    #[test]
+    fn resolves_local_ipv4_and_localhost_over_http() {
+        assert_eq!(
+            resolve_input("192.168.1.1", None),
+            ResolvedNavigation::OpenUrl {
+                url: "http://192.168.1.1/".to_string()
+            }
+        );
+        assert_eq!(
+            resolve_input("localhost:8080/test", None),
+            ResolvedNavigation::OpenUrl {
+                url: "http://localhost:8080/test".to_string()
+            }
+        );
+        assert_eq!(
+            resolve_input("example.org?utm_source=x&k=1#sec", None),
+            ResolvedNavigation::OpenUrl {
+                url: "https://example.org/?k=1#sec".to_string()
+            }
+        );
     }
 
     #[test]

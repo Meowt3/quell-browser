@@ -1,12 +1,15 @@
 package org.quell.browser.gecko
 
 import android.content.Context
+import android.net.Uri
+import org.mozilla.geckoview.AllowOrDeny
 import org.mozilla.geckoview.GeckoResult
 import org.mozilla.geckoview.GeckoRuntime
 import org.mozilla.geckoview.GeckoRuntimeSettings
 import org.mozilla.geckoview.GeckoSession
 import org.mozilla.geckoview.GeckoSessionSettings
 import org.mozilla.geckoview.GeckoView
+import org.mozilla.geckoview.WebRequestError
 import org.quell.browser.core.EngineEffect
 import org.quell.browser.core.TabRecord
 import java.io.File
@@ -27,6 +30,9 @@ class GeckoHost(
         fun onNavigationStateChange(tabId: Long, canGoBack: Boolean, canGoForward: Boolean)
         fun onSessionStateChange(tabId: Long, serializedState: String)
         fun onOpenNewTabRequest(url: String): Long
+        fun onFullScreen(tabId: Long, fullScreen: Boolean)
+        fun onContentProcessKilled(tabId: Long)
+        fun onExternalScheme(uri: String): Boolean
     }
 
     private val appContext = context.applicationContext
@@ -115,6 +121,10 @@ class GeckoHost(
         sessions[tabId]?.reload()
     }
 
+    fun exitFullScreen(tabId: Long) {
+        sessions[tabId]?.exitFullScreen()
+    }
+
     fun setActiveSessionActive(tabId: Long, active: Boolean) {
         sessions[tabId]?.setActive(active)
     }
@@ -186,7 +196,11 @@ class GeckoHost(
         }
     }
 
-    private fun getOrCreateSession(tabId: Long, isPrivate: Boolean): GeckoSession {
+    private fun getOrCreateSession(
+        tabId: Long,
+        isPrivate: Boolean,
+        openImmediately: Boolean = true
+    ): GeckoSession {
         sessions[tabId]?.let { return it }
 
         val settings = GeckoSessionSettings.Builder()
@@ -195,13 +209,26 @@ class GeckoHost(
         val session = GeckoSession(settings)
 
         session.navigationDelegate = object : GeckoSession.NavigationDelegate {
+            override fun onLoadRequest(
+                s: GeckoSession,
+                request: GeckoSession.NavigationDelegate.LoadRequest
+            ): GeckoResult<AllowOrDeny> {
+                val uri = request.uri
+                if (request.hasUserGesture && (uri.startsWith("mailto:") || uri.startsWith("tel:"))) {
+                    if (callbacks.onExternalScheme(uri)) {
+                        return GeckoResult.fromValue(AllowOrDeny.DENY)
+                    }
+                }
+                return GeckoResult.fromValue(AllowOrDeny.ALLOW)
+            }
+
             override fun onLocationChange(
                 s: GeckoSession,
                 url: String?,
                 perms: MutableList<GeckoSession.PermissionDelegate.ContentPermission>,
                 hasUserGesture: Boolean
             ) {
-                if (!url.isNullOrEmpty() && url != "about:blank") {
+                if (!url.isNullOrEmpty() && (url.startsWith("http://") || url.startsWith("https://"))) {
                     callbacks.onLocationChange(tabId, url)
                 }
             }
@@ -218,11 +245,51 @@ class GeckoHost(
 
             override fun onNewSession(s: GeckoSession, uri: String): GeckoResult<GeckoSession> {
                 val newId = callbacks.onOpenNewTabRequest(uri)
-                val newSession = getOrCreateSession(newId, isPrivate)
+                // GeckoView requires onNewSession to return an UNOPENED GeckoSession;
+                // GeckoView calls newSession.open(runtime, newSessionId) itself right after.
+                val newSession = getOrCreateSession(newId, isPrivate, openImmediately = false)
                 attachedTabId = newId
-                newSession.setActive(true)
-                geckoView?.let { bindSessionToView(it, newSession) }
+                geckoView?.post {
+                    if (sessions[newId] === newSession) {
+                        newSession.setActive(true)
+                        geckoView?.let { bindSessionToView(it, newSession) }
+                    }
+                }
                 return GeckoResult.fromValue(newSession)
+            }
+
+            override fun onLoadError(
+                s: GeckoSession,
+                uri: String?,
+                error: WebRequestError
+            ): GeckoResult<String> {
+                val targetUri = uri.orEmpty()
+                val safeUri = escapeHtml(targetUri)
+                val retryBlock = if (targetUri.startsWith("http://") || targetUri.startsWith("https://")) {
+                    """<a class="btn" href="$safeUri">Повторить</a>"""
+                } else {
+                    ""
+                }
+                val html = """
+                    <!doctype html>
+                    <html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+                    <style>
+                    body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;
+                    background:#1a1b1f;color:#eef0f4;font-family:system-ui,-apple-system,sans-serif;padding:24px;box-sizing:border-box;}
+                    .card{max-width:420px;width:100%;background:#22242a;border:1px solid rgba(255,255,255,.10);
+                    border-radius:18px;padding:22px;}
+                    h1{margin:0 0 8px;font-size:18px;font-weight:600;}
+                    p{margin:0 0 14px;color:#9397a3;font-size:13px;word-break:break-word;line-height:1.45;}
+                    .btn{display:inline-block;background:#ffffff;color:#0c0d10;border:none;border-radius:999px;
+                    padding:10px 18px;font-size:14px;font-weight:600;text-decoration:none;}
+                    </style></head><body><div class="card">
+                    <h1>Не удалось открыть страницу</h1>
+                    <p>$safeUri</p>
+                    <p>Код ошибки: ${error.code}</p>
+                    $retryBlock
+                    </div></body></html>
+                """.trimIndent()
+                return GeckoResult.fromValue("data:text/html;charset=utf-8,${Uri.encode(html)}")
             }
         }
 
@@ -233,12 +300,26 @@ class GeckoHost(
                 }
             }
 
+            override fun onFullScreen(s: GeckoSession, fullScreen: Boolean) {
+                callbacks.onFullScreen(tabId, fullScreen)
+            }
+
             override fun onKill(s: GeckoSession) {
+                if (attachedTabId == tabId) {
+                    geckoView?.releaseSession()
+                    attachedTabId = -1L
+                }
                 sessions.remove(tabId)
+                callbacks.onContentProcessKilled(tabId)
             }
 
             override fun onCrash(s: GeckoSession) {
+                if (attachedTabId == tabId) {
+                    geckoView?.releaseSession()
+                    attachedTabId = -1L
+                }
                 sessions.remove(tabId)
+                callbacks.onContentProcessKilled(tabId)
             }
         }
 
@@ -262,10 +343,19 @@ class GeckoHost(
             }
         }
 
-        session.open(runtime)
+        if (openImmediately) {
+            session.open(runtime)
+        }
         sessions[tabId] = session
         return session
     }
+
+    private fun escapeHtml(raw: String): String =
+        raw.replace("&", "&amp;")
+            .replace("<", "&lt;")
+            .replace(">", "&gt;")
+            .replace("\"", "&quot;")
+            .replace("'", "&#39;")
 
     companion object {
         @Volatile

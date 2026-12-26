@@ -18,7 +18,7 @@ APP_ID="org.quell.browser"
 mkdir -p "$BUILD_DIR"/{gen,obj,classes,dex,res_flat,lib/arm64-v8a,apk_stage}
 
 echo "=== [1/7] Build Rust staticlib (ffi-bridge release) ==="
-(cd "$RUST_DIR" && cargo build --release -p ffi-bridge)
+(cd "$RUST_DIR" && RUSTFLAGS="-C force-unwind-tables=no" cargo build --release -p ffi-bridge)
 
 echo "=== [2/7] Link 16KB-page-aligned libquell_core.so ==="
 JNI_INC="/data/user/0/com.agy/files/usr/lib/jvm/java-21-openjdk/include"
@@ -29,11 +29,12 @@ clang \
   --target=aarch64-linux-android26 \
   -march=armv8.1-a \
   -O2 -fPIC -shared \
+  -ffunction-sections -fdata-sections \
   -I"$JNI_INC" -I"$JNI_INC/linux" \
   -Wl,-z,max-page-size=16384 \
-  -Wl,--gc-sections \
+  -Wl,--gc-sections -Wl,--as-needed \
   "$ANDROID_DIR/native/jni_bridge.c" \
-  -Wl,--whole-archive "$STATIC_LIB" -Wl,--no-whole-archive \
+  "$STATIC_LIB" \
   -llog -ldl -lm \
   -o "$OUT_SO"
 

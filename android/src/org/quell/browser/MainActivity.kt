@@ -14,7 +14,6 @@ import android.util.TypedValue
 import android.view.Gravity
 import android.view.KeyEvent
 import android.view.View
-import android.view.ViewGroup
 import android.view.WindowInsets
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
@@ -74,10 +73,15 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
     private lateinit var suggestionsList: LinearLayout
 
     private var tabsOverlay: FrameLayout? = null
+    private var tabsContentCol: LinearLayout? = null
     private var tabsListContainer: LinearLayout? = null
 
     private var activeTab: TabRecord? = null
-    private var currentTitle: String = ""
+    private val tabTitles = HashMap<Long, String>()
+    private val tabUrls = HashMap<Long, String>()
+    private val lastRecoveryMs = HashMap<Long, Long>()
+    private var isDestroyedFlag: Boolean = false
+    private var isFullScreen: Boolean = false
     private var statusBarInsetPx: Int = 0
     private var navBarInsetPx: Int = 0
 
@@ -97,6 +101,7 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
         geckoHost = GeckoHost(this, boot.geckoConfigYaml, this)
 
         wireControls()
+        registerBackNavigation()
         renderActiveTab(boot.activeTab, boot.tabCount)
 
         // Handle incoming ACTION_VIEW intent if launched from an external link,
@@ -117,6 +122,11 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
         setIntent(intent)
         val incoming = intent?.dataString
         if (!incoming.isNullOrBlank()) {
+            if (searchOverlay.visibility == View.VISIBLE) closeSearchOverlay()
+            if (tabsOverlay?.visibility == View.VISIBLE) closeTabsOverlay()
+            if (isFullScreen) {
+                activeTab?.let { geckoHost.exitFullScreen(it.id) }
+            }
             navigateInput(incoming)
         }
     }
@@ -136,29 +146,55 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
     }
 
     override fun onDestroy() {
+        isDestroyedFlag = true
         geckoHost.detachView()
-        if (isFinishing) {
-            geckoHost.closeAllSessions()
-        }
+        geckoHost.closeAllSessions()
         core.close()
         super.onDestroy()
     }
 
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
-        if (::core.isInitialized && ::geckoHost.isInitialized) {
+        if (!isDestroyedFlag && ::core.isInitialized && core.isOpen() && ::geckoHost.isInitialized) {
             val effects = core.onTrimMemory()
             geckoHost.applyEffects(effects) { id -> findTabById(id) }
         }
     }
 
-    @Deprecated("Deprecated in Java")
+    private fun registerBackNavigation() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            onBackInvokedDispatcher.registerOnBackInvokedCallback(
+                android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT
+            ) {
+                if (!handleBackAction()) {
+                    finish()
+                }
+            }
+        }
+    }
+
+    private fun handleBackAction(): Boolean = when {
+        isFullScreen && activeTab != null -> {
+            geckoHost.exitFullScreen(activeTab!!.id)
+            true
+        }
+        searchOverlay.visibility == View.VISIBLE -> {
+            closeSearchOverlay()
+            true
+        }
+        tabsOverlay?.visibility == View.VISIBLE -> {
+            closeTabsOverlay()
+            true
+        }
+        activeTab != null && geckoHost.goBack(activeTab!!.id) -> true
+        else -> false
+    }
+
+    @Deprecated("Fallback for API < 33")
+    @Suppress("DEPRECATION")
     override fun onBackPressed() {
-        when {
-            searchOverlay.visibility == View.VISIBLE -> closeSearchOverlay()
-            tabsOverlay?.visibility == View.VISIBLE -> closeTabsOverlay()
-            activeTab != null && geckoHost.goBack(activeTab!!.id) -> Unit
-            else -> super.onBackPressed()
+        if (!handleBackAction()) {
+            super.onBackPressed()
         }
     }
 
@@ -223,6 +259,7 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
         val pad8 = dp(8)
         topBar.setPadding(pad12, statusBarInsetPx + pad8, pad12, pad8)
         searchOverlay.setPadding(pad12, statusBarInsetPx + pad8, pad12, navBarInsetPx + pad8)
+        tabsContentCol?.setPadding(dp(16), statusBarInsetPx + dp(16), dp(16), navBarInsetPx + dp(16))
 
         val progressLp = pageProgress.layoutParams as FrameLayout.LayoutParams
         progressLp.topMargin = statusBarInsetPx + dp(60)
@@ -232,10 +269,15 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
         dockLp.bottomMargin = navBarInsetPx + dp(12)
         bottomDock.layoutParams = dockLp
 
-        // Keep GeckoView content clear of top capsule and bottom floating dock
+        // Keep GeckoView content clear of top capsule and bottom floating dock (unless fullscreen video)
         val geckoLp = geckoContainer.layoutParams as FrameLayout.LayoutParams
-        geckoLp.topMargin = statusBarInsetPx + dp(62)
-        geckoLp.bottomMargin = navBarInsetPx + dp(74)
+        if (isFullScreen) {
+            geckoLp.topMargin = 0
+            geckoLp.bottomMargin = 0
+        } else {
+            geckoLp.topMargin = statusBarInsetPx + dp(62)
+            geckoLp.bottomMargin = navBarInsetPx + dp(74)
+        }
         geckoContainer.layoutParams = geckoLp
     }
 
@@ -423,7 +465,11 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
             text = "↖"
             setTextColor(Color.parseColor("#FF9397A3"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
-            setPadding(dp(10), 0, 0, 0)
+            setPadding(dp(14), dp(12), dp(6), dp(12))
+            setOnClickListener {
+                searchInput.setText(item.url)
+                searchInput.setSelection(item.url.length)
+            }
         }
         row.addView(arrowView)
 
@@ -443,8 +489,10 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
         }
 
         val targetUrl = result.url
-        val updatedTab = tab.copy(url = targetUrl)
+        val updatedTab = tab.copy(url = targetUrl, title = "")
         activeTab = updatedTab
+        tabTitles.remove(tab.id)
+        tabUrls[tab.id] = targetUrl
         // Instant visual feedback (<16ms) before Gecko finishes process/TLS startup
         pageProgress.visibility = View.VISIBLE
         pageProgress.progress = 12
@@ -471,6 +519,24 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
             }
             geckoHost.applyEffects(effects) { id -> findTabById(id) }
             renderActiveTab(selected, core.listTabs().size)
+        }
+    }
+
+    private fun closeTabById(tabId: Long) {
+        tabTitles.remove(tabId)
+        tabUrls.remove(tabId)
+        lastRecoveryMs.remove(tabId)
+        val (nextActive, effects) = core.closeTab(tabId)
+        if (nextActive != null) {
+            activeTab = nextActive
+            if (!nextActive.url.isNullOrEmpty() || !nextActive.sessionState.isNullOrEmpty()) {
+                ensureGeckoViewAttached()
+            }
+            geckoHost.applyEffects(effects) { id -> findTabById(id) }
+            renderActiveTab(nextActive, core.listTabs().size)
+        }
+        if (tabsOverlay?.visibility == View.VISIBLE) {
+            refreshTabsOverlayList()
         }
     }
 
@@ -594,6 +660,7 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
             )
         )
         tabsOverlay = overlay
+        tabsContentCol = col
         tabsListContainer = list
     }
 
@@ -605,8 +672,9 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
             val isActive = tab.id == activeTab?.id
             val isLive = geckoHost.hasLiveSession(tab.id)
             val card = LinearLayout(this).apply {
-                orientation = LinearLayout.VERTICAL
-                setPadding(dp(16), dp(12), dp(16), dp(12))
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(16), dp(10), dp(8), dp(10))
                 background = GradientDrawable().apply {
                     setColor(Color.parseColor("#CC22242A"))
                     cornerRadius = dp(16).toFloat()
@@ -625,6 +693,10 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
                 }
             }
 
+            val textCol = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            }
             val label = TextView(this).apply {
                 text = when {
                     tab.title.isNotBlank() -> tab.title
@@ -644,8 +716,20 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
                 maxLines = 1
                 ellipsize = TextUtils.TruncateAt.END
             }
-            card.addView(label)
-            card.addView(sub)
+            textCol.addView(label)
+            textCol.addView(sub)
+
+            val closeTabBtn = TextView(this).apply {
+                text = "×"
+                setTextColor(Color.parseColor("#FF9397A3"))
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 22f)
+                gravity = Gravity.CENTER
+                layoutParams = LinearLayout.LayoutParams(dp(40), dp(40))
+                setOnClickListener { closeTabById(tab.id) }
+            }
+
+            card.addView(textCol)
+            card.addView(closeTabBtn)
             list.addView(card)
         }
     }
@@ -654,9 +738,18 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
 
     override fun onLocationChange(tabId: Long, url: String) {
         runOnUiThread {
-            core.recordNavigation(tabId, url, currentTitle)
+            if (isDestroyedFlag || !core.isOpen()) return@runOnUiThread
+            // Clear cached title when navigating to a different URL in the same tab so
+            // the previous page's title never pollutes the new URL's history entry.
+            val prevUrl = tabUrls[tabId]
+            val titleForUrl = if (prevUrl == url) tabTitles[tabId].orEmpty() else {
+                tabTitles.remove(tabId)
+                ""
+            }
+            tabUrls[tabId] = url
+            core.recordNavigation(tabId, url, titleForUrl)
             if (activeTab?.id == tabId) {
-                activeTab = activeTab?.copy(url = url)
+                activeTab = activeTab?.copy(url = url, title = titleForUrl)
                 geckoContainer.visibility = View.VISIBLE
                 defaultLogoGroup.visibility = View.GONE
                 urlDisplay.text = displayHost(url)
@@ -667,7 +760,8 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
 
     override fun onTitleChange(tabId: Long, title: String) {
         runOnUiThread {
-            currentTitle = title
+            if (isDestroyedFlag || !core.isOpen()) return@runOnUiThread
+            tabTitles[tabId] = title
             val tab = findTabById(tabId)
             val url = tab?.url
             if (!url.isNullOrBlank()) {
@@ -681,7 +775,7 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
 
     override fun onProgressChange(tabId: Long, progress: Int) {
         runOnUiThread {
-            if (activeTab?.id != tabId) return@runOnUiThread
+            if (isDestroyedFlag || activeTab?.id != tabId) return@runOnUiThread
             if (progress in 1..99) {
                 pageProgress.visibility = View.VISIBLE
                 pageProgress.progress = progress
@@ -693,6 +787,7 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
 
     override fun onNavigationStateChange(tabId: Long, canGoBack: Boolean, canGoForward: Boolean) {
         runOnUiThread {
+            if (isDestroyedFlag) return@runOnUiThread
             if (activeTab?.id == tabId) {
                 updateNavButtons(canGoBack, canGoForward)
             }
@@ -701,18 +796,83 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
 
     override fun onSessionStateChange(tabId: Long, serializedState: String) {
         runOnUiThread {
+            if (isDestroyedFlag || !core.isOpen()) return@runOnUiThread
             core.saveTabState(tabId, serializedState, 0.0)
         }
     }
 
     override fun onOpenNewTabRequest(url: String): Long {
+        if (isDestroyedFlag || !core.isOpen()) return activeTab?.id ?: -1L
         val (newTab, effects) = core.createTab(false)
         activeTab = newTab.copy(url = url)
-        geckoHost.applyEffects(effects) { id -> findTabById(id) }
+        geckoHost.applyEffects(effects, skipActivateTabId = newTab.id) { id -> findTabById(id) }
         runOnUiThread {
+            if (isDestroyedFlag || !core.isOpen()) return@runOnUiThread
+            ensureGeckoViewAttached()
             renderActiveTab(activeTab!!, core.listTabs().size)
         }
         return newTab.id
+    }
+
+    override fun onFullScreen(tabId: Long, fullScreen: Boolean) {
+        runOnUiThread {
+            if (isDestroyedFlag) return@runOnUiThread
+            isFullScreen = fullScreen
+            topBar.visibility = if (fullScreen) View.GONE else View.VISIBLE
+            bottomDock.visibility = if (fullScreen) View.GONE else View.VISIBLE
+            if (fullScreen) {
+                pageProgress.visibility = View.GONE
+            }
+            applyChromeInsets()
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                val controller = window.insetsController
+                if (fullScreen) {
+                    controller?.hide(WindowInsets.Type.systemBars())
+                    controller?.systemBarsBehavior =
+                        android.view.WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                } else {
+                    controller?.show(WindowInsets.Type.systemBars())
+                }
+            }
+        }
+    }
+
+    override fun onContentProcessKilled(tabId: Long) {
+        runOnUiThread {
+            if (isDestroyedFlag || !core.isOpen()) return@runOnUiThread
+            if (activeTab?.id == tabId) {
+                val now = android.os.SystemClock.elapsedRealtime()
+                val prev = lastRecoveryMs[tabId] ?: 0L
+                // Guard against infinite crash-reload loops (at most 1 automatic recovery per 15s)
+                if (now - prev < 15_000L) {
+                    Toast.makeText(
+                        this,
+                        "Процесс страницы завершился — нажмите «Обновить»",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                    return@runOnUiThread
+                }
+                lastRecoveryMs[tabId] = now
+                val tab = findTabById(tabId)
+                if (tab != null && (!tab.url.isNullOrBlank() || !tab.sessionState.isNullOrBlank())) {
+                    ensureGeckoViewAttached()
+                    geckoHost.applyEffects(
+                        listOf(org.quell.browser.core.EngineEffect.ActivateOrRestore(tabId))
+                    ) { id -> findTabById(id) }
+                }
+            }
+        }
+    }
+
+    override fun onExternalScheme(uri: String): Boolean {
+        return try {
+            val intent = android.content.Intent(android.content.Intent.ACTION_VIEW, Uri.parse(uri))
+            intent.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+            startActivity(intent)
+            true
+        } catch (_: Exception) {
+            false
+        }
     }
 
     private fun findTabById(tabId: Long): TabRecord? {

@@ -5,7 +5,8 @@ import org.json.JSONObject
 
 /**
  * Direct JNI bridge to `libquell_core.so` (Rust workspace: core-storage, omnibox-sec,
- * memory-governor, ffi-bridge). Zero JNA overhead, zero demo data.
+ * memory-governor, ffi-bridge). Uses raw UTF-8 ByteArray across JNI so 4-byte emoji
+ * and full Unicode never trigger ART Modified-UTF-8 CheckJNI aborts. Zero demo data.
  */
 object NativeCore {
     init {
@@ -13,10 +14,10 @@ object NativeCore {
     }
 
     @JvmStatic
-    external fun nativeOpen(dbPath: String): Long
+    external fun nativeOpen(dbPathUtf8: ByteArray): Long
 
     @JvmStatic
-    external fun nativeDispatch(handle: Long, cmdJson: String): String
+    external fun nativeDispatch(handle: Long, cmdJsonUtf8: ByteArray): ByteArray
 
     @JvmStatic
     external fun nativeClose(handle: Long)
@@ -63,15 +64,23 @@ data class NavigationResult(
 )
 
 class BrowserCore(dbPath: String) {
-    private var handle: Long = NativeCore.nativeOpen(dbPath)
+    private var handle: Long = NativeCore.nativeOpen(dbPath.toByteArray(Charsets.UTF_8))
 
     init {
         require(handle != 0L) { "Failed to initialize Rust QuellCore at $dbPath" }
     }
 
+    @Synchronized
+    fun isOpen(): Boolean = handle != 0L
+
+    @Synchronized
     private fun dispatch(cmd: JSONObject): JSONObject {
-        val raw = NativeCore.nativeDispatch(handle, cmd.toString())
-        val env = JSONObject(raw)
+        val h = handle
+        if (h == 0L) {
+            throw IllegalStateException("Rust core already closed")
+        }
+        val rawBytes = NativeCore.nativeDispatch(h, cmd.toString().toByteArray(Charsets.UTF_8))
+        val env = JSONObject(String(rawBytes, Charsets.UTF_8))
         if (!env.optBoolean("ok", false)) {
             throw IllegalStateException("Rust core error: ${env.optString("error", "unknown")}")
         }
@@ -153,6 +162,12 @@ class BrowserCore(dbPath: String) {
         return tab to parseEffects(data.optJSONArray("effects"))
     }
 
+    fun closeTab(tabId: Long): Pair<TabRecord?, List<EngineEffect>> {
+        val data = dispatch(JSONObject().put("cmd", "close_tab").put("tab_id", tabId))
+        val tab = if (data.isNull("active_tab")) null else parseTab(data.getJSONObject("active_tab"))
+        return tab to parseEffects(data.optJSONArray("effects"))
+    }
+
     fun listTabs(includePrivate: Boolean = false): List<TabRecord> {
         val data = dispatch(JSONObject().put("cmd", "list_tabs").put("include_private", includePrivate))
         val arr = data.optJSONArray("items") ?: return emptyList()
@@ -177,10 +192,12 @@ class BrowserCore(dbPath: String) {
         return parseEffects(data.optJSONArray("effects"))
     }
 
+    @Synchronized
     fun close() {
-        if (handle != 0L) {
-            NativeCore.nativeClose(handle)
+        val h = handle
+        if (h != 0L) {
             handle = 0L
+            NativeCore.nativeClose(h)
         }
     }
 

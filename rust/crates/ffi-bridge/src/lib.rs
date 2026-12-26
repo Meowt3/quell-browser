@@ -282,11 +282,18 @@ impl QuellCore {
                 self.live_tabs.remove(&tab_id);
                 let next_active = self.storage.close_tab(tab_id)?;
                 self.active_tab_id = next_active.as_ref().map(|t| t.id);
+                let mut effects = vec![EngineEffect::EvictAndClose { tab_id }];
+                if let Some(ref next) = next_active {
+                    if next.url.is_some() || next.session_state.is_some() {
+                        effects.push(EngineEffect::ActivateOrRestore { tab_id: next.id });
+                        self.live_tabs.insert(next.id);
+                    }
+                }
                 let tab_count = self.storage.list_tabs(false)?.len();
                 Ok(ResponseData::TabChanged {
                     active_tab: next_active,
                     tab_count,
-                    effects: vec![EngineEffect::EvictAndClose { tab_id }],
+                    effects,
                 })
             }
             Command::ListTabs { include_private } => Ok(ResponseData::Tabs {
@@ -372,6 +379,12 @@ impl QuellCore {
 // =========================================================================
 pub struct CoreHandle(Mutex<QuellCore>);
 
+/// Opens a persistent `QuellCore` backed by SQLite at `db_path`.
+///
+/// # Safety
+/// `db_path` must be either null or a valid, NUL-terminated UTF-8 C string readable
+/// for the duration of this call. Returned non-null handle must be freed once via
+/// `quell_core_close`.
 #[no_mangle]
 pub unsafe extern "C" fn quell_core_open(db_path: *const c_char) -> *mut CoreHandle {
     if db_path.is_null() {
@@ -386,6 +399,12 @@ pub unsafe extern "C" fn quell_core_open(db_path: *const c_char) -> *mut CoreHan
     }
 }
 
+/// Dispatches a JSON command against an open `CoreHandle` and returns a newly allocated JSON C string.
+///
+/// # Safety
+/// `handle` must be null or a live pointer returned by `quell_core_open` that has not been
+/// closed via `quell_core_close`. `cmd_json` must be null or a valid NUL-terminated UTF-8 C string.
+/// The returned non-null string must be freed once via `quell_string_free`.
 #[no_mangle]
 pub unsafe extern "C" fn quell_core_dispatch(
     handle: *mut CoreHandle,
@@ -411,6 +430,10 @@ pub unsafe extern "C" fn quell_core_dispatch(
         .unwrap_or(std::ptr::null_mut())
 }
 
+/// Frees a C string previously returned by `quell_core_dispatch`.
+///
+/// # Safety
+/// `ptr` must be null or a pointer returned by `quell_core_dispatch` that has not yet been freed.
 #[no_mangle]
 pub unsafe extern "C" fn quell_string_free(ptr: *mut c_char) {
     if !ptr.is_null() {
@@ -418,6 +441,11 @@ pub unsafe extern "C" fn quell_string_free(ptr: *mut c_char) {
     }
 }
 
+/// Closes and frees a `CoreHandle` previously returned by `quell_core_open`.
+///
+/// # Safety
+/// `handle` must be null or a live pointer returned by `quell_core_open` that is not used
+/// concurrently or after this call completes.
 #[no_mangle]
 pub unsafe extern "C" fn quell_core_close(handle: *mut CoreHandle) {
     if !handle.is_null() {
@@ -458,6 +486,29 @@ mod tests {
             &core.dispatch_json(r#"{"cmd":"query_suggestions","prefix":"exam","limit":5}"#),
         )?;
         assert_eq!(sug["data"]["items"].as_array().unwrap().len(), 1);
+
+        // CloseTab must evict closed tab and activate the remaining tab with a URL
+        let t2: serde_json::Value =
+            serde_json::from_str(&core.dispatch_json(r#"{"cmd":"create_tab","is_private":false}"#))?;
+        let t2_id = t2["data"]["active_tab"]["id"].as_i64().unwrap();
+        let closed: serde_json::Value = serde_json::from_str(&core.dispatch_json(&format!(
+            r#"{{"cmd":"close_tab","tab_id":{t2_id}}}"#
+        )))?;
+        assert_eq!(closed["ok"], true);
+        let effects = closed["data"]["effects"].as_array().unwrap();
+        assert_eq!(effects[0]["effect"], "evict_and_close");
+        assert_eq!(effects[1]["effect"], "activate_or_restore");
+        assert_eq!(effects[1]["tab_id"], tab_id);
+
+        // Emoji & Cyrillic round-trip through JSON dispatcher
+        let rec_emoji: serde_json::Value = serde_json::from_str(&core.dispatch_json(&format!(
+            r#"{{"cmd":"record_navigation","tab_id":{tab_id},"url":"https://ru.wikipedia.org/wiki/Rust","title":"🚀 Википедия Rust"}}"#
+        )))?;
+        assert_eq!(rec_emoji["ok"], true);
+        let sug_ru: serde_json::Value = serde_json::from_str(
+            &core.dispatch_json(r#"{"cmd":"query_suggestions","prefix":"вики","limit":5}"#),
+        )?;
+        assert_eq!(sug_ru["data"]["items"].as_array().unwrap().len(), 1);
         Ok(())
     }
 }
