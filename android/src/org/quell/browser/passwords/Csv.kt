@@ -17,7 +17,8 @@ internal class CsvImportResult(
     val logins: List<Login>,
     val skippedNonHttp: Int,
     val skippedEmptyPass: Int,
-    val skippedInvalid: Int
+    val skippedInvalid: Int,
+    val badRows: List<Int> = emptyList()
 ) {
     val totalSkipped: Int get() = skippedNonHttp + skippedEmptyPass + skippedInvalid
 }
@@ -169,7 +170,24 @@ internal object Csv {
         var skippedNonHttp = 0
         var skippedEmptyPass = 0
         var skippedInvalid = 0
-        iterateRows(text, strictHeaders = false) { _, urlCol, userCol, passCol, fields ->
+        var mismatchedRows = 0
+        var totalDataRows = 0
+        val badRows = ArrayList<Int>(5)
+        fun recordBad(rowNum: Int) {
+            skippedInvalid++
+            if (badRows.size < 5) badRows.add(rowNum)
+        }
+        iterateRows(
+            text = text,
+            strictHeaders = false,
+            skipMalformedWidth = true,
+            onMismatch = { rowNum, _, _ ->
+                totalDataRows++
+                mismatchedRows++
+                recordBad(rowNum)
+            }
+        ) { rowNum, urlCol, userCol, passCol, fields ->
+            totalDataRows++
             val rawUrl = fields[urlCol].trim()
             val user = fields[userCol]
             val pass = fields[passCol]
@@ -191,18 +209,23 @@ internal object Csv {
             if (origin == null || pass.length > 16384 || user.length > 2048 ||
                 '\u0000' in pass || user.any { isUnsafeDisplayChar(it) }
             ) {
-                skippedInvalid++
+                recordBad(rowNum)
                 return@iterateRows
             }
             if (rows.size >= MAX_ROWS) throw CsvFormatException("Превышен лимит 5000 HTTP(S)-записей")
             rows.add(Login(origin, user, pass))
         }
-        return CsvImportResult(rows, skippedNonHttp, skippedEmptyPass, skippedInvalid)
+        if (totalDataRows > 0 && mismatchedRows == totalDataRows) {
+            throw CsvFormatException("Нарушена структура CSV: ни одна строка не совпадает с заголовком")
+        }
+        return CsvImportResult(rows, skippedNonHttp, skippedEmptyPass, skippedInvalid, badRows)
     }
 
     private fun iterateRows(
         text: String,
         strictHeaders: Boolean,
+        skipMalformedWidth: Boolean = false,
+        onMismatch: ((rowNum: Int, actual: Int, expected: Int) -> Unit)? = null,
         onRow: (rowNum: Int, urlCol: Int, userCol: Int, passCol: Int, fields: List<String>) -> Unit
     ) {
         var i = if (text.startsWith('\uFEFF')) 1 else 0
@@ -275,6 +298,10 @@ internal object Csv {
                 header = parsedHeader
             } else {
                 if (fields.size != keys.size) {
+                    if (skipMalformedWidth && onMismatch != null) {
+                        onMismatch(rowNum, fields.size, keys.size)
+                        continue
+                    }
                     throw CsvFormatException("Не совпадает число колонок (строка $rowNum: ${fields.size} вместо ${keys.size})")
                 }
                 onRow(rowNum, urlCol, userCol, passCol, fields)

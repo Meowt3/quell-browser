@@ -60,6 +60,17 @@ fun main() {
     val badUtf8 = runCatching { Csv.decodeImport(byteArrayOf(0xc3.toByte(), 0x28)) }.exceptionOrNull()
     check(badUtf8 is CsvFormatException && badUtf8.message!!.contains("UTF-8"))
 
+    // Row with extra unquoted comma (e.g. 6 cols instead of 5 in Google CSV) is skipped safely with row number
+    val badWidthCsv = (
+        "name,url,username,password,note\n" +
+            "Ok1,https://ok1.org,u1,p1,\n" +
+            "Comma,https://bad.org,u2,p,2,note\n" +
+            "Ok2,https://ok2.org,u3,p3,\n"
+    ).toByteArray(Charsets.UTF_8)
+    val bwWidth = Csv.decodeImport(badWidthCsv)
+    check(bwWidth.logins.size == 2 && bwWidth.skippedInvalid == 1 && bwWidth.badRows == listOf(3))
+    check(runCatching { Csv.decodeImport("name,url,username,password,note\nA,https://a.org,u,p,n,extra\n".toByteArray(Charsets.UTF_8)) }.isFailure)
+
     // Origin normalization
     check(Csv.normalizeOrigin("https://EXAMPLE.ORG.:443/login?a=1#b") == "https://example.org")
     check(Csv.normalizeOrigin("http://localhost:8080/auth") == "http://localhost:8080")

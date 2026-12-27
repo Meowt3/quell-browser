@@ -539,7 +539,10 @@ class PasswordActivity : Activity() {
             val skipParts = ArrayList<String>()
             if (res.skippedNonHttp > 0) skipParts.add("не HTTP(S): ${res.skippedNonHttp}")
             if (res.skippedEmptyPass > 0) skipParts.add("без пароля: ${res.skippedEmptyPass}")
-            if (res.skippedInvalid > 0) skipParts.add("некорректных строк: ${res.skippedInvalid}")
+            if (res.skippedInvalid > 0) {
+                val rowsHint = if (res.badRows.isNotEmpty()) " (стр. ${res.badRows.joinToString(", ")})" else ""
+                skipParts.add("некорректных строк: ${res.skippedInvalid}$rowsHint")
+            }
             val skipNote = if (skipParts.isNotEmpty()) " Пропущено (${skipParts.joinToString(", ")})." else ""
             if (incoming.isEmpty()) {
                 return@work message("Подходящих HTTP(S)-паролей не найдено.$skipNote")
