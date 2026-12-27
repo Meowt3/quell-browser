@@ -19,13 +19,22 @@ let nativePort = null;
 let reconnectTimer = null;
 let reconnectDelayMs = 500;
 let lastStoreState = null;
+let activeStoreTabId = null;
 const storeTabs = new Map();
+const lastReadyAt = new Map();
+
+function forgetStoreTab(tabId) {
+  storeTabs.delete(tabId);
+  lastReadyAt.delete(tabId);
+  if (activeStoreTabId === tabId) activeStoreTabId = null;
+}
 
 function isAllowedStoreSender(sender) {
   if (!sender || sender.id !== browser.runtime.id || sender.frameId !== 0) return false;
+  if (!sender.tab || !Number.isInteger(sender.tab.id) || typeof sender.tab.incognito !== "boolean") return false;
   try {
     const u = new URL(sender.url || "");
-    if (u.protocol !== "https:" || u.port) return false;
+    if (u.protocol !== "https:" || u.port || u.username || u.password) return false;
     const h = u.hostname.toLowerCase();
     return h === "addons.mozilla.org" || h === "chromewebstore.google.com";
   } catch (_) {
@@ -33,19 +42,51 @@ function isAllowedStoreSender(sender) {
   }
 }
 
+function effectiveStoreUrl(sender, msgHref) {
+  const base = sender.url || "";
+  if (typeof msgHref !== "string" || !msgHref || msgHref.length > 8192) return base;
+  try {
+    const s = new URL(base);
+    const m = new URL(msgHref);
+    const normalized = m.origin + m.pathname;
+    if (
+      m.protocol === "https:" &&
+      !m.port &&
+      !m.username &&
+      !m.password &&
+      m.origin === s.origin &&
+      normalized.length <= 8192
+    ) {
+      return normalized;
+    }
+  } catch (_) {}
+  return base;
+}
+
 function broadcastStoreState(state) {
-  if (!browser.tabs || !browser.tabs.sendMessage || storeTabs.size === 0) return;
-  for (const [tabId, incognito] of storeTabs) {
-    if (incognito !== Boolean(state.isPrivate)) continue;
-    browser.tabs.sendMessage(tabId, { type: "store_state", state }).catch(() => {
-      storeTabs.delete(tabId);
-    });
-  }
+  if (!browser.tabs || !browser.tabs.sendMessage || !state || typeof state.isPrivate !== "boolean") return;
+  if (activeStoreTabId === null) return;
+  const tabId = activeStoreTabId;
+  const incognito = storeTabs.get(tabId);
+  if (incognito !== state.isPrivate) return;
+  browser.tabs.sendMessage(tabId, { type: "store_state", state }).catch(() => {
+    forgetStoreTab(tabId);
+  });
+}
+
+if (browser.tabs && browser.tabs.onActivated) {
+  browser.tabs.onActivated.addListener((activeInfo) => {
+    if (activeInfo && Number.isInteger(activeInfo.tabId) && storeTabs.has(activeInfo.tabId)) {
+      activeStoreTabId = activeInfo.tabId;
+    } else {
+      activeStoreTabId = null;
+    }
+  });
 }
 
 if (browser.tabs && browser.tabs.onRemoved) {
   browser.tabs.onRemoved.addListener((tabId) => {
-    storeTabs.delete(tabId);
+    forgetStoreTab(tabId);
   });
 }
 
@@ -55,11 +96,12 @@ if (browser.tabs && browser.tabs.onUpdated) {
       try {
         const u = new URL(changeInfo.url);
         const h = u.hostname.toLowerCase();
-        if (u.protocol !== "https:" || u.port || (h !== "addons.mozilla.org" && h !== "chromewebstore.google.com")) {
-          storeTabs.delete(tabId);
+        if (u.protocol !== "https:" || u.port || u.username || u.password ||
+            (h !== "addons.mozilla.org" && h !== "chromewebstore.google.com")) {
+          forgetStoreTab(tabId);
         }
       } catch (_) {
-        storeTabs.delete(tabId);
+        forgetStoreTab(tabId);
       }
     }
   });
@@ -256,7 +298,9 @@ browser.webRequest.onBeforeRequest.addListener(
         return { cancel: true };
       }
     } catch (e) {
-      sendDebug(`req err: ${e && e.message ? e.message : e}`);
+      if (details && details.incognito === false) {
+        sendDebug(`req err: ${e && e.message ? e.message : e}`);
+      }
     }
     return {};
   },
@@ -301,34 +345,51 @@ function buildCosmeticResponse(rawHost, isIncognito) {
 browser.runtime.onMessage.addListener((msg, sender) => {
   if (!msg || !sender || sender.id !== browser.runtime.id) return undefined;
   if (msg.type === "debug" && msg.msg) {
-    if (!sender.tab || !sender.tab.incognito) sendDebug(`cs: ${String(msg.msg).slice(0, 240)}`);
+    if (sender.tab && sender.tab.incognito === false) sendDebug(`cs: ${String(msg.msg).slice(0, 240)}`);
     return undefined;
   }
   if (msg.type === "store_page_ready" || msg.type === "store_button_status" || msg.type === "store_install_click") {
     if (!isAllowedStoreSender(sender)) {
-      sendDebug(`store reject type=${msg.type} frame=${sender.frameId}`);
+      if (sender.tab && sender.tab.incognito === false) {
+        sendDebug(`store reject type=${msg.type} frame=${sender.frameId}`);
+      }
       return undefined;
     }
-    const isIncog = Boolean(sender.tab && sender.tab.incognito);
-    if (sender.tab && typeof sender.tab.id === "number") {
-      storeTabs.set(sender.tab.id, isIncog);
+    const tabId = sender.tab.id;
+    const isIncog = sender.tab.incognito;
+    const isActive = sender.tab.active === true;
+    const prevActiveTabId = activeStoreTabId;
+    storeTabs.set(tabId, isIncog);
+    if (isActive) {
+      activeStoreTabId = tabId;
+    }
+    if (!isActive) {
+      return msg.type === "store_page_ready" ? Promise.resolve({ state: null, dropped: true }) : undefined;
     }
     if (nativePort) {
       try {
+        const pageUrl = effectiveStoreUrl(sender, msg.href);
         if (msg.type === "store_page_ready") {
-          nativePort.postMessage({ type: "store_page_ready", url: sender.url || "" });
+          const now = Date.now();
+          const prev = lastReadyAt.get(tabId);
+          if (!prev || prevActiveTabId !== tabId || prev.url !== pageUrl || now - prev.at >= 200) {
+            lastReadyAt.set(tabId, { url: pageUrl, at: now });
+            nativePort.postMessage({ type: "store_page_ready", isPrivate: isIncog, url: pageUrl });
+          }
         } else if (msg.type === "store_button_status") {
-          nativePort.postMessage({ type: "store_button_status", replaced: Boolean(msg.replaced), isPrivate: isIncog, url: sender.url || "" });
+          nativePort.postMessage({ type: "store_button_status", replaced: Boolean(msg.replaced), isPrivate: isIncog, url: pageUrl });
         } else if (msg.type === "store_install_click") {
-          if (sender.tab && sender.tab.active === true && (msg.action === "install" || msg.action === "remove")) {
-            nativePort.postMessage({ type: "store_install_click", action: msg.action,
-              isPrivate: isIncog, url: sender.url || "" });
+          if (msg.action === "install" || msg.action === "remove") {
+            if (!isIncog) {
+              sendDebug(`store click act=${msg.action} active=true`);
+            }
+            nativePort.postMessage({ type: "store_install_click", action: msg.action, isPrivate: isIncog, url: pageUrl });
           }
         }
       } catch (_) {}
     }
     if (msg.type === "store_page_ready") {
-      return Promise.resolve({ state: isIncog ? null : lastStoreState });
+      return Promise.resolve({ state: null });
     }
     return undefined;
   }
@@ -379,7 +440,7 @@ function connectToApp() {
         reconnectDelayMs = 500;
         applyConfig(msg.config);
       } else if (msg && msg.type === "store_state" && msg.state && typeof msg.state === "object") {
-        lastStoreState = msg.state.isPrivate ? null : msg.state;
+        lastStoreState = msg.state.isPrivate === false ? msg.state : null;
         broadcastStoreState(msg.state);
       }
     });

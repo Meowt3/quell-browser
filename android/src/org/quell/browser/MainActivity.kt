@@ -765,9 +765,7 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
                         ).show()
                         return@onSuccess
                     }
-                    if (autoInstallVerified && origin != null && key != null && prepared.storeKey == key &&
-                        prepared.permissions.isEmpty() && prepared.warnings.isEmpty() &&
-                        prepared.unsupportedApis.isEmpty() && prepared.compatibility == "full") {
+                    if (autoInstallVerified && origin != null && key != null && prepared.storeKey == key) {
                         installPreparedExtension(prepared)
                     } else {
                         showExtensionConfirmDialog(prepared, origin, key)
@@ -1547,8 +1545,13 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
 
     private fun pushCurrentStoreState(listing: StorePage?) {
         if (!::geckoHost.isInitialized || isDestroyedFlag || !core.isOpen()) return
+        val tab = activeTab ?: return
         if (listing == null) {
-            geckoHost.pushStoreState(org.json.JSONObject().put("key", ""))
+            geckoHost.pushStoreState(
+                org.json.JSONObject()
+                    .put("key", "")
+                    .put("isPrivate", tab.isPrivate)
+            )
             return
         }
         val installed = installedExtIdForListing(listing) != null
@@ -1573,7 +1576,7 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
         val borderColor = if (installed) Color.parseColor("#66F08181") else pal.dividerStrong
         val state = org.json.JSONObject()
             .put("key", listing.key)
-            .put("isPrivate", activeTab?.isPrivate == true)
+            .put("isPrivate", tab.isPrivate)
             .put("status", status)
             .put("label", label)
             .put("enabled", !busy)
@@ -1583,8 +1586,11 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
         geckoHost.pushStoreState(state)
     }
 
+    private fun isStoreActionBlocked(): Boolean =
+        isOverlayBlockingGestures() || activeDialogs.any { it.isShowing } || isFullScreen
+
     private fun handleStoreActionClick(tabId: Long, listing: StorePage, action: String) {
-        if (preparing || installing || uninstalling || isOverlayBlockingGestures()) return
+        if (preparing || installing || uninstalling || isStoreActionBlocked()) return
         val expected = if (installedExtIdForListing(listing) == null) "install" else "remove"
         if (action != expected) {
             syncInstallButton()
@@ -1610,11 +1616,11 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
         }
     }
 
-    private fun syncInstallButton() {
+    private fun syncInstallButton(pushState: Boolean = true) {
         if (!::installButton.isInitialized || isDestroyedFlag) return
         val tab = activeTab
         val listing = currentListing()
-        pushCurrentStoreState(listing)
+        if (pushState) pushCurrentStoreState(listing)
         val inPageReplaced = tab != null && listing != null && replacedStoreKeys[tab.id] == listing.key
         val show = listing != null && !inPageReplaced && !isFullScreen && bottomDock.visibility == View.VISIBLE &&
             findBar?.visibility != View.VISIBLE && imeInsetPx == 0
@@ -3907,10 +3913,14 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
         }
     }
 
-    override fun onStorePageReady() {
+    override fun onStorePageReady(pageUrl: String, isPrivate: Boolean) {
         runOnUiThread {
             if (isDestroyedFlag || !core.isOpen()) return@runOnUiThread
-            pushCurrentStoreState(currentListing())
+            val tab = activeTab ?: return@runOnUiThread
+            if (isPrivate != tab.isPrivate) return@runOnUiThread
+            val listing = currentListing() ?: return@runOnUiThread
+            if (StorePage.parse(pageUrl)?.key != listing.key) return@runOnUiThread
+            pushCurrentStoreState(listing)
         }
     }
 
@@ -3919,16 +3929,26 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
             if (isDestroyedFlag || !core.isOpen()) return@runOnUiThread
             val tab = activeTab ?: return@runOnUiThread
             if (isPrivate != tab.isPrivate) return@runOnUiThread
-            val listing = currentListing() ?: return@runOnUiThread
+            val listing = currentListing()
+            if (listing == null) {
+                if (!tab.isPrivate) android.util.Log.i("QuellDiag", "store: drop status listing_null replaced=$replaced")
+                return@runOnUiThread
+            }
             val parsedKey = StorePage.parse(pageUrl)?.key
-            if (parsedKey != listing.key) return@runOnUiThread
+            if (parsedKey != listing.key) {
+                if (!tab.isPrivate) android.util.Log.i("QuellDiag", "store: drop status key_mismatch replaced=$replaced")
+                return@runOnUiThread
+            }
+            val prev = replacedStoreKeys[tab.id]
+            val next = if (replaced) listing.key else null
+            if (prev == next) return@runOnUiThread
             if (!tab.isPrivate) android.util.Log.i("QuellDiag", "store: replaced=$replaced")
-            if (replaced) {
-                replacedStoreKeys[tab.id] = listing.key
+            if (next != null) {
+                replacedStoreKeys[tab.id] = next
             } else {
                 replacedStoreKeys.remove(tab.id)
             }
-            syncInstallButton()
+            syncInstallButton(pushState = false)
         }
     }
 
@@ -3937,8 +3957,15 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
             if (isDestroyedFlag || !core.isOpen()) return@runOnUiThread
             val tab = activeTab ?: return@runOnUiThread
             if (isPrivate != tab.isPrivate) return@runOnUiThread
-            val listing = currentListing() ?: return@runOnUiThread
-            if (StorePage.parse(pageUrl)?.key != listing.key) return@runOnUiThread
+            val listing = currentListing()
+            if (listing == null) {
+                if (!tab.isPrivate) android.util.Log.i("QuellDiag", "store: drop click listing_null")
+                return@runOnUiThread
+            }
+            if (StorePage.parse(pageUrl)?.key != listing.key) {
+                if (!tab.isPrivate) android.util.Log.i("QuellDiag", "store: drop click key_mismatch")
+                return@runOnUiThread
+            }
             handleStoreActionClick(tab.id, listing, action)
         }
     }

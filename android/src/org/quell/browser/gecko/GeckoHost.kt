@@ -90,7 +90,7 @@ class GeckoHost(
             dataCollection: List<String>,
             onDecision: (Boolean) -> Unit
         )
-        fun onStorePageReady()
+        fun onStorePageReady(pageUrl: String, isPrivate: Boolean)
         fun onStoreButtonStatus(replaced: Boolean, pageUrl: String, isPrivate: Boolean)
         fun onStoreInstallClick(pageUrl: String, action: String, isPrivate: Boolean)
         fun onScrollChanged(tabId: Long, scrollY: Int) {}
@@ -491,7 +491,7 @@ class GeckoHost(
     }
 
     fun pushStoreState(state: JSONObject) {
-        latestStoreState = state
+        latestStoreState = if (state.optBoolean("isPrivate", true)) null else state
         pushStoreStateToPort(shieldPort, state)
     }
 
@@ -584,10 +584,12 @@ class GeckoHost(
             evictSession(id)
         }
         desktopModeTabs.removeAll { it < 0L }
+        latestStoreState = null
     }
 
     fun clearPrivateDesktopModes() {
         desktopModeTabs.removeAll { it < 0L }
+        latestStoreState = null
     }
 
     fun persistConfigYaml(geckoConfigYaml: String) {
@@ -1574,22 +1576,22 @@ class GeckoHost(
                                                     latestStoreState?.let { pushStoreStateToPort(p, it) }
                                                 }
                                                 "store_page_ready" -> {
-                                                    activeCallbacks?.onStorePageReady()
+                                                    if (obj.opt("isPrivate") !is Boolean) return
+                                                    activeCallbacks?.onStorePageReady(obj.optString("url"), obj.optBoolean("isPrivate"))
                                                 }
                                                 "store_button_status" -> {
+                                                    if (obj.opt("isPrivate") !is Boolean) return
                                                     val replaced = obj.optBoolean("replaced", false)
                                                     val pageUrl = obj.optString("url")
                                                     activeCallbacks?.onStoreButtonStatus(replaced, pageUrl, obj.optBoolean("isPrivate"))
                                                 }
                                                 "store_install_click" -> {
+                                                    if (obj.opt("isPrivate") !is Boolean) return
                                                     val pageUrl = obj.optString("url")
                                                     activeCallbacks?.onStoreInstallClick(pageUrl, obj.optString("action"), obj.optBoolean("isPrivate"))
                                                 }
                                                 "debug" -> {
-                                                    val safe = obj.optString("msg")
-                                                        .replace('\n', ' ')
-                                                        .replace('\r', ' ')
-                                                        .take(240)
+                                                    val safe = stripControlsAndBidi(obj.optString("msg"), 240)
                                                     android.util.Log.i("QuellDiag", "ext: $safe")
                                                 }
                                                 "blocked" -> {

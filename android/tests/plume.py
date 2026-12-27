@@ -30,8 +30,19 @@ print('Toolbar geometry and refresh lifecycle hooks present')
 home = activity.split('private fun leaveHome()', 1)[1].split('private fun currentListing', 1)[0]
 assert 'ActivateOrRestore' in home
 assert 'onTouchEventForDetailResult' in activity and 'SCROLLABLE_FLAG_TOP' in activity
-assert 'prepared.permissions.isEmpty()' in activity
+assert 'if (autoInstallVerified && origin != null && key != null && prepared.storeKey == key)' in activity
+assert 'startExtensionInstallFromInput' in activity and 'autoInstallVerified' not in activity.split('private fun startExtensionInstallFromInput', 1)[1].split('private fun ', 1)[0]
+assert 'isStoreActionBlocked()' in activity
+assert 'syncInstallButton(pushState = false)' in activity and 'if (prev == next) return@runOnUiThread' in activity
 assert 'isPrivate != tab.isPrivate' in activity
+bg_js = (root / 'assets/extensions/quell_shield/background.js').read_text()
+assert 'm.origin + m.pathname' in bg_js and 'const isActive = sender.tab.active === true;' in bg_js
+assert 'typeof state.isPrivate !== "boolean"' in bg_js and 'activeStoreTabId' in bg_js and 'forgetStoreTab' in bg_js and 'tabs.onActivated' in bg_js
+sr_js = (root / 'assets/extensions/quell_shield/store_replace.js').read_text()
+assert 'reportStatus(true, true)' in sr_js and 'replacedPairs = new Map()' in sr_js and 'ownedButtons = new WeakSet()' in sr_js and 'ev.persisted' in sr_js and 'href: window.location.href' in sr_js
+gh_kt = (src / 'gecko/GeckoHost.kt').read_text()
+assert 'if (state.optBoolean("isPrivate", true)) null else state' in gh_kt
+assert 'obj.opt("isPrivate") !is Boolean' in gh_kt
 print('Home reattachment, nested scroll and store safeguards present')
 assert 'pullDecisionPending' in activity and 'gemini.google.com' in activity
 assert 'PasswordActivity::class.java' in activity

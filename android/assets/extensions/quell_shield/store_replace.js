@@ -23,6 +23,8 @@
   const EXCLUDE_TEXT_RE = /(?:войти|sign in|log in|поделиться|share|пожаловаться|report|оценить|review|отзыв|удалить|remove|убрать|найти|search|меню|menu|далее|назад|подробнее|learn more|политика|privacy|условия|terms|справка|help|поддержка|support|создать|create)/i;
 
   const origSnapshots = new WeakMap();
+  const replacedPairs = new Map();
+  const ownedButtons = new WeakSet();
 
   let currentKey = null;
   let lastPath = "";
@@ -30,7 +32,47 @@
   let lastReportedKey = null;
   let scanScheduled = false;
   let storeState = null;
+  let stateSeq = 0;
+  let lastForcedStatusAt = 0;
+  let lastReadyAt = 0;
   let prehideTimer = null;
+
+  function normalizePath(pathname) {
+    return (pathname || "").replace(/\/+$/, "") || "/";
+  }
+
+  function hasActiveReplacement() {
+    for (const [orig, btn] of replacedPairs) {
+      if (
+        !orig || !btn ||
+        !ownedButtons.has(btn) ||
+        !orig.isConnected || !btn.isConnected ||
+        btn.nextElementSibling !== orig
+      ) {
+        replacedPairs.delete(orig);
+      }
+    }
+    return replacedPairs.size > 0;
+  }
+
+  function requestStoreState(reqKey, bypassThrottle) {
+    if (!reqKey) return;
+    const now = Date.now();
+    if (!bypassThrottle && now - lastReadyAt < 200) return;
+    lastReadyAt = now;
+    const seqBefore = stateSeq;
+    safeSend({ type: "store_page_ready", href: window.location.href }).then((res) => {
+      if (currentKey !== reqKey || stateSeq !== seqBefore) return;
+      if (res && res.dropped) {
+        lastReportedKey = null;
+        return;
+      }
+      if (res && res.state && res.state.key === reqKey) {
+        storeState = res.state;
+        refreshExistingButtons();
+      }
+    });
+  }
 
   function parseListingKey(pathname) {
     if (!pathname) return null;
@@ -344,7 +386,10 @@
       "opacity:" + (isDisabled ? "0.72" : "1"),
       "appearance:none",
       "-webkit-appearance:none",
-      "vertical-align:middle"
+      "vertical-align:middle",
+      "pointer-events:auto",
+      "position:relative",
+      "z-index:2"
     ].join(";");
 
     // Avoid redundant DOM mutations so MutationObserver never loops.
@@ -360,6 +405,7 @@
 
   function restoreAllReplaced() {
     setPrehideActive(false);
+    replacedPairs.clear();
     const hidden = document.querySelectorAll("[" + HIDDEN_ATTR + "='1']");
     for (const el of hidden) {
       const origDisplay = el.getAttribute(ORIG_DISPLAY_ATTR) || "";
@@ -384,7 +430,11 @@
     if (!btn || btn.disabled || !state.enabled || parseListingKey(location.pathname) !== currentKey) return;
     if (btn.textContent !== state.label || btn.getAttribute("data-quell-status") !== state.status) return;
     if (state.status !== "ready" && state.status !== "installed") return;
-    safeSend({ type: "store_install_click", action: state.status === "installed" ? "remove" : "install" });
+    safeSend({
+      type: "store_install_click",
+      action: state.status === "installed" ? "remove" : "install",
+      href: window.location.href
+    });
   }
 
   function hookOriginalClick(el) {
@@ -410,10 +460,11 @@
     // Capture original store button style before hiding it.
     captureSnapshot(orig);
     let btn = orig.previousElementSibling;
-    if (!btn || btn.getAttribute(BTN_ATTR) !== "1") {
+    if (!btn || !ownedButtons.has(btn)) {
       btn = document.createElement("button");
       btn.type = "button";
       btn.setAttribute(BTN_ATTR, "1");
+      ownedButtons.add(btn);
       btn.addEventListener("click", (ev) => {
         ev.preventDefault();
         ev.stopPropagation();
@@ -431,6 +482,7 @@
       orig.setAttribute(HIDDEN_ATTR, "1");
     }
     orig.style.setProperty("display", "none", "important");
+    replacedPairs.set(orig, btn);
     hookOriginalClick(orig);
     return true;
   }
@@ -448,33 +500,36 @@
     }
   }
 
-  function reportStatus(replaced) {
-    if (lastReportedKey === currentKey && lastReportedReplaced === replaced) return;
+  function reportStatus(replaced, force) {
+    if (document.visibilityState !== "visible") return;
+    const now = Date.now();
+    if (force) {
+      if (lastReportedKey === currentKey && lastReportedReplaced === replaced && now - lastForcedStatusAt < 200) {
+        return;
+      }
+      lastForcedStatusAt = now;
+    } else if (lastReportedKey === currentKey && lastReportedReplaced === replaced) {
+      return;
+    }
     lastReportedKey = currentKey;
     lastReportedReplaced = replaced;
-    safeSend({ type: "store_button_status", replaced: Boolean(replaced) });
+    safeSend({ type: "store_button_status", replaced: Boolean(replaced), href: window.location.href });
   }
 
   function scan() {
     scanScheduled = false;
     const path = window.location.pathname || "";
+    const normPath = normalizePath(path);
     const key = parseListingKey(path);
-    if (path !== lastPath || key !== currentKey) {
-      lastPath = path;
+    if (normPath !== lastPath || key !== currentKey) {
+      lastPath = normPath;
       currentKey = key;
       lastReportedKey = null;
       lastReportedReplaced = null;
       restoreAllReplaced();
       if (key) {
         setPrehideActive(true);
-        const reqKey = key;
-        safeSend({ type: "store_page_ready" }).then((res) => {
-          if (currentKey !== reqKey) return;
-          if (res && res.state) {
-            storeState = res.state;
-            refreshExistingButtons();
-          }
-        });
+        requestStoreState(key, true);
       }
     }
 
@@ -491,23 +546,23 @@
     }
 
     const targets = isAmo ? findAmoButtons() : findCwsButtons();
-    let replacedCount = 0;
     for (const orig of targets) {
       if (orig.getAttribute(HIDDEN_ATTR) === "1") {
         const existing = orig.previousElementSibling;
-        if (existing && existing.getAttribute(BTN_ATTR) === "1") {
+        if (existing && ownedButtons.has(existing)) {
+          orig.style.setProperty("display", "none", "important");
+          replacedPairs.set(orig, existing);
           styleQuellButton(existing, orig);
           continue;
         }
       }
-      if (replaceButton(orig)) replacedCount += 1;
+      replaceButton(orig);
     }
-    const alreadyHidden = document.querySelectorAll("[" + HIDDEN_ATTR + "='1']").length;
-    const ok = replacedCount > 0 || alreadyHidden > 0;
+    const ok = hasActiveReplacement();
     if (ok) {
       setPrehideActive(false);
     }
-    reportStatus(ok);
+    reportStatus(ok, false);
   }
 
   function scheduleImmediateScan() {
@@ -519,8 +574,14 @@
   browser.runtime.onMessage.addListener((msg, sender) => {
     if (!msg || !sender || sender.id !== browser.runtime.id) return undefined;
     if (msg.type === "store_state" && msg.state && typeof msg.state === "object") {
-      storeState = msg.state;
-      refreshExistingButtons();
+      if (msg.state.key === "" || msg.state.key === currentKey) {
+        stateSeq += 1;
+        storeState = msg.state;
+        refreshExistingButtons();
+        if (currentKey && msg.state.key === currentKey && hasActiveReplacement()) {
+          reportStatus(true, true);
+        }
+      }
     } else if (msg.type === "store_rescan") {
       lastReportedKey = null;
       scheduleImmediateScan();
@@ -532,16 +593,9 @@
   const initialKey = parseListingKey(window.location.pathname || "");
   if (initialKey) {
     currentKey = initialKey;
-    lastPath = window.location.pathname || "";
+    lastPath = normalizePath(window.location.pathname || "");
     setPrehideActive(true);
-    const reqKey = initialKey;
-    safeSend({ type: "store_page_ready" }).then((res) => {
-      if (currentKey !== reqKey) return;
-      if (res && res.state) {
-        storeState = res.state;
-        refreshExistingButtons();
-      }
-    });
+    requestStoreState(initialKey, true);
   }
 
   const observer = new MutationObserver((records) => {
@@ -559,18 +613,30 @@
   observer.observe(document.documentElement || document, { childList: true, subtree: true });
 
   document.addEventListener("DOMContentLoaded", () => {
+    if (currentKey && (!storeState || storeState.key !== currentKey)) requestStoreState(currentKey, true);
     scan();
     refreshExistingButtons(false);
   }, { once: true });
   window.addEventListener("load", () => {
+    if (currentKey && (!storeState || storeState.key !== currentKey)) requestStoreState(currentKey, true);
     scan();
     refreshExistingButtons(true);
   }, { once: true });
   window.addEventListener("popstate", () => scheduleImmediateScan());
   window.addEventListener("hashchange", () => scheduleImmediateScan());
-  window.addEventListener("pageshow", () => {
+  window.addEventListener("pageshow", (ev) => {
     lastReportedKey = null;
+    if (ev && ev.persisted && currentKey) {
+      requestStoreState(currentKey, true);
+    }
     scheduleImmediateScan();
+  });
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible" && currentKey) {
+      lastReportedKey = null;
+      requestStoreState(currentKey, true);
+      scan();
+    }
   });
 
   scan();
