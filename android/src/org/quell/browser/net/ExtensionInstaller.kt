@@ -21,7 +21,8 @@ data class PreparedExtension(
     val permissions: List<String>,
     val unsupportedApis: List<String>,
     val warnings: List<String>,
-    val xpiFilePath: String
+    val xpiFilePath: String,
+    val storeKey: String? = null
 ) {
     fun discard() {
         val file = File(xpiFilePath)
@@ -92,10 +93,15 @@ object ExtensionInstaller {
                 downloadFile(file.getString("url"), AMO_ALLOWED_HOSTS, xpi)
                 val prepared = inspect(core, xpi, "amo", hash)
                 val guid = addon.getString("guid")
-                check(guid.isNotBlank() && (prepared.extId == guid || prepared.extId.endsWith("@local.quell.browser"))) {
+                check(
+                    guid.isNotBlank() &&
+                        !guid.equals("quell-shield@quell.browser", ignoreCase = true) &&
+                        !guid.endsWith("@crx.quell.browser", ignoreCase = true) &&
+                        (prepared.extId == guid || prepared.extId.endsWith("@local.quell.browser"))
+                ) {
                     "Идентификатор AMO не совпадает с манифестом"
                 }
-                prepared.copy(extId = guid)
+                prepared.copy(extId = guid, storeKey = "amo:${parsed.value.lowercase()}")
             }
             "amo_direct_xpi" -> {
                 val xpi = File(dir, "addon.xpi")
@@ -106,7 +112,7 @@ object ExtensionInstaller {
                 val url = "https://clients2.google.com/service/update2/crx?response=redirect&prodversion=131.0.6778.200&acceptformat=crx3&x=id%3D${parsed.value}%26installsource%3Dondemand%26uc"
                 val crx = File(dir, "addon.crx")
                 downloadFile(url, CHROME_ALLOWED_HOSTS, crx)
-                convert(core, crx, dir, parsed.value)
+                convert(core, crx, dir, parsed.value).copy(storeKey = "crx:${parsed.value}")
             }
             else -> throw IllegalArgumentException(parsed.value)
         }
@@ -183,7 +189,7 @@ object ExtensionInstaller {
                     connectTimeout = CONNECT_TIMEOUT_MS
                     readTimeout = READ_TIMEOUT_MS
                     instanceFollowRedirects = false
-                    setRequestProperty("User-Agent", "QuellBrowser/0.4 (Android)")
+                    setRequestProperty("User-Agent", "QuellBrowser/0.5 (Android)")
                 }
                 conn = c
                 val code = c.responseCode

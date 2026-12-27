@@ -7,6 +7,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use p256::ecdsa::{signature::Verifier as _, Signature as P256Signature, VerifyingKey as P256Key};
 use p256::pkcs8::DecodePublicKey as _;
 use rsa::pkcs1v15::{Signature as RsaSignature, VerifyingKey as RsaVerifyingKey};
+use rsa::traits::PublicKeyParts as _;
 use rsa::PublicKey as RsaPublicKey;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -745,6 +746,9 @@ fn verify_rsa_crx3_proof(
     let Ok(pub_key) = RsaPublicKey::from_public_key_der(pub_der) else {
         return false;
     };
+    if pub_key.size() * 8 < 2048 {
+        return false;
+    }
     let Ok(sig) = RsaSignature::try_from(sig_bytes) else {
         return false;
     };
@@ -1059,13 +1063,51 @@ fn parse_manifest_json(raw: &str) -> Result<Value> {
     Ok(m)
 }
 
+fn sanitize_display_string(raw: &str, max_chars: usize) -> String {
+    let mut out = String::with_capacity(raw.len().min(max_chars * 4));
+    let mut prev_space = false;
+    let mut count = 0usize;
+    for ch in raw.chars() {
+        if count >= max_chars {
+            break;
+        }
+        if matches!(
+            ch,
+            '\u{007F}'
+                | '\u{0080}'..='\u{009F}'
+                | '\u{00AD}'
+                | '\u{200B}'..='\u{200F}'
+                | '\u{2028}'..='\u{202E}'
+                | '\u{2060}'
+                | '\u{2066}'..='\u{2069}'
+                | '\u{061C}'
+                | '\u{FEFF}'
+        ) {
+            continue;
+        }
+        let mapped = if ch.is_control() || ch.is_whitespace() { ' ' } else { ch };
+        if mapped == ' ' {
+            if !prev_space && !out.is_empty() {
+                out.push(' ');
+                count += 1;
+            }
+            prev_space = true;
+        } else {
+            out.push(mapped);
+            count += 1;
+            prev_space = false;
+        }
+    }
+    out.trim().to_string()
+}
+
 fn manifest_string(manifest: &Value, key: &str) -> Option<String> {
+    let max_len = if key == "version" { 32 } else { 120 };
     manifest
         .get(key)
         .and_then(Value::as_str)
-        .map(str::trim)
+        .map(|s| sanitize_display_string(s, max_len))
         .filter(|s| !s.is_empty())
-        .map(ToString::to_string)
 }
 
 fn resolve_i18n_name<R: Read + std::io::Seek>(
@@ -1095,13 +1137,16 @@ fn resolve_i18n_name<R: Read + std::io::Seek>(
                     .and_then(Value::as_str)
                 {
                     if !val.trim().is_empty() {
-                        return val.trim().to_string();
+                        let clean = sanitize_display_string(val, 80);
+                        if !clean.is_empty() {
+                            return clean;
+                        }
                     }
                 }
             }
         }
     }
-    raw_name.to_string()
+    sanitize_display_string(raw_name, 80)
 }
 
 fn collect_permissions(manifest: &Value) -> Vec<String> {
@@ -1212,8 +1257,8 @@ mod tests {
         (crx, encode_chrome_id(crx_id))
     }
 
-    fn build_signed_crx3_rsa(zip_bytes: &[u8]) -> (Vec<u8>, String) {
-        let priv_key = RsaPrivateKey::new(&mut rand::rng(), 1024).unwrap();
+    fn build_signed_crx3_rsa(zip_bytes: &[u8], bits: usize) -> (Vec<u8>, String) {
+        let priv_key = RsaPrivateKey::new(&mut rand::rng(), bits).unwrap();
         let pub_der = priv_key.to_public_key().to_public_key_der().unwrap();
         let crx_id = &Sha256::digest(pub_der.as_bytes())[..16];
 
@@ -1337,8 +1382,13 @@ mod tests {
         assert_eq!(bg_scripts[1].as_str(), Some("bg.js"));
         assert!(out_zip.by_name(QUELL_CHROME_SHIM_NAME).is_ok());
 
-        // 2. RSA-2048 CRX3
-        let (crx_rsa, expected_rsa_id) = build_signed_crx3_rsa(&zip_bytes);
+        // 2. RSA-2048 CRX3 (and reject weak RSA-1024)
+        let (crx_rsa_weak, _) = build_signed_crx3_rsa(&zip_bytes, 1024);
+        let weak_path = dir.path().join("rsa_weak.crx");
+        fs::write(&weak_path, &crx_rsa_weak).unwrap();
+        assert!(verify_and_convert_crx(&weak_path, dir.path(), None).is_err());
+
+        let (crx_rsa, expected_rsa_id) = build_signed_crx3_rsa(&zip_bytes, 2048);
         let rsa_path = dir.path().join("rsa.crx");
         fs::write(&rsa_path, &crx_rsa).unwrap();
         let report_rsa = verify_and_convert_crx(&rsa_path, dir.path(), None).unwrap();

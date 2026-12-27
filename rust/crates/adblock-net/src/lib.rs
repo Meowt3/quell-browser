@@ -28,6 +28,8 @@ pub struct ShieldExport {
     pub cosmetic_css: String,
     pub domain_cosmetic: BTreeMap<String, String>,
     pub whitelist: Vec<String>,
+    #[serde(default)]
+    pub private_whitelist: Vec<String>,
 }
 
 /// Ultra-fast, low-RAM (< 2 MB) Adblock Plus / EasyList / EasyPrivacy / RuAdList engine.
@@ -405,6 +407,7 @@ impl AdblockEngine {
             cosmetic_css,
             domain_cosmetic,
             whitelist,
+            private_whitelist: Vec::new(),
         }
     }
 }

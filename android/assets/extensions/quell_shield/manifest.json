@@ -1,7 +1,7 @@
 {
   "manifest_version": 2,
   "name": "Quell Shield",
-  "version": "1.0.0",
+  "version": "1.0.4",
   "description": "Built-in ad, tracker, and cosmetic filter powered by Quell Rust adblock-net",
   "browser_specific_settings": {
     "gecko": {
@@ -13,6 +13,7 @@
     "webRequestBlocking",
     "<all_urls>",
     "geckoViewAddons",
+    "mozillaAddons",
     "nativeMessaging"
   ],
   "background": {
@@ -21,7 +22,21 @@
   "content_scripts": [
     {
       "matches": ["http://*/*", "https://*/*"],
+      "exclude_matches": [
+        "https://accounts.firefox.com/*",
+        "https://oauth.accounts.firefox.com/*",
+        "https://addons.mozilla.org/*"
+      ],
       "js": ["content.js"],
+      "run_at": "document_start",
+      "all_frames": false
+    },
+    {
+      "matches": [
+        "https://addons.mozilla.org/*",
+        "https://chromewebstore.google.com/*"
+      ],
+      "js": ["store_replace.js"],
       "run_at": "document_start",
       "all_frames": false
     }

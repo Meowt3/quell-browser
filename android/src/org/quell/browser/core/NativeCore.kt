@@ -33,6 +33,17 @@ data class TabRecord(
     val scrollY: Double
 )
 
+data class BrowserPreferences(
+    val engine: String,
+    val privateEngine: String,
+    val pauseHistory: Boolean,
+    val pinned: Set<String>
+)
+
+data class LibraryItem(val id: Long, val text: String, val url: String?, val updatedMs: Long)
+
+data class PageLibraryState(val bookmarked: Boolean, val readingId: Long?)
+
 data class BookmarkRecord(
     val id: Long,
     val url: String,
@@ -77,7 +88,8 @@ data class ThemeConfig(
     val wpDim: Float = 0.0f,
     val wallpaperPath: String? = null,
     val speedDialMode: String = "off",
-    val tabsView: String = "list"
+    val tabsView: String = "list",
+    val autoHideToolbar: Boolean = true
 )
 
 data class PrivacyConfig(
@@ -138,6 +150,7 @@ data class ExtensionRecord(
     val compatibility: String,
     val warnings: List<String>,
     val localPath: String?,
+    val storeKey: String? = null,
     val installedMs: Long = 0L
 )
 
@@ -362,6 +375,64 @@ class BrowserCore(dbPath: String) {
         return data.optLong("total_blocked", 0L)
     }
 
+    fun preferences(): BrowserPreferences {
+        val prefs = dispatch(JSONObject().put("cmd", "get_preferences")).getJSONObject("preferences")
+        val pinned = prefs.getJSONArray("pinned")
+        return BrowserPreferences(
+            engine = prefs.optString("engine", "duck_duck_go"),
+            privateEngine = prefs.optString("private_engine", prefs.optString("engine", "duck_duck_go")),
+            pauseHistory = prefs.optBoolean("pause_history", false),
+            pinned = List(pinned.length()) { pinned.getString(it) }.toSet()
+        )
+    }
+
+    fun setSearchEngine(engine: String, isPrivate: Boolean = false) {
+        dispatch(
+            JSONObject()
+                .put("cmd", "set_search_engine")
+                .put("engine", engine)
+                .put("is_private", isPrivate)
+        )
+    }
+
+    fun pauseHistory(paused: Boolean) {
+        dispatch(JSONObject().put("cmd", "pause_history").put("paused", paused))
+    }
+
+    fun pinExtension(id: String, pinned: Boolean) {
+        dispatch(JSONObject().put("cmd", "pin_extension").put("ext_id", id).put("pinned", pinned))
+    }
+
+    fun library(reading: Boolean, query: String): List<LibraryItem> {
+        val result = dispatch(JSONObject().put("cmd", "library").put("reading", reading).put("query", query))
+        val items = result.getJSONArray("items")
+        return List(items.length()) { index ->
+            val item = items.getJSONObject(index)
+            LibraryItem(item.getLong("id"), item.getString("text"),
+                if (item.isNull("url")) null else item.getString("url"), item.getLong("updated_ms"))
+        }
+    }
+
+    fun saveNote(id: Long?, text: String) {
+        dispatch(JSONObject().put("cmd", "save_note").put("id", id ?: JSONObject.NULL).put("text", text))
+    }
+
+    fun saveReading() {
+        dispatch(JSONObject().put("cmd", "save_reading"))
+    }
+
+    fun removeLibrary(id: Long) {
+        dispatch(JSONObject().put("cmd", "remove_library").put("id", id))
+    }
+
+    fun pageState(url: String): PageLibraryState {
+        val state = dispatch(JSONObject().put("cmd", "get_page_state").put("url", url)).getJSONObject("state")
+        return PageLibraryState(
+            bookmarked = state.optBoolean("bookmarked", false),
+            readingId = if (state.isNull("reading_id")) null else state.optLong("reading_id")
+        )
+    }
+
     fun toggleBookmark(url: String, title: String): Boolean {
         val data = dispatch(
             JSONObject()
@@ -428,6 +499,7 @@ class BrowserCore(dbPath: String) {
             .put("wp_dim", cfg.wpDim.toDouble())
             .put("speed_dial_mode", cfg.speedDialMode)
             .put("tabs_view", cfg.tabsView)
+            .put("auto_hide_toolbar", cfg.autoHideToolbar)
         if (cfg.wallpaperPath != null) body.put("wallpaper_path", cfg.wallpaperPath) else body.put("wallpaper_path", JSONObject.NULL)
         val data = dispatch(JSONObject().put("cmd", "update_theme").put("config", body))
         return parseTheme(data.getJSONObject("config"))
@@ -572,6 +644,7 @@ class BrowserCore(dbPath: String) {
             .put("compatibility", record.compatibility)
             .put("warnings", warns)
             .put("local_path", record.localPath ?: JSONObject.NULL)
+            .put("store_key", record.storeKey ?: JSONObject.NULL)
             .put("installed_ms", record.installedMs)
         return parseExtensionsResponse(dispatch(JSONObject().put("cmd", "upsert_extension").put("record", recObj)))
     }
@@ -609,6 +682,7 @@ class BrowserCore(dbPath: String) {
                         compatibility = o.optString("compatibility", "full"),
                         warnings = parseStringList(o.optJSONArray("warnings")),
                         localPath = if (o.isNull("local_path")) null else o.optString("local_path"),
+                        storeKey = if (o.isNull("store_key")) null else o.optString("store_key"),
                         installedMs = o.optLong("installed_ms", 0L)
                     )
                 )
@@ -644,7 +718,8 @@ class BrowserCore(dbPath: String) {
         wpDim = o.optDouble("wp_dim", 0.0).toFloat(),
         wallpaperPath = if (o.isNull("wallpaper_path")) null else o.optString("wallpaper_path"),
         speedDialMode = o.optString("speed_dial_mode", "off"),
-        tabsView = o.optString("tabs_view", "list")
+        tabsView = o.optString("tabs_view", "list"),
+        autoHideToolbar = o.optBoolean("auto_hide_toolbar", true)
     )
 
     private fun parsePrivacy(o: JSONObject): PrivacyConfig = PrivacyConfig(

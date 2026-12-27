@@ -44,6 +44,8 @@ if command -v llvm-strip >/dev/null 2>&1; then
 fi
 ls -lh "$OUT_SO"
 
+python3 "$ANDROID_DIR/prepare_fido.py"
+
 echo "=== [3/7] Merge GeckoView + AndroidX manifest components ==="
 MERGED_MANIFEST="$BUILD_DIR/AndroidManifest.merged.xml"
 python3 - "$ANDROID_DIR/AndroidManifest.xml" "$DEPS_DIR/extracted" "$MERGED_MANIFEST" "$APP_ID" <<'PY'
@@ -117,6 +119,8 @@ for lib_name in sorted(os.listdir(extracted_dir)):
             if name not in existing_receivers:
                 existing_receivers.add(name)
                 base_app.append(child)
+        elif child.tag == "activity" and name == "com.google.android.gms.common.api.GoogleApiActivity":
+            base_app.append(child)
         elif child.tag in ("meta-data", "uses-library"):
             base_app.append(child)
 
@@ -360,5 +364,6 @@ apksigner sign \
   "$ALIGNED_APK"
 
 apksigner verify --verbose "$FINAL_APK"
+python3 "$ANDROID_DIR/tests/check_webauthn.py" "$FINAL_APK"
 ls -lh "$FINAL_APK"
 echo "=== BUILD COMPLETE: $FINAL_APK ==="

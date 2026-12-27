@@ -30,19 +30,11 @@
         android:alpha="0.34">
 
         <ImageView
-            android:layout_width="70dp"
-            android:layout_height="70dp"
-            android:src="@drawable/ic_quell_mark"
-            android:contentDescription="@string/app_name" />
-
-        <TextView
-            android:layout_width="wrap_content"
+            android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_marginTop="12dp"
-            android:letterSpacing="0.26"
-            android:text="@string/wordmark"
-            android:textColor="@color/quell_accent"
-            android:textSize="13sp" />
+            android:adjustViewBounds="true"
+            android:src="@drawable/ic_plume"
+            android:contentDescription="@null" />
     </LinearLayout>
 
     <LinearLayout
@@ -97,17 +89,35 @@
                 android:textSize="12sp"
                 android:visibility="gone" />
 
-            <ImageView
-                android:layout_width="18dp"
-                android:layout_height="18dp"
-                android:src="@drawable/ic_globe"
-                android:contentDescription="@null" />
+            <LinearLayout
+                android:id="@+id/btnEnginePicker"
+                android:layout_width="wrap_content"
+                android:layout_height="match_parent"
+                android:gravity="center_vertical"
+                android:orientation="horizontal"
+                android:paddingEnd="4dp"
+                android:contentDescription="Поисковая система">
+
+                <ImageView
+                    android:layout_width="25dp"
+                    android:layout_height="25dp"
+                    android:src="@drawable/ic_quell_mark"
+                    android:contentDescription="@null" />
+
+                <ImageView
+                    android:id="@+id/engineChevron"
+                    android:layout_width="13dp"
+                    android:layout_height="13dp"
+                    android:layout_marginStart="2dp"
+                    android:src="@drawable/ic_chevron_down"
+                    android:contentDescription="@null" />
+            </LinearLayout>
 
             <TextView
                 android:id="@+id/urlDisplay"
                 android:layout_width="0dp"
                 android:layout_height="wrap_content"
-                android:layout_marginStart="12dp"
+                android:layout_marginStart="8dp"
                 android:layout_weight="1"
                 android:ellipsize="end"
                 android:maxLines="1"
@@ -250,9 +260,9 @@
             android:paddingEnd="12dp">
 
             <ImageView
-                android:layout_width="18dp"
-                android:layout_height="18dp"
-                android:src="@drawable/ic_globe"
+                android:layout_width="25dp"
+                android:layout_height="25dp"
+                android:src="@drawable/ic_quell_mark"
                 android:contentDescription="@null" />
 
             <EditText

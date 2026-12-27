@@ -5,6 +5,7 @@ let domains = new Set();
 let thirdPartyDomains = new Set();
 let allowDomains = new Set();
 let whitelist = new Set();
+let privateWhitelist = new Set();
 let urlPatterns = [];
 let hostPathRules = [];
 let cosmeticCss = "";
@@ -17,6 +18,52 @@ let flushTimer = null;
 let nativePort = null;
 let reconnectTimer = null;
 let reconnectDelayMs = 500;
+let lastStoreState = null;
+const storeTabs = new Map();
+
+function isAllowedStoreSender(sender) {
+  if (!sender || sender.id !== browser.runtime.id || sender.frameId !== 0) return false;
+  try {
+    const u = new URL(sender.url || "");
+    if (u.protocol !== "https:" || u.port) return false;
+    const h = u.hostname.toLowerCase();
+    return h === "addons.mozilla.org" || h === "chromewebstore.google.com";
+  } catch (_) {
+    return false;
+  }
+}
+
+function broadcastStoreState(state) {
+  if (!browser.tabs || !browser.tabs.sendMessage || storeTabs.size === 0) return;
+  for (const [tabId, incognito] of storeTabs) {
+    if (incognito !== Boolean(state.isPrivate)) continue;
+    browser.tabs.sendMessage(tabId, { type: "store_state", state }).catch(() => {
+      storeTabs.delete(tabId);
+    });
+  }
+}
+
+if (browser.tabs && browser.tabs.onRemoved) {
+  browser.tabs.onRemoved.addListener((tabId) => {
+    storeTabs.delete(tabId);
+  });
+}
+
+if (browser.tabs && browser.tabs.onUpdated) {
+  browser.tabs.onUpdated.addListener((tabId, changeInfo) => {
+    if (changeInfo && changeInfo.status === "loading" && changeInfo.url) {
+      try {
+        const u = new URL(changeInfo.url);
+        const h = u.hostname.toLowerCase();
+        if (u.protocol !== "https:" || (h !== "addons.mozilla.org" && h !== "chromewebstore.google.com")) {
+          storeTabs.delete(tabId);
+        }
+      } catch (_) {
+        storeTabs.delete(tabId);
+      }
+    }
+  });
+}
 
 function sendDebug(msg) {
   if (!nativePort) return;
@@ -81,6 +128,7 @@ function applyConfig(cfg) {
     thirdPartyDomains = new Set(Array.isArray(cfg.third_party_domains) ? cfg.third_party_domains : []);
     allowDomains = new Set(Array.isArray(cfg.allow_domains) ? cfg.allow_domains : []);
     whitelist = new Set(Array.isArray(cfg.whitelist) ? cfg.whitelist.map(normalizeHost) : []);
+    privateWhitelist = new Set(Array.isArray(cfg.private_whitelist) ? cfg.private_whitelist.map(normalizeHost) : []);
     urlPatterns = Array.isArray(cfg.url_patterns) ? cfg.url_patterns : [];
     hostPathRules = [];
     if (Array.isArray(cfg.host_path_rules)) {
@@ -154,14 +202,19 @@ function shouldBlockRequest(details) {
 
   const pageUrl = details.documentUrl || details.originUrl || details.initiator || "";
   const pageHost = extractHost(pageUrl).replace(/\.+$/, "");
-  if (pageHost && hostMatchesSet(normalizeHost(pageHost), whitelist)) {
+  const normPageHost = normalizeHost(pageHost);
+  if (normPageHost === "accounts.firefox.com" || normPageHost === "oauth.accounts.firefox.com") {
+    return false;
+  }
+  const isIncognito = details.incognito === true;
+  if (normPageHost && hostMatchesSet(normPageHost, isIncognito ? privateWhitelist : whitelist)) {
     return false;
   }
   // Check top-level ancestor for subresources inside third-party iframes on whitelisted pages
   if (Array.isArray(details.frameAncestors) && details.frameAncestors.length > 0) {
     const topFrame = details.frameAncestors[details.frameAncestors.length - 1];
-    const topHost = extractHost(topFrame && topFrame.url ? topFrame.url : "").replace(/\.+$/, "");
-    if (topHost && hostMatchesSet(normalizeHost(topHost), whitelist)) {
+    const topHost = normalizeHost(extractHost(topFrame && topFrame.url ? topFrame.url : "").replace(/\.+$/, ""));
+    if (topHost && hostMatchesSet(topHost, isIncognito ? privateWhitelist : whitelist)) {
       return false;
     }
   }
@@ -197,7 +250,7 @@ browser.webRequest.onBeforeRequest.addListener(
     try {
       if (shouldBlockRequest(details)) {
         // Never persist private-browsing block counts to disk
-        if (!details.incognito) {
+        if (details.incognito === false) {
           reportBlocked();
         }
         return { cancel: true };
@@ -228,9 +281,9 @@ function waitForConfig() {
   });
 }
 
-function buildCosmeticResponse(rawHost) {
+function buildCosmeticResponse(rawHost, isIncognito) {
   const host = normalizeHost(rawHost || "");
-  if (!enabled || (host && hostMatchesSet(host, whitelist))) {
+  if (!enabled || (host && hostMatchesSet(host, isIncognito ? privateWhitelist : whitelist))) {
     return { css: "" };
   }
   let css = cosmeticCss;
@@ -251,10 +304,39 @@ browser.runtime.onMessage.addListener((msg, sender) => {
     sendDebug(`cs: ${msg.msg}`);
     return undefined;
   }
+  if (msg.type === "store_page_ready" || msg.type === "store_button_status" || msg.type === "store_install_click") {
+    if (!isAllowedStoreSender(sender)) {
+      sendDebug(`store reject type=${msg.type} frame=${sender.frameId}`);
+      return undefined;
+    }
+    const isIncog = Boolean(sender.tab && sender.tab.incognito);
+    if (sender.tab && typeof sender.tab.id === "number") {
+      storeTabs.set(sender.tab.id, isIncog);
+    }
+    if (nativePort) {
+      try {
+        if (msg.type === "store_page_ready") {
+          nativePort.postMessage({ type: "store_page_ready", url: sender.url || "" });
+        } else if (msg.type === "store_button_status") {
+          nativePort.postMessage({ type: "store_button_status", replaced: Boolean(msg.replaced), isPrivate: isIncog, url: sender.url || "" });
+        } else if (msg.type === "store_install_click") {
+          if (msg.action === "install" || msg.action === "remove") {
+            nativePort.postMessage({ type: "store_install_click", action: msg.action,
+              isPrivate: isIncog, url: sender.url || "" });
+          }
+        }
+      } catch (_) {}
+    }
+    if (msg.type === "store_page_ready") {
+      return Promise.resolve({ state: isIncog ? null : lastStoreState });
+    }
+    return undefined;
+  }
   if (msg.type === "get_cosmetic") {
     const senderHost = extractHost(sender.url || "") || msg.host || "";
+    const senderIncog = Boolean(sender.tab && sender.tab.incognito);
     return waitForConfig().then(() => {
-      const resp = buildCosmeticResponse(senderHost);
+      const resp = buildCosmeticResponse(senderHost, senderIncog);
       if (!resp.css) return resp;
       // Inject as user stylesheet from background so strict page CSP `style-src` cannot block it
       if (sender.tab && typeof sender.tab.id === "number" && browser.tabs && browser.tabs.insertCSS) {
@@ -295,6 +377,9 @@ function connectToApp() {
       if (msg && msg.type === "config") {
         reconnectDelayMs = 500;
         applyConfig(msg.config);
+      } else if (msg && msg.type === "store_state" && msg.state && typeof msg.state === "object") {
+        lastStoreState = msg.state.isPrivate ? null : msg.state;
+        broadcastStoreState(msg.state);
       }
     });
     port.onDisconnect.addListener(() => {

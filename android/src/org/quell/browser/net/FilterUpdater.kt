@@ -30,6 +30,9 @@ object FilterUpdater {
         if (parsed.userInfo != null) {
             throw IllegalStateException("refused URL with userinfo")
         }
+        if (parsed.port != -1 && parsed.port != 443) {
+            throw IllegalStateException("refused non-443 port")
+        }
         val host = parsed.host.lowercase()
         if (host !in ALLOWED_HOSTS) {
             throw IllegalStateException("refused redirect host: $host")

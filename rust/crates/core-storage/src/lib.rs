@@ -4,6 +4,20 @@ use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LibraryItem {
+    pub id: i64,
+    pub text: String,
+    pub url: Option<String>,
+    pub updated_ms: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PageLibraryState {
+    pub bookmarked: bool,
+    pub reading_id: Option<i64>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct TabRecord {
     pub id: i64,
@@ -75,7 +89,13 @@ pub struct ExtensionRecord {
     pub compatibility: String,
     pub warnings: Vec<String>,
     pub local_path: Option<String>,
+    #[serde(default)]
+    pub store_key: Option<String>,
     pub installed_ms: i64,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -96,6 +116,9 @@ pub struct ThemeConfig {
     pub speed_dial_mode: String,
     /// "grid" | "list"
     pub tabs_view: String,
+    /// Hide address bar while scrolling down on web pages
+    #[serde(default = "default_true")]
+    pub auto_hide_toolbar: bool,
 }
 
 impl Default for ThemeConfig {
@@ -109,6 +132,7 @@ impl Default for ThemeConfig {
             wallpaper_path: None,
             speed_dial_mode: "off".to_string(),
             tabs_view: "grid".to_string(),
+            auto_hide_toolbar: true,
         }
     }
 }
@@ -202,6 +226,14 @@ impl Storage {
                 installed_ms INTEGER NOT NULL
             );
 
+            CREATE TABLE IF NOT EXISTS library_items (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                text TEXT NOT NULL,
+                url TEXT UNIQUE,
+                updated_ms INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS library_recency ON library_items(updated_ms DESC);
+
             CREATE TABLE IF NOT EXISTS kv_settings (
                 key TEXT PRIMARY KEY,
                 value_json TEXT NOT NULL
@@ -211,6 +243,15 @@ impl Storage {
             DELETE FROM history WHERE url LIKE 'moz-extension:%';
             ",
         )?;
+        let has_store_key: bool = self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('extensions') WHERE name = 'store_key')",
+            [],
+            |row| row.get(0),
+        )?;
+        if !has_store_key {
+            self.conn
+                .execute("ALTER TABLE extensions ADD COLUMN store_key TEXT", [])?;
+        }
         Ok(())
     }
 
@@ -307,7 +348,12 @@ impl Storage {
         Ok(())
     }
 
-    pub fn save_tab_state(&self, id: i64, session_state: Option<&str>, scroll_y: f64) -> Result<()> {
+    pub fn save_tab_state(
+        &self,
+        id: i64,
+        session_state: Option<&str>,
+        scroll_y: f64,
+    ) -> Result<()> {
         self.conn.execute(
             "UPDATE tabs SET session_state = ?2, scroll_y = ?3 WHERE id = ?1",
             params![id, session_state, scroll_y],
@@ -335,8 +381,12 @@ impl Storage {
 
     pub fn record_history(&self, url: &str, title: &str) -> Result<()> {
         // Title callbacks also record navigation. Never index internal extension origins.
-        if !url.get(..8).is_some_and(|p| p.eq_ignore_ascii_case("https://"))
-            && !url.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("http://"))
+        if !url
+            .get(..8)
+            .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+            && !url
+                .get(..7)
+                .is_some_and(|p| p.eq_ignore_ascii_case("http://"))
         {
             return Ok(());
         }
@@ -349,6 +399,17 @@ impl Storage {
                visit_count = history.visit_count + 1,
                last_visit_ms = excluded.last_visit_ms",
             params![url, title, ts],
+        )?;
+        Ok(())
+    }
+
+    pub fn update_history_title(&self, url: &str, title: &str) -> Result<()> {
+        if title.is_empty() {
+            return Ok(());
+        }
+        self.conn.execute(
+            "UPDATE history SET title = ?2 WHERE url = ?1",
+            params![url, title],
         )?;
         Ok(())
     }
@@ -481,7 +542,113 @@ impl Storage {
         self.set_setting("privacy_config", &serde_json::to_string(cfg)?)
     }
 
+    // A null URL denotes a note. Saved pages are unique by their original URL.
+    pub fn save_note(&self, id: Option<i64>, text: &str) -> Result<()> {
+        let text = text.trim();
+        anyhow::ensure!(!text.is_empty() && text.chars().count() <= 16_000, "Invalid note length");
+        if let Some(id) = id {
+            let changed = self.conn.execute(
+                "UPDATE library_items SET text=?1, updated_ms=?2 WHERE id=?3 AND url IS NULL",
+                params![text, now_ms(), id],
+            )?;
+            anyhow::ensure!(changed == 1, "Note no longer exists");
+        } else {
+            self.conn.execute(
+                "INSERT INTO library_items (text,updated_ms) VALUES (?1,?2)",
+                params![text, now_ms()],
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn save_reading(&self, title: &str, url: &str) -> Result<()> {
+        let lower = url.to_ascii_lowercase();
+        let valid_scheme = lower.starts_with("https://") || lower.starts_with("http://");
+        let after_scheme = url.split_once("://").map(|(_, rest)| rest).unwrap_or("");
+        let authority = after_scheme.split(['/', '?', '#']).next().unwrap_or("");
+        anyhow::ensure!(
+            valid_scheme
+                && url.len() <= 8192
+                && !authority.is_empty()
+                && !url.chars().any(|c| c.is_control() || c.is_whitespace()),
+            "Invalid reading URL"
+        );
+        let text: String = title.trim().chars().take(512).collect();
+        self.conn.execute(
+            "INSERT INTO library_items (text,url,updated_ms) VALUES (?1,?2,?3)
+             ON CONFLICT(url) DO UPDATE SET text=excluded.text,updated_ms=excluded.updated_ms",
+            params![text, url, now_ms()],
+        )?;
+        Ok(())
+    }
+
+    pub fn remove_library(&self, id: i64) -> Result<()> {
+        self.conn.execute("DELETE FROM library_items WHERE id=?1", [id])?;
+        Ok(())
+    }
+
+    pub fn page_library_state(&self, url: &str) -> Result<PageLibraryState> {
+        let bookmarked: bool = self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM bookmarks WHERE url = ?1)",
+            params![url],
+            |r| r.get(0),
+        )?;
+        let reading_id: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT id FROM library_items WHERE url = ?1",
+                params![url],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(PageLibraryState {
+            bookmarked,
+            reading_id,
+        })
+    }
+
+    pub fn library(&self, reading: bool, query: &str) -> Result<Vec<LibraryItem>> {
+        let trimmed = query.trim().to_lowercase();
+        let mut result = Vec::new();
+        if trimmed.is_empty() {
+            let mut stmt = self.conn.prepare(
+                "SELECT id, text, url, updated_ms FROM library_items
+                 WHERE (url IS NOT NULL)=?1 ORDER BY updated_ms DESC, id DESC LIMIT 100",
+            )?;
+            let rows = stmt.query_map([reading], |r| Ok(LibraryItem {
+                id: r.get(0)?, text: r.get(1)?, url: r.get(2)?, updated_ms: r.get(3)?,
+            }))?;
+            for row in rows {
+                result.push(row?);
+            }
+        } else {
+            let escaped = trimmed
+                .replace('\\', "\\\\")
+                .replace('%', "\\%")
+                .replace('_', "\\_");
+            let pattern = format!("%{escaped}%");
+            let mut stmt = self.conn.prepare(
+                "SELECT id, text, url, updated_ms FROM library_items
+                 WHERE (url IS NOT NULL)=?1
+                   AND (LOWER(text) LIKE ?2 ESCAPE '\\' OR LOWER(COALESCE(url, '')) LIKE ?2 ESCAPE '\\')
+                 ORDER BY updated_ms DESC, id DESC LIMIT 100",
+            )?;
+            let rows = stmt.query_map(params![reading, pattern], |r| Ok(LibraryItem {
+                id: r.get(0)?, text: r.get(1)?, url: r.get(2)?, updated_ms: r.get(3)?,
+            }))?;
+            for row in rows {
+                result.push(row?);
+            }
+        }
+        Ok(result)
+    }
+
     pub fn toggle_bookmark(&self, url: &str, title: &str) -> Result<bool> {
+        let lower = url.to_ascii_lowercase();
+        anyhow::ensure!(
+            url.len() <= 8192 && (lower.starts_with("https://") || lower.starts_with("http://")),
+            "Invalid bookmark URL"
+        );
         let exists: Option<i64> = self
             .conn
             .query_row(
@@ -534,8 +701,8 @@ impl Storage {
         self.conn.execute(
             "INSERT INTO extensions (
                 ext_id, name, version, source, enabled, converted_from_crx,
-                compatibility, warnings_json, local_path, installed_ms
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                compatibility, warnings_json, local_path, installed_ms, store_key
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
              ON CONFLICT(ext_id) DO UPDATE SET
                 name = excluded.name,
                 version = excluded.version,
@@ -544,6 +711,7 @@ impl Storage {
                 converted_from_crx = excluded.converted_from_crx,
                 compatibility = excluded.compatibility,
                 warnings_json = excluded.warnings_json,
+                store_key = COALESCE(excluded.store_key, extensions.store_key),
                 local_path = COALESCE(excluded.local_path, extensions.local_path)",
             params![
                 rec.ext_id,
@@ -556,6 +724,7 @@ impl Storage {
                 warnings_json,
                 rec.local_path,
                 ts,
+                rec.store_key,
             ],
         )?;
         Ok(())
@@ -564,7 +733,7 @@ impl Storage {
     pub fn list_extensions(&self) -> Result<Vec<ExtensionRecord>> {
         let mut stmt = self.conn.prepare(
             "SELECT ext_id, name, version, source, enabled, converted_from_crx,
-                    compatibility, warnings_json, local_path, installed_ms
+                    compatibility, warnings_json, local_path, installed_ms, store_key
              FROM extensions ORDER BY installed_ms DESC LIMIT 200",
         )?;
         let rows = stmt.query_map([], |r| {
@@ -581,6 +750,7 @@ impl Storage {
                 warnings,
                 local_path: r.get(8)?,
                 installed_ms: r.get(9)?,
+                store_key: r.get(10)?,
             })
         })?;
         let mut out = Vec::new();
@@ -742,7 +912,10 @@ mod tests {
     #[test]
     fn cyrillic_case_insensitive_and_like_escape_history_search() -> Result<()> {
         let db = Storage::open_in_memory()?;
-        db.record_history("https://ru.wikipedia.org/wiki/Rust", "Википедия 🚀 Язык Rust")?;
+        db.record_history(
+            "https://ru.wikipedia.org/wiki/Rust",
+            "Википедия 🚀 Язык Rust",
+        )?;
         db.record_history("https://example.org/100%25", "100% discount")?;
 
         let ru = db.list_history("вики", 10)?;
@@ -805,6 +978,7 @@ mod tests {
             compatibility: "partial".to_string(),
             warnings: vec!["chrome.offscreen".to_string()],
             local_path: Some("/tmp/dr.xpi".to_string()),
+            store_key: Some("crx:eimadpbcbfnmbkopoojfekhnkhdbieeh".to_string()),
             installed_ms: 0,
         };
         db.upsert_extension(&rec)?;
@@ -812,6 +986,7 @@ mod tests {
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].name, "Dark Reader");
         assert!(listed[0].converted_from_crx);
+        assert_eq!(listed[0].store_key, rec.store_key);
         assert_eq!(db.count_enabled_extensions()?, 1);
 
         db.set_extension_enabled(&rec.ext_id, false)?;
@@ -823,6 +998,36 @@ mod tests {
         db.remove_extension(&rec.ext_id)?;
         assert!(db.list_extensions()?.is_empty());
         assert_eq!(db.count_enabled_extensions()?, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn page_library_state_tracks_bookmark_and_reading_list() -> Result<()> {
+        let db = Storage::open_in_memory()?;
+        let url = "https://example.org/article";
+        assert_eq!(
+            db.page_library_state(url)?,
+            PageLibraryState {
+                bookmarked: false,
+                reading_id: None,
+            }
+        );
+
+        assert!(db.toggle_bookmark(url, "Article")?);
+        db.save_reading("Article", url)?;
+        let saved = db.page_library_state(url)?;
+        assert!(saved.bookmarked);
+        let reading_id = saved.reading_id.expect("reading_id should be present");
+
+        db.remove_library(reading_id)?;
+        assert!(!db.toggle_bookmark(url, "Article")?);
+        assert_eq!(
+            db.page_library_state(url)?,
+            PageLibraryState {
+                bookmarked: false,
+                reading_id: None,
+            }
+        );
         Ok(())
     }
 }

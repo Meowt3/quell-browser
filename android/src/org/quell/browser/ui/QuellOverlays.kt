@@ -4,14 +4,16 @@ import android.app.AlertDialog
 import android.content.Context
 import android.graphics.Color
 import android.graphics.drawable.GradientDrawable
-import android.os.Build
+import org.quell.browser.R
+import org.quell.browser.net.StorePage
 import android.text.InputType
 import android.text.TextUtils
 import android.util.TypedValue
 import android.view.Gravity
-import android.view.KeyEvent
 import android.view.View
 import android.view.inputmethod.EditorInfo
+import android.widget.ImageView
+import org.quell.browser.core.LibraryItem
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.LinearLayout
@@ -25,7 +27,7 @@ import org.quell.browser.core.ThemeConfig
 import org.quell.browser.gecko.UserExtensionInfo
 
 /**
- * 5-section Panel Overlay (Закладки / История / Расширения / Перевод / Загрузки)
+ * Library, extension manager, translation
  * and Shield, Privacy & RAM Preset Sheet — strictly driven by Rust SQLite core & ThemePalette.
  */
 class QuellOverlays(
@@ -61,28 +63,55 @@ class QuellOverlays(
         fun onUninstallExtension(extId: String) {}
         fun onTriggerExtensionAction(extId: String) {}
         fun onOpenExtensionOptions(extId: String) {}
+        fun onSetExtensionPrivateAllowed(extId: String, allowed: Boolean) {}
+        fun onSetExtensionOptionalAccess(
+            extId: String,
+            permissions: Array<String>,
+            origins: Array<String>,
+            grant: Boolean
+        ) {}
+        fun onListSitePermissions(
+            onResult: (List<org.mozilla.geckoview.GeckoSession.PermissionDelegate.ContentPermission>) -> Unit
+        ) {
+            onResult(emptyList())
+        }
+        fun onResetSitePermission(
+            perm: org.mozilla.geckoview.GeckoSession.PermissionDelegate.ContentPermission,
+            onDone: (Boolean) -> Unit
+        ) {
+            onDone(false)
+        }
     }
 
-    enum class PanelTab { BOOKMARKS, HISTORY, EXTENSIONS, TRANSLATE, DOWNLOADS }
+    enum class PanelTab { BOOKMARKS, HISTORY, NOTES, READING, EXTENSIONS, TRANSLATE, DOWNLOADS }
 
     private var panelOverlay: FrameLayout? = null
     private var panelCol: LinearLayout? = null
+    private var panelBack: ImageView? = null
     private var panelTitle: TextView? = null
     private var panelClose: TextView? = null
     private var panelSwitcher: LinearLayout? = null
     private var panelList: LinearLayout? = null
-    private val panelTabBtns = HashMap<PanelTab, TextView>()
+    private val panelTabBtns = HashMap<PanelTab, ImageView>()
+    private var expanded = false
+    private var notesReversed = false
+    private var panelSort: ImageView? = null
     private var btnClearAction: TextView? = null
     private var currentPanelTab: PanelTab = PanelTab.BOOKMARKS
+    private var panelOnBack: (() -> Unit)? = null
 
     private var shieldOverlay: FrameLayout? = null
     private var shieldCol: LinearLayout? = null
+    private var shieldBack: ImageView? = null
     private var shieldTitle: TextView? = null
     private var shieldClose: TextView? = null
     private var shieldBody: LinearLayout? = null
+    private var shieldOnBack: (() -> Unit)? = null
     private var updatingFilters: Boolean = false
     private var extBusyStatus: String? = null
-    private var extInputDraft: String = ""
+    private var panelAdd: TextView? = null
+    private var filter: EditText? = null
+    private var panelScroll: ScrollView? = null
 
     private var topInset: Int = 0
     private var bottomInset: Int = 0
@@ -94,7 +123,7 @@ class QuellOverlays(
         bottomInset = navBottom
         leftInset = insetLeft
         rightInset = insetRight
-        panelCol?.setPadding(leftInset + dp(16), topInset + dp(16), rightInset + dp(16), bottomInset + dp(16))
+        layoutPanel()
         shieldCol?.setPadding(leftInset + dp(16), topInset + dp(16), rightInset + dp(16), bottomInset + dp(16))
     }
 
@@ -102,9 +131,35 @@ class QuellOverlays(
         panelOverlay?.visibility == View.VISIBLE || shieldOverlay?.visibility == View.VISIBLE
 
     fun closeAll() {
+        panelOnBack = null
+        shieldOnBack = null
         panelOverlay?.visibility = View.GONE
         shieldOverlay?.visibility = View.GONE
+        filter?.clearFocus()
+        filter?.text?.clear()
         callbacks.onVisibilityChanged(false)
+    }
+
+    fun navigateBack(): Boolean {
+        if (panelOverlay?.visibility == View.VISIBLE) {
+            val back = panelOnBack
+            panelOnBack = null
+            panelOverlay?.visibility = View.GONE
+            filter?.clearFocus()
+            filter?.text?.clear()
+            callbacks.onVisibilityChanged(isAnyVisible())
+            back?.invoke()
+            return true
+        }
+        if (shieldOverlay?.visibility == View.VISIBLE) {
+            val back = shieldOnBack
+            shieldOnBack = null
+            shieldOverlay?.visibility = View.GONE
+            callbacks.onVisibilityChanged(isAnyVisible())
+            back?.invoke()
+            return true
+        }
+        return false
     }
 
     fun refreshThemeIfVisible() {
@@ -112,9 +167,8 @@ class QuellOverlays(
         if (shieldOverlay?.visibility == View.VISIBLE) refreshShieldSheet()
     }
 
-    fun setExtensionBusy(status: String?, clearDraft: Boolean = false) {
+    fun setExtensionBusy(status: String?) {
         extBusyStatus = status
-        if (clearDraft) extInputDraft = ""
         if (panelOverlay?.visibility == View.VISIBLE && currentPanelTab == PanelTab.EXTENSIONS) {
             refreshPanel()
         }
@@ -128,13 +182,30 @@ class QuellOverlays(
 
     // --- 5-Section Panel ---
 
-    fun openPanel(tab: PanelTab = PanelTab.BOOKMARKS) {
+    fun openPanel(tab: PanelTab = PanelTab.BOOKMARKS, onBack: (() -> Unit)? = null) {
+        shieldOnBack = null
         shieldOverlay?.visibility = View.GONE
         if (panelOverlay == null) buildPanelOverlay()
+        panelOnBack = onBack
+        expanded = false
         currentPanelTab = tab
+        filter?.text?.clear()
+        panelScroll?.scrollTo(0, 0)
         refreshPanel()
         panelOverlay?.visibility = View.VISIBLE
         callbacks.onVisibilityChanged(true)
+    }
+
+    private fun layoutPanel() {
+        val col = panelCol ?: return
+        val full = currentPanelTab == PanelTab.EXTENSIONS
+        val edge = if (full) 0 else dp(10)
+        val available = rootContainer.height - topInset - bottomInset
+        val gap = if (expanded || full || available < dp(580)) 0 else available / 4
+        col.layoutParams = FrameLayout.LayoutParams(-1, -1, Gravity.BOTTOM).apply {
+            setMargins(leftInset + edge, topInset + gap, rightInset + edge, bottomInset + edge)
+        }
+        col.setPadding(dp(14), dp(10), dp(14), dp(12))
     }
 
     private fun buildPanelOverlay() {
@@ -164,10 +235,34 @@ class QuellOverlays(
             ).apply { bottomMargin = dp(12) }
         }
 
+        val backBtn = ImageView(context).apply {
+            setImageResource(R.drawable.ic_chevron_left)
+            contentDescription = "Назад в настройки"
+            scaleType = ImageView.ScaleType.CENTER_INSIDE
+            setPadding(dp(10), dp(10), dp(10), dp(10))
+            layoutParams = LinearLayout.LayoutParams(dp(44), dp(44))
+            visibility = View.GONE
+            setOnClickListener { navigateBack() }
+        }
+
         val title = TextView(context).apply {
             text = "Панель"
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 19f)
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+
+        val sortBtn = ImageView(context).apply {
+            setImageResource(R.drawable.ic_sort)
+            contentDescription = "Порядок заметок"
+            scaleType = ImageView.ScaleType.CENTER_INSIDE
+            setPadding(dp(10), dp(10), dp(10), dp(10))
+            layoutParams = LinearLayout.LayoutParams(dp(44), dp(44))
+            visibility = View.GONE
+            setOnClickListener {
+                notesReversed = !notesReversed
+                refreshPanel()
+                message(if (notesReversed) "Сначала старые" else "Сначала новые")
+            }
         }
 
         val clearBtn = TextView(context).apply {
@@ -185,13 +280,40 @@ class QuellOverlays(
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 24f)
             gravity = Gravity.CENTER
             layoutParams = LinearLayout.LayoutParams(dp(44), dp(44))
-            setOnClickListener {
-                overlay.visibility = View.GONE
-                callbacks.onVisibilityChanged(isAnyVisible())
-            }
+            setOnClickListener { closeAll() }
         }
 
+        overlay.setOnClickListener { closeAll() }
+        col.isClickable = true
+        title.setOnClickListener {
+            if (currentPanelTab != PanelTab.EXTENSIONS) {
+                expanded = !expanded
+                layoutPanel()
+            }
+        }
+        header.addView(backBtn)
         header.addView(title)
+        panelAdd = TextView(context).apply {
+            text = "＋"
+            contentDescription = "Добавить расширение"
+            gravity = Gravity.CENTER
+            textSize = 24f
+            setOnClickListener {
+                when (currentPanelTab) {
+                    PanelTab.EXTENSIONS -> addSources()
+                    PanelTab.NOTES -> editNote(null)
+                    PanelTab.READING -> {
+                        val url = callbacks.currentUrl()
+                        val existingId = if (url != null && canSavePage()) core.pageState(url).readingId else null
+                        if (existingId != null) removeCurrentPageFromReading(existingId)
+                        else saveCurrentPage()
+                    }
+                    else -> Unit
+                }
+            }
+        }
+        header.addView(sortBtn)
+        header.addView(panelAdd, dp(44), dp(44))
         header.addView(clearBtn)
         header.addView(closeBtn)
         col.addView(header)
@@ -202,33 +324,54 @@ class QuellOverlays(
             setPadding(dp(3), dp(3), dp(3), dp(3))
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
-                dp(42)
+                dp(50)
             ).apply { bottomMargin = dp(12) }
         }
 
         val defs = listOf(
-            PanelTab.BOOKMARKS to "Закл.",
-            PanelTab.HISTORY to "Истор.",
-            PanelTab.EXTENSIONS to "Расш.",
-            PanelTab.TRANSLATE to "Перев.",
-            PanelTab.DOWNLOADS to "Загр."
+            Triple(PanelTab.BOOKMARKS, "Закладки", R.drawable.ic_bookmarks),
+            Triple(PanelTab.HISTORY, "История", R.drawable.ic_history),
+            Triple(PanelTab.NOTES, "Заметки", R.drawable.ic_note),
+            Triple(PanelTab.READING, "Для чтения", R.drawable.ic_read),
+            Triple(PanelTab.DOWNLOADS, "Загрузки", R.drawable.ic_download)
         )
-        for ((tab, label) in defs) {
-            val btn = TextView(context).apply {
-                text = label
-                gravity = Gravity.CENTER
-                maxLines = 1
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
-                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f)
+        for ((tab, label, icon) in defs) {
+            val btn = ImageView(context).apply {
+                contentDescription = label
+                setImageResource(icon)
+                scaleType = ImageView.ScaleType.CENTER_INSIDE
+                setPadding(dp(7), dp(7), dp(7), dp(7))
+                layoutParams = LinearLayout.LayoutParams(0, -1, 1f)
                 setOnClickListener {
-                    currentPanelTab = tab
-                    refreshPanel()
+                    if (tab != currentPanelTab) {
+                        currentPanelTab = tab
+                        panelScroll?.scrollTo(0, 0)
+                        if (filter?.text.isNullOrEmpty()) refreshPanel() else filter?.text?.clear()
+                    }
                 }
             }
             panelTabBtns[tab] = btn
             switcher.addView(btn)
         }
         col.addView(switcher)
+        filter = EditText(context).apply {
+            hint = "Поиск расширений"
+            isSingleLine = true
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+            imeOptions = EditorInfo.IME_ACTION_DONE or EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING
+            importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO
+            isSaveEnabled = false
+            textSize = 15f
+            setPadding(dp(15), 0, dp(15), 0)
+            addTextChangedListener(object : android.text.TextWatcher {
+                override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
+                override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
+                override fun afterTextChanged(s: android.text.Editable?) {
+                    if (panelOverlay?.visibility == View.VISIBLE && callbacks.isCoreOpen()) refreshPanel()
+                }
+            })
+        }
+        col.addView(filter, LinearLayout.LayoutParams(-1, dp(46)).apply { bottomMargin = dp(12) })
 
         val scroll = ScrollView(context).apply {
             layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f)
@@ -248,9 +391,12 @@ class QuellOverlays(
 
         panelOverlay = overlay
         panelCol = col
+        panelBack = backBtn
         panelTitle = title
+        panelSort = sortBtn
         panelClose = closeBtn
         panelSwitcher = switcher
+        panelScroll = scroll
         panelList = list
         btnClearAction = clearBtn
     }
@@ -282,8 +428,56 @@ class QuellOverlays(
     private fun refreshPanel() {
         val list = panelList ?: return
         val pal = ThemePalette.from(callbacks.currentTheme())
-        panelOverlay?.setBackgroundColor(pal.sheetFill)
+        layoutPanel()
+        val full = currentPanelTab == PanelTab.EXTENSIONS
+        panelOverlay?.setBackgroundColor(if (full) pal.sheetBase else 0x73000000)
+        panelCol?.background = GradientDrawable().apply {
+            setColor(pal.sheetBase)
+            if (!full) {
+                cornerRadius = dp(26).toFloat()
+                setStroke(dp(1), pal.divider)
+            }
+        }
+        panelBack?.visibility = if (panelOnBack != null) View.VISIBLE else View.GONE
+        panelBack?.setColorFilter(pal.textPrimary)
         panelTitle?.setTextColor(pal.textPrimary)
+        panelSort?.visibility = if (currentPanelTab == PanelTab.NOTES) View.VISIBLE else View.GONE
+        panelSort?.setColorFilter(if (notesReversed) pal.accent else pal.textMuted)
+        val managing = currentPanelTab == PanelTab.EXTENSIONS
+        panelTitle?.text = when (currentPanelTab) {
+            PanelTab.EXTENSIONS -> "Управление расширениями"
+            PanelTab.BOOKMARKS -> "Закладки"
+            PanelTab.NOTES -> "Заметки"
+            PanelTab.READING -> "Для чтения"
+            PanelTab.HISTORY -> "История"
+            PanelTab.DOWNLOADS -> "Загрузки"
+            PanelTab.TRANSLATE -> "Перевод"
+        }
+        val translate = currentPanelTab == PanelTab.TRANSLATE
+        val query = filter?.text?.toString()?.trim().orEmpty()
+        panelSwitcher?.visibility = if (managing || translate) View.GONE else View.VISIBLE
+        val curReadingId = if (currentPanelTab == PanelTab.READING && canSavePage()) {
+            callbacks.currentUrl()?.let { core.pageState(it).readingId }
+        } else null
+        val addLabel = when {
+            managing -> "Добавить расширение"
+            callbacks.isCurrentTabPrivate() -> null
+            currentPanelTab == PanelTab.NOTES -> "Новая заметка"
+            currentPanelTab == PanelTab.READING && curReadingId != null -> "Убрать текущую страницу"
+            currentPanelTab == PanelTab.READING && canSavePage() -> "Сохранить текущую страницу"
+            else -> null
+        }
+        panelAdd?.text = if (currentPanelTab == PanelTab.READING && curReadingId != null) "✓" else "＋"
+        panelAdd?.contentDescription = addLabel
+        panelAdd?.visibility = if (addLabel != null) View.VISIBLE else View.GONE
+        panelAdd?.setTextColor(if (currentPanelTab == PanelTab.READING && curReadingId != null) pal.accent else pal.textPrimary)
+        filter?.apply {
+            hint = if (managing) "Поиск расширений" else "Поиск в разделе"
+            visibility = if (translate) View.GONE else View.VISIBLE
+            setTextColor(pal.textPrimary)
+            setHintTextColor(pal.textMuted)
+            background = cardDrawable(pal, false)
+        }
         panelClose?.setTextColor(pal.textMuted)
         btnClearAction?.setTextColor(pal.textMuted)
         panelSwitcher?.background = GradientDrawable().apply {
@@ -294,9 +488,9 @@ class QuellOverlays(
         for ((tab, btn) in panelTabBtns) {
             styleCapsuleTab(pal, btn, tab == currentPanelTab)
         }
-        val historyItems = if (currentPanelTab == PanelTab.HISTORY) core.listHistory("", 100) else emptyList()
-        val downloadItems = if (currentPanelTab == PanelTab.DOWNLOADS) core.listDownloads(100) else emptyList()
-        btnClearAction?.visibility = when (currentPanelTab) {
+        val historyItems = if (currentPanelTab == PanelTab.HISTORY) core.listHistory(query, 100) else emptyList()
+        val downloadItems = if (currentPanelTab == PanelTab.DOWNLOADS) core.listDownloads(100).filter { it.filename.contains(query, true) || it.url.contains(query, true) } else emptyList()
+        btnClearAction?.visibility = if (query.isNotEmpty()) View.GONE else when (currentPanelTab) {
             PanelTab.HISTORY -> if (historyItems.isNotEmpty()) View.VISIBLE else View.GONE
             PanelTab.DOWNLOADS -> if (downloadItems.isNotEmpty()) View.VISIBLE else View.GONE
             else -> View.GONE
@@ -304,10 +498,11 @@ class QuellOverlays(
 
         list.removeAllViews()
         when (currentPanelTab) {
+            PanelTab.NOTES, PanelTab.READING -> renderLibrary(pal, list, query)
             PanelTab.BOOKMARKS -> {
-                val bookmarks = core.listBookmarks(100)
+                val bookmarks = core.listBookmarks(100).filter { it.title.contains(query, true) || it.url.contains(query, true) }
                 if (bookmarks.isEmpty()) {
-                    list.addView(emptyStateText(pal, "Закладок пока нет — добавьте страницу через меню ⋮"))
+                    list.addView(emptyStateText(pal, if (query.isNotEmpty()) "Ничего не найдено" else "Закладок пока нет — добавьте страницу через меню ⋮", R.drawable.ic_bookmarks))
                     return
                 }
                 for (b in bookmarks) {
@@ -316,9 +511,9 @@ class QuellOverlays(
                             pal = pal,
                             primary = b.title.ifBlank { b.url },
                             secondary = b.url,
+                            leadingIcon = R.drawable.ic_bookmarks,
                             onOpen = {
-                                panelOverlay?.visibility = View.GONE
-                                callbacks.onVisibilityChanged(isAnyVisible())
+                                closeAll()
                                 callbacks.onOpenUrl(b.url)
                             },
                             onRemove = {
@@ -332,7 +527,7 @@ class QuellOverlays(
             }
             PanelTab.HISTORY -> {
                 if (historyItems.isEmpty()) {
-                    list.addView(emptyStateText(pal, "История посещений пуста"))
+                    list.addView(emptyStateText(pal, if (query.isNotEmpty()) "Ничего не найдено" else "История посещений пуста", R.drawable.ic_history))
                     return
                 }
                 for (h in historyItems) {
@@ -341,9 +536,9 @@ class QuellOverlays(
                             pal = pal,
                             primary = h.title.ifBlank { h.url },
                             secondary = "${h.url} • ${h.visitCount}×",
+                            leadingIcon = R.drawable.ic_history,
                             onOpen = {
-                                panelOverlay?.visibility = View.GONE
-                                callbacks.onVisibilityChanged(isAnyVisible())
+                                closeAll()
                                 callbacks.onOpenUrl(h.url)
                             },
                             onRemove = null
@@ -387,6 +582,8 @@ class QuellOverlays(
                                 val openTranslate = {
                                     val target = "https://translate.google.com/translate?sl=auto&tl=ru&u=" +
                                         android.net.Uri.encode(translateUrl)
+                                    panelOnBack = null
+                                    filter?.text?.clear()
                                     panelOverlay?.visibility = View.GONE
                                     callbacks.onVisibilityChanged(isAnyVisible())
                                     callbacks.onOpenUrl(target)
@@ -411,7 +608,7 @@ class QuellOverlays(
             }
             PanelTab.DOWNLOADS -> {
                 if (downloadItems.isEmpty()) {
-                    list.addView(emptyStateText(pal, "Загрузок пока нет"))
+                    list.addView(emptyStateText(pal, if (query.isNotEmpty()) "Ничего не найдено" else "Загрузок пока нет", R.drawable.ic_download))
                     return
                 }
                 for (d in downloadItems) {
@@ -428,324 +625,554 @@ class QuellOverlays(
         }
     }
 
-    private fun renderExtensionsTab(pal: ThemePalette, list: LinearLayout) {
-        // 1. Store & local file installer card
-        val installCard = LinearLayout(context).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(16), dp(14), dp(16), dp(14))
-            background = cardDrawable(pal, false)
-            layoutParams = cardLayoutParams()
-        }
-        installCard.addView(TextView(context).apply {
-            text = "Установить расширение"
-            setTextColor(pal.textPrimary)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
-        })
-        installCard.addView(TextView(context).apply {
-            text = "Firefox AMO (URL или slug), Chrome Web Store (URL или ID) или файл .xpi / .crx"
-            setTextColor(pal.textMuted)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
-            setPadding(0, dp(3), 0, dp(10))
-        })
+    private fun message(text: String) {
+        android.widget.Toast.makeText(context, text, android.widget.Toast.LENGTH_SHORT).show()
+    }
 
-        val inputRow = LinearLayout(context).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            )
+    private fun canSavePage(): Boolean {
+        val url = callbacks.currentUrl() ?: return false
+        return !callbacks.isCurrentTabPrivate() && (url.startsWith("https://") || url.startsWith("http://"))
+    }
+
+    fun saveCurrentPage() {
+        if (!callbacks.isCoreOpen() || !canSavePage()) return
+        runCatching { core.saveReading() }.onSuccess {
+            message("Страница сохранена для чтения")
+            if (panelOverlay?.visibility == View.VISIBLE && currentPanelTab == PanelTab.READING) {
+                filter?.text?.clear()
+                refreshPanel()
+                panelScroll?.scrollTo(0, 0)
+            }
+        }.onFailure { message("Не удалось сохранить страницу") }
+    }
+
+    fun removeCurrentPageFromReading(id: Long) {
+        if (!callbacks.isCoreOpen() || callbacks.isCurrentTabPrivate()) return
+        runCatching { core.removeLibrary(id) }.onSuccess {
+            message("Убрано из списка для чтения")
+            if (panelOverlay?.visibility == View.VISIBLE && currentPanelTab == PanelTab.READING) {
+                refreshPanel()
+            }
+        }.onFailure { message("Не удалось убрать страницу") }
+    }
+
+    private fun renderLibrary(pal: ThemePalette, list: LinearLayout, query: String) {
+        val reading = currentPanelTab == PanelTab.READING
+        val rawItems = runCatching { core.library(reading, query) }.getOrElse {
+            list.addView(emptyStateText(pal, "Не удалось открыть список"))
+            return
         }
-        val privateInput = callbacks.isCurrentTabPrivate()
+        val items = if (!reading && notesReversed) rawItems.reversed() else rawItems
+        if (items.isEmpty()) {
+            val label = when {
+                query.isNotEmpty() -> "Ничего не найдено"
+                reading -> "Сохраняйте страницы через меню «Для чтения»"
+                callbacks.isCurrentTabPrivate() -> "Заметок пока нет"
+                else -> "Нажмите ＋, чтобы создать заметку"
+            }
+            list.addView(emptyStateText(pal, label, if (reading) R.drawable.ic_read else R.drawable.ic_note))
+            if (reading && query.isEmpty() && canSavePage()) {
+                val saveBtn = buildMiniPill(pal, "Сохранить страницу", highlighted = true, endMargin = 0) {
+                    saveCurrentPage()
+                }.apply {
+                    layoutParams = LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.WRAP_CONTENT,
+                        dp(42)
+                    ).apply { gravity = Gravity.CENTER_HORIZONTAL }
+                    setPadding(dp(20), 0, dp(20), 0)
+                }
+                list.addView(saveBtn)
+            }
+            return
+        }
+        val dates = java.text.DateFormat.getDateTimeInstance(java.text.DateFormat.SHORT, java.text.DateFormat.SHORT)
+        for (item in items) {
+            val url = item.url
+            val name = item.text.lineSequence().first().ifBlank { url.orEmpty() }
+            val details = url ?: dates.format(java.util.Date(item.updatedMs))
+            list.addView(buildLinkCard(
+                pal = pal,
+                primary = name,
+                secondary = details,
+                leadingIcon = if (url == null) R.drawable.ic_note else R.drawable.ic_read,
+                onOpen = {
+                    if (url == null) editNote(item)
+                    else {
+                        closeAll()
+                        callbacks.onOpenUrl(url)
+                    }
+                },
+                onRemove = if (callbacks.isCurrentTabPrivate()) null else ({
+                    confirmRemove(item)
+                })
+            ))
+        }
+    }
+
+    private fun confirmRemove(item: LibraryItem) {
+        if (callbacks.isCurrentTabPrivate()) return
+        val dialog = AlertDialog.Builder(context)
+            .setTitle(if (item.url == null) "Удалить заметку?" else "Убрать из списка для чтения?")
+            .setMessage(item.text.take(120).ifBlank { item.url.orEmpty() })
+            .setNegativeButton("Отмена", null)
+            .setPositiveButton("Удалить") { _, _ ->
+                if (callbacks.isCoreOpen() && !callbacks.isCurrentTabPrivate()) {
+                    runCatching { core.removeLibrary(item.id) }
+                        .onSuccess { refreshPanel() }
+                        .onFailure { message("Не удалось удалить запись") }
+                }
+            }.show()
+        callbacks.trackDialog(dialog)
+    }
+
+    private fun editNote(item: LibraryItem?) {
+        val readOnly = callbacks.isCurrentTabPrivate()
+        if (readOnly && item == null) return
         val input = EditText(context).apply {
-            hint = "darkreader, URL AMO / CWS или ID"
-            if (!privateInput) setText(extInputDraft)
-            setTextColor(pal.textPrimary)
-            setHintTextColor(pal.textMuted)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
-            isSingleLine = true
-            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
-            val baseIme = EditorInfo.IME_ACTION_GO
-            imeOptions = if (callbacks.isCurrentTabPrivate() && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                baseIme or EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING
-            } else {
-                baseIme
-            }
-            setPadding(dp(14), dp(10), dp(14), dp(10))
-            background = GradientDrawable().apply {
-                setColor(pal.chromeFill)
-                cornerRadius = dp(999).toFloat()
-                setStroke(dp(1), pal.dividerStrong)
-            }
-            layoutParams = LinearLayout.LayoutParams(0, dp(42), 1f).apply { marginEnd = dp(8) }
-            addTextChangedListener(object : android.text.TextWatcher {
-                override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
-                override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
-                    if (!privateInput) extInputDraft = s?.toString().orEmpty()
-                }
-                override fun afterTextChanged(s: android.text.Editable?) = Unit
-            })
-        }
-        val isBusy = extBusyStatus != null
-        val submitAction = {
-            if (!isBusy) {
-                val raw = input.text?.toString().orEmpty().trim()
-                if (raw.isNotEmpty()) {
-                    context.getSystemService(android.view.inputmethod.InputMethodManager::class.java)
-                        ?.hideSoftInputFromWindow(input.windowToken, 0)
-                    callbacks.onInstallExtensionInput(raw)
-                }
+            hint = "Текст заметки"
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE or
+                InputType.TYPE_TEXT_FLAG_CAP_SENTENCES or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+            imeOptions = EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING
+            importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO
+            isSaveEnabled = false
+            gravity = Gravity.TOP or Gravity.START
+            minLines = 6
+            maxLines = 14
+            setPadding(dp(22), dp(14), dp(22), dp(14))
+            background = null
+            setText(item?.text.orEmpty())
+            filters = arrayOf(android.text.InputFilter.LengthFilter(16000))
+            if (readOnly) {
+                keyListener = null
+                isFocusable = false
             }
         }
-        input.setOnEditorActionListener { _, actionId, event ->
-            val go = actionId == EditorInfo.IME_ACTION_GO ||
-                actionId == EditorInfo.IME_ACTION_SEARCH ||
-                (event != null && event.keyCode == KeyEvent.KEYCODE_ENTER && event.action == KeyEvent.ACTION_DOWN)
-            if (go) {
-                submitAction()
-                true
-            } else {
-                false
+        val builder = AlertDialog.Builder(context)
+            .setTitle(if (item == null) "Новая заметка" else "Заметка")
+            .setView(input)
+            .setNegativeButton(if (readOnly) "Закрыть" else "Отмена", null)
+        if (!readOnly) builder.setPositiveButton("Сохранить", null)
+        val dialog = builder.create()
+        if (readOnly) dialog.window?.addFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE)
+        dialog.setCanceledOnTouchOutside(false)
+        dialog.show()
+        callbacks.trackDialog(dialog)
+        if (readOnly) return
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+            if (!callbacks.isCoreOpen() || callbacks.isCurrentTabPrivate()) return@setOnClickListener
+            val text = input.text.toString().trim()
+            if (text.isEmpty()) {
+                input.error = "Введите текст"
+                return@setOnClickListener
             }
+            runCatching { core.saveNote(item?.id, text) }.onSuccess {
+                dialog.dismiss()
+                if (item == null) filter?.text?.clear()
+                refreshPanel()
+                panelScroll?.scrollTo(0, 0)
+            }.onFailure { input.error = "Не удалось сохранить заметку" }
         }
-        val findBtn = TextView(context).apply {
-            text = if (isBusy) "…" else "Найти"
-            contentDescription = "Найти и установить расширение"
-            setTextColor(pal.accentOn)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
-            gravity = Gravity.CENTER
-            setPadding(dp(16), 0, dp(16), 0)
-            alpha = if (isBusy) 0.55f else 1f
-            background = GradientDrawable().apply {
-                setColor(pal.accent)
-                cornerRadius = dp(999).toFloat()
-            }
-            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(42))
-            setOnClickListener { submitAction() }
-        }
-        inputRow.addView(input)
-        inputRow.addView(findBtn)
-        installCard.addView(inputRow)
+    }
 
-        val fileBtn = TextView(context).apply {
-            text = "Выбрать локальный файл (.xpi / .crx)"
-            contentDescription = "Выбрать файл расширения"
-            setTextColor(pal.textPrimary)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
-            gravity = Gravity.CENTER
-            alpha = if (isBusy) 0.55f else 1f
-            background = GradientDrawable().apply {
-                setColor(Color.TRANSPARENT)
-                setStroke(dp(1), pal.dividerStrong)
-                cornerRadius = dp(999).toFloat()
-            }
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                dp(40)
-            ).apply { topMargin = dp(10) }
-            setOnClickListener {
-                if (!isBusy) callbacks.onPickExtensionFile()
-            }
-        }
-        installCard.addView(fileBtn)
+    private fun sheet(title: String) = PlumeSheet(
+        context, ThemePalette.from(callbacks.currentTheme()), title,
+        callbacks.isCurrentTabPrivate(), callbacks::trackDialog
+    ).apply { insets(topInset, bottomInset, leftInset, rightInset) }
 
-        extBusyStatus?.let { msg ->
-            installCard.addView(TextView(context).apply {
-                text = msg
-                setTextColor(pal.accent)
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-                setPadding(0, dp(8), 0, 0)
-            })
+    private fun changeSiteAccess(id: String, name: String, patterns: List<String>, grant: Boolean) {
+        if (patterns.isEmpty()) return
+        val applyChange = {
+            callbacks.onSetExtensionOptionalAccess(id, emptyArray(), patterns.toTypedArray(), grant)
         }
-        list.addView(installCard)
-
-        // 2. Installed user extensions (merged SQLite metadata + live GeckoView state)
-        val savedRecords = core.listExtensions().first
-        val savedById = savedRecords.associateBy { it.extId }
-        val liveList = callbacks.listLiveExtensions()
-        val liveById = liveList.associateBy { it.id }
-        val allIds = LinkedHashSet<String>().apply {
-            for (l in liveList) add(l.id)
-            for (r in savedRecords) add(r.extId)
+        if (patterns.size == 1 && !isBroadOriginPattern(patterns.first())) {
+            applyChange()
+            return
         }
+        val display = patterns.joinToString("\n") {
+            org.quell.browser.gecko.GeckoHost.stripControlsAndBidi(it, 255)
+        }
+        val dlg = AlertDialog.Builder(context, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+            .setTitle(if (grant) "Выдать широкий доступ?" else "Отозвать доступ?")
+            .setMessage("«$name»\n$display\n\nИзменение затронет все сайты, подходящие под эти шаблоны.")
+            .setPositiveButton(if (grant) "Разрешить" else "Отозвать") { _, _ -> applyChange() }
+            .setNegativeButton("Отмена", null)
+            .create()
+        if (callbacks.isCurrentTabPrivate()) dlg.window?.addFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE)
+        callbacks.trackDialog(dlg)
+        dlg.show()
+    }
 
-        if (allIds.isEmpty()) {
-            list.addView(
-                buildInfoCard(
-                    pal = pal,
-                    primary = "Сторонних расширений нет",
-                    secondary = "Фоновый процесс расширений отключён (0 лишних МБ ОЗУ)."
-                )
+    fun openExtensions() {
+        val live = callbacks.listLiveExtensions().associateBy { it.id }
+        val saved = core.listExtensions().first.associateBy { it.extId }
+        val quick = sheet("Расширения")
+        quick.addButton { addSources() }
+        val host = callbacks.currentHost()
+        val currentUrl = callbacks.currentUrl()
+        val isStore = isStoreHost(currentUrl)
+        val isPriv = callbacks.isCurrentTabPrivate()
+        val safeHost = host?.let { org.quell.browser.gecko.GeckoHost.stripControlsAndBidi(it, 80) }
+        val captionText = when {
+            isPriv -> "В приватных вкладках работают только разрешённые расширения"
+            safeHost == null -> "На стартовой странице расширения неактивны"
+            isStore -> "На страницах магазинов доступ ограничен браузером"
+            else -> "Сайт: $safeHost · Обязательный доступ задан манифестом"
+        }
+        quick.caption(captionText)
+        val pins = core.preferences().pinned
+        for (id in (live.keys + saved.keys).sortedByDescending { it in pins }) {
+            val info = live[id]
+            val enabled = info?.enabled ?: saved[id]?.enabled ?: false
+            val allowed = !isPriv || info?.allowedInPrivateBrowsing == true
+            val name = org.quell.browser.gecko.GeckoHost.stripControlsAndBidi(
+                info?.name?.ifBlank { null } ?: saved[id]?.name ?: id, 80
             )
+            val status = when {
+                !enabled -> "Выключено"
+                !allowed -> "Недоступно в приватном режиме"
+                currentUrl != null && info?.hasAction == true -> "Открыть панель"
+                else -> "Управление"
+            }
+            val matchingOptOrigins = if (enabled && allowed && currentUrl != null && !isStore) {
+                (info?.optionalOrigins.orEmpty() + info?.grantedOptionalOrigins.orEmpty()).distinct()
+                    .filter { matchesOriginForUrl(it, currentUrl) }
+                    .sortedBy { originBroadnessScore(it) }
+            } else emptyList()
+            val matchingOptOrigin = matchingOptOrigins.firstOrNull()
+            if (matchingOptOrigin != null && info != null) {
+                val granted = matchingOptOrigins.filter { it in info.grantedOptionalOrigins }
+                val coveringGranted = granted.isNotEmpty()
+                val affected = granted.ifEmpty { listOf(matchingOptOrigin) }
+                val isBroad = affected.any { isBroadOriginPattern(it) }
+                val safeOrigin = affected.joinToString(", ", limit = 6) {
+                    org.quell.browser.gecko.GeckoHost.stripControlsAndBidi(it, 100)
+                }
+                val detailText = if (isBroad) "Широкий доступ ($safeOrigin)" else "Доп. доступ: $safeOrigin"
+                quick.switchRow(
+                    label = name,
+                    image = if (id in pins) R.drawable.ic_pin else R.drawable.ic_modules,
+                    checked = coveringGranted,
+                    detail = detailText,
+                    onLabelClick = {
+                        if (info.hasAction) callbacks.onTriggerExtensionAction(id)
+                        else showExtensionDetails(id)
+                    }
+                ) { grant ->
+                    changeSiteAccess(id, name, affected, grant)
+                }
+            } else {
+                quick.row(name, if (id in pins) R.drawable.ic_pin else R.drawable.ic_modules, status) {
+                    if (currentUrl != null && enabled && allowed && info?.hasAction == true) callbacks.onTriggerExtensionAction(id)
+                    else showExtensionDetails(id)
+                }
+            }
+        }
+        quick.row("Управление расширениями", R.drawable.ic_modules,
+            extBusyStatus ?: if (live.isEmpty() && saved.isEmpty()) "Нет установленных расширений" else null
+        ) { openPanel(PanelTab.EXTENSIONS) }
+        quick.show(atTop = callbacks.currentTheme().barPosition != "bottom")
+    }
+
+    private fun isStoreHost(rawUrl: String?): Boolean {
+        if (rawUrl.isNullOrBlank()) return false
+        val host = try { java.net.URI(rawUrl).host?.trimEnd('.')?.lowercase() } catch (_: Exception) { null } ?: return false
+        return host == "addons.mozilla.org" || host == "chromewebstore.google.com" || host == "chrome.google.com"
+    }
+
+    private fun extractOriginHost(pattern: String): String {
+        val authority = pattern.trim().lowercase().substringAfter("://", "").substringBefore('/')
+        return if (authority.startsWith("[")) {
+            val end = authority.indexOf(']')
+            if (end != -1) authority.substring(1, end).trimEnd('.') else authority.trimEnd('.')
         } else {
-            for (extId in allIds) {
-                val live = liveById[extId]
-                val saved = savedById[extId]
-                list.addView(buildInstalledExtensionCard(pal, extId, live, saved))
+            authority.substringBefore(':').trimEnd('.')
+        }
+    }
+
+    private fun isBroadOriginPattern(pattern: String): Boolean {
+        val p = pattern.trim().lowercase()
+        if (p == "<all_urls>" || p == "*://*/*" || p == "http://*/*" || p == "https://*/*") return true
+        val host = extractOriginHost(p)
+        return host == "*" || host.startsWith("*.")
+    }
+
+    private fun originBroadnessScore(pattern: String): Int {
+        val p = pattern.trim().lowercase()
+        val host = extractOriginHost(p)
+        return when {
+            p == "<all_urls>" || p == "*://*/*" || (host == "*" && p.startsWith("*://")) -> 3
+            p == "http://*/*" || p == "https://*/*" || host == "*" -> 2
+            host.startsWith("*.") -> 1
+            else -> 0
+        }
+    }
+
+    private fun matchesOriginForUrl(pattern: String, rawUrl: String): Boolean {
+        val parsed = try { java.net.URI(rawUrl) } catch (_: Exception) { return false }
+        val scheme = parsed.scheme?.lowercase() ?: return false
+        val host = parsed.host?.trim()?.trimStart('[')?.trimEnd(']')?.trimEnd('.')?.lowercase() ?: return false
+        if (scheme != "http" && scheme != "https") return false
+        val p = pattern.trim().lowercase()
+        if (p == "<all_urls>") return true
+        if (!p.contains("://")) return false
+        val patScheme = p.substringBefore("://")
+        if (patScheme != "*" && patScheme != scheme) return false
+        val rest = p.substringAfter("://")
+        val authority = rest.substringBefore('/')
+        val patPath = if ('/' in rest) "/" + rest.substringAfter('/') else "/*"
+        val (patHostRaw, patPortRaw) = if (authority.startsWith("[")) {
+            val end = authority.indexOf(']')
+            if (end == -1) return false
+            val h = authority.substring(1, end)
+            val after = authority.substring(end + 1)
+            h to if (after.startsWith(":")) after.drop(1) else ""
+        } else if (':' in authority) {
+            authority.substringBefore(':') to authority.substringAfter(':')
+        } else {
+            authority to ""
+        }
+        val patHost = patHostRaw.trimEnd('.')
+        val hostOk = when {
+            patHost == "*" -> true
+            patHost.startsWith("*.") -> {
+                val root = patHost.removePrefix("*.")
+                host == root || host.endsWith(".$root")
+            }
+            else -> host == patHost
+        }
+        if (!hostOk) return false
+        if (patPortRaw.isNotEmpty() && patPortRaw != "*") {
+            val reqPort = if (parsed.port > 0) parsed.port else if (scheme == "https") 443 else 80
+            if (patPortRaw.toIntOrNull() != reqPort) return false
+        }
+        if (patPath != "/*" && patPath != "/") {
+            val reqPath = parsed.rawPath.orEmpty().ifEmpty { "/" }.lowercase()
+            val prefix = patPath.substringBefore('*')
+            if (!reqPath.startsWith(prefix)) return false
+        }
+        return true
+    }
+
+    private fun addSources() {
+        if (extBusyStatus != null) {
+            message(extBusyStatus!!)
+            return
+        }
+        val sources = sheet("Добавить расширение")
+        fun store(url: String) {
+            closeAll()
+            callbacks.onOpenUrl(url)
+        }
+        sources.row("Магазин Firefox", R.drawable.ic_globe, "addons.mozilla.org") { store(StorePage.FIREFOX) }
+        sources.row("Магазин Chrome", R.drawable.ic_globe, "chromewebstore.google.com") { store(StorePage.CHROME) }
+        sources.row("Из файла", R.drawable.ic_file, "Файлы .xpi и .crx") { callbacks.onPickExtensionFile() }
+        sources.show()
+    }
+
+    private fun renderExtensionsTab(pal: ThemePalette, list: LinearLayout) {
+        val saved = core.listExtensions().first.associateBy { it.extId }
+        val live = callbacks.listLiveExtensions().associateBy { it.id }
+        val query = filter?.text?.toString()?.trim().orEmpty()
+        val pins = core.preferences().pinned
+        val ids = (live.keys + saved.keys).filter {
+            (live[it]?.name ?: saved[it]?.name ?: it).contains(query, ignoreCase = true)
+        }
+        extBusyStatus?.let { list.addView(emptyStateText(pal, it)) }
+        if (ids.isEmpty()) list.addView(emptyStateText(pal,
+            if (query.isBlank()) "Пока нет расширений. Нажмите ＋, чтобы добавить первое." else "Ничего не найдено",
+            R.drawable.ic_modules))
+        for (id in ids.sortedByDescending { it in pins }) {
+            list.addView(buildInstalledExtensionCard(pal, id, live[id], saved[id], id in pins))
+        }
+        if (query.isBlank()) list.addView(buildMiniPill(pal, "Установить по ссылке или ID", false) {
+            val input = EditText(context).apply {
+                hint = "Ссылка, AMO slug или Chrome ID"
+                isSingleLine = true
+                inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+                imeOptions = EditorInfo.IME_ACTION_DONE or EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING
+                importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO
+                isSaveEnabled = false
+            }
+            val dialog = AlertDialog.Builder(context).setTitle("Установка по ссылке").setView(input)
+                .setPositiveButton("Проверить") { _, _ -> callbacks.onInstallExtensionInput(input.text.toString().trim()) }
+                .setNegativeButton("Отмена", null).create()
+            if (callbacks.isCurrentTabPrivate()) dialog.window?.addFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE)
+            callbacks.trackDialog(dialog)
+            dialog.show()
+        })
+    }
+
+    private fun showExtensionDetails(extId: String) {
+        if (!callbacks.isCoreOpen()) return
+        val live = callbacks.listLiveExtensions().firstOrNull { it.id == extId }
+        val saved = core.listExtensions().first.firstOrNull { it.extId == extId }
+        if (live == null && saved == null) return
+        val name = org.quell.browser.gecko.GeckoHost.stripControlsAndBidi(
+            live?.name?.takeIf { it.isNotBlank() } ?: saved?.name ?: extId, 80
+        )
+        val enabled = live?.enabled ?: saved?.enabled ?: false
+        val pinned = extId in core.preferences().pinned
+        val allowed = !callbacks.isCurrentTabPrivate() || live?.allowedInPrivateBrowsing == true
+        val detail = sheet(name)
+        val version = live?.version?.ifBlank { null } ?: saved?.version.orEmpty()
+        detail.caption(listOf(version, extensionSource(saved)).filter { it.isNotBlank() }.joinToString(" · "))
+        if (saved?.convertedFromCrx == true) {
+            val level = when (saved.compatibility) {
+                "full" -> "полная"
+                "partial" -> "частичная"
+                else -> "ограниченная"
+            }
+            detail.caption("Совместимость с GeckoView — $level")
+        }
+        saved?.warnings?.forEach { warning -> detail.caption(warning) }
+        if (!allowed) detail.caption("Недоступно в приватном режиме")
+        if (callbacks.currentUrl() != null && allowed && enabled && live?.hasAction == true) {
+            detail.row("Открыть панель", R.drawable.ic_modules) {
+                callbacks.onTriggerExtensionAction(extId)
             }
         }
+        if (allowed && enabled && !live?.optionsPageUrl.isNullOrBlank()) {
+            detail.row("Параметры расширения", R.drawable.ic_prefs) {
+                callbacks.onOpenExtensionOptions(extId)
+            }
+        }
+        detail.divider()
+        detail.switchRow(
+            label = if (enabled) "Включено" else "Выключено",
+            image = R.drawable.ic_modules,
+            checked = enabled,
+            detail = "Для всех сайтов"
+        ) { next -> callbacks.onToggleExtension(extId, next) }
+        if (live != null) {
+            val incognitoForbidden = live.incognitoMode.equals("not_allowed", ignoreCase = true)
+            detail.switchRow(
+                label = "В приватных вкладках",
+                image = R.drawable.ic_private,
+                checked = live.allowedInPrivateBrowsing,
+                detail = if (incognitoForbidden) "Запрещено манифестом расширения" else "Разрешает запуск в приватном режиме",
+                enabled = !incognitoForbidden
+            ) { allow -> callbacks.onSetExtensionPrivateAllowed(extId, allow) }
+        }
+        if (live != null && (live.optionalOrigins.isNotEmpty() || live.grantedOptionalOrigins.isNotEmpty())) {
+            detail.divider()
+            detail.caption("Дополнительный доступ к сайтам")
+            for (origin in (live.optionalOrigins + live.grantedOptionalOrigins).distinct()) {
+                val granted = origin in live.grantedOptionalOrigins
+                detail.switchRow(
+                    label = org.quell.browser.gecko.GeckoHost.stripControlsAndBidi(origin, 80),
+                    image = R.drawable.ic_globe,
+                    checked = granted,
+                    detail = if (granted) "Разрешено" else "Не разрешено"
+                ) { next ->
+                    changeSiteAccess(extId, name, listOf(origin), next)
+                }
+            }
+        }
+        if (live != null && live.optionalPermissions.isNotEmpty()) {
+            detail.divider()
+            detail.caption("Дополнительные разрешения")
+            for (perm in live.optionalPermissions) {
+                val granted = perm in live.grantedOptionalPermissions
+                detail.switchRow(
+                    label = org.quell.browser.gecko.GeckoHost.stripControlsAndBidi(perm, 80),
+                    image = R.drawable.ic_shield,
+                    checked = granted,
+                    detail = if (granted) "Выдано" else "Не выдано"
+                ) { next ->
+                    callbacks.onSetExtensionOptionalAccess(extId, arrayOf(perm), emptyArray(), next)
+                }
+            }
+        }
+        if (live != null && live.requiredOrigins.isNotEmpty()) {
+            detail.divider()
+            detail.caption(
+                "Обязательный доступ: ${live.requiredOrigins.take(6).joinToString(", ") { org.quell.browser.gecko.GeckoHost.stripControlsAndBidi(it, 60) }}" +
+                    if (live.requiredOrigins.size > 6) " (+${live.requiredOrigins.size - 6})" else ""
+            )
+            detail.caption("Задано манифестом расширения — GeckoView не позволяет отключать обязательные сайты по одному.")
+        }
+        if (saved != null) {
+            detail.row(if (pinned) "Открепить" else "В начало списка", R.drawable.ic_pin) {
+                runCatching { core.pinExtension(extId, !pinned) }
+                    .onSuccess { refreshExtensionsIfVisible() }
+                    .onFailure { message("Не удалось изменить порядок") }
+            }
+        }
+        detail.row("Удалить расширение", R.drawable.ic_trash, danger = true) {
+            val dlg = AlertDialog.Builder(context)
+                .setTitle("Удалить расширение?")
+                .setMessage("«$name» будет удалено из Quell.")
+                .setPositiveButton("Удалить") { _, _ ->
+                    if (callbacks.isCoreOpen()) callbacks.onUninstallExtension(extId)
+                }
+                .setNegativeButton("Отмена", null).create()
+            if (callbacks.isCurrentTabPrivate()) dlg.window?.addFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE)
+            dlg.show()
+            callbacks.trackDialog(dlg)
+        }
+        detail.show()
+    }
 
-        // 3. Built-in Quell modules
-        val state = core.getShieldState(callbacks.currentHost())
-        list.addView(
-            buildToggleCard(
-                pal = pal,
-                title = "Quell Shield (встроенный)",
-                subtitle = "Правил в Rust: ${state.ruleCount} • Заблокировано: ${state.totalBlocked}",
-                isActive = state.enabled,
-                onClick = {
-                    val updated = core.toggleShieldGlobal()
-                    callbacks.onShieldStateChanged(updated, reloadActivePage = true)
-                    refreshPanel()
-                }
-            )
-        )
-        list.addView(
-            buildActionCard(
-                pal = pal,
-                title = "Настройки защиты и ОЗУ",
-                subtitle = "HTTPS-Only, подписки фильтров, очистка данных",
-                pillText = "Открыть",
-                onClick = { openShieldSheet() }
-            )
-        )
-        list.addView(
-            buildActionCard(
-                pal = pal,
-                title = "Внешний вид Quell",
-                subtitle = "Обои, прозрачность, темы Dark/OLED/Light, позиция бара",
-                pillText = "Настроить",
-                onClick = {
-                    closeAll()
-                    callbacks.onOpenAppearance()
-                }
-            )
-        )
+    private fun extensionSource(saved: ExtensionRecord?) = when (saved?.source) {
+        "crx" -> "Chrome Web Store"
+        "local_xpi" -> "Из файла"
+        "amo" -> "Firefox Add-ons"
+        else -> "GeckoView"
     }
 
     private fun buildInstalledExtensionCard(
         pal: ThemePalette,
         extId: String,
         live: UserExtensionInfo?,
-        saved: ExtensionRecord?
+        saved: ExtensionRecord?,
+        pinned: Boolean
     ): View {
-        val name = live?.name?.takeIf { it.isNotBlank() } ?: saved?.name?.takeIf { it.isNotBlank() } ?: extId
-        val version = live?.version?.takeIf { it.isNotBlank() } ?: saved?.version.orEmpty()
-        val enabled = live?.enabled ?: saved?.enabled ?: true
-        val sourceTag = when (saved?.source) {
-            "crx" -> "Chrome → XPI"
-            "local_xpi" -> "Файл .xpi"
-            "amo" -> "Firefox AMO"
-            else -> "Источник неизвестен"
-        }
-        val compatNote = if (saved?.convertedFromCrx == true) {
-            val cLabel = when (saved.compatibility) {
-                "full" -> "полная"
-                "partial" -> "частичная"
-                else -> "ограниченная"
-            }
-            " • Совместимость: $cLabel"
-        } else ""
-        val statusText = if (enabled) "Активно" else "Отключено"
-        val verPart = if (version.isNotBlank()) "v$version • " else ""
-
+        val name = org.quell.browser.gecko.GeckoHost.stripControlsAndBidi(
+            live?.name?.takeIf { it.isNotBlank() } ?: saved?.name ?: extId, 80
+        )
+        val enabled = live?.enabled ?: saved?.enabled ?: false
         return LinearLayout(context).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(16), dp(12), dp(14), dp(12))
-            background = cardDrawable(pal, enabled)
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(13), dp(10), dp(10), dp(10))
+            background = cardDrawable(pal, false)
             layoutParams = cardLayoutParams()
-
-            val headRow = LinearLayout(context).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-                layoutParams = LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.MATCH_PARENT,
-                    LinearLayout.LayoutParams.WRAP_CONTENT
-                )
-            }
-            val titleCol = LinearLayout(context).apply {
+            setOnClickListener { showExtensionDetails(extId) }
+            addView(ImageView(context).apply {
+                setImageResource(if (pinned) R.drawable.ic_pin else R.drawable.ic_modules)
+                setColorFilter(if (enabled) pal.textPrimary else pal.textMuted)
+                if (pinned) contentDescription = "Закреплено"
+            }, dp(23), dp(23))
+            addView(LinearLayout(context).apply {
                 orientation = LinearLayout.VERTICAL
-                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-            }
-            titleCol.addView(TextView(context).apply {
-                text = name
-                setTextColor(pal.textPrimary)
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f)
-                maxLines = 1
-                ellipsize = TextUtils.TruncateAt.END
-            })
-            titleCol.addView(TextView(context).apply {
-                text = "$verPart$sourceTag$compatNote • $statusText"
-                setTextColor(pal.textMuted)
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
-                setPadding(0, dp(2), dp(8), 0)
-            })
-
-            val removeBtn = TextView(context).apply {
-                text = "×"
-                contentDescription = "Удалить $name"
-                setTextColor(pal.textMuted)
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 20f)
-                gravity = Gravity.CENTER
-                layoutParams = LinearLayout.LayoutParams(dp(40), dp(40))
-                setOnClickListener {
-                    val dlg = AlertDialog.Builder(context, android.R.style.Theme_DeviceDefault_Dialog_Alert)
-                        .setTitle("Удалить расширение?")
-                        .setMessage("«$name» будет полностью удалено из Quell.")
-                        .setPositiveButton("Удалить") { _, _ ->
-                            if (callbacks.isCoreOpen()) callbacks.onUninstallExtension(extId)
-                        }
-                        .setNegativeButton("Отмена", null)
-                        .create()
-                    if (callbacks.isCurrentTabPrivate()) {
-                        dlg.window?.addFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE)
-                    }
-                    dlg.show()
-                    callbacks.trackDialog(dlg)
-                }
-            }
-            headRow.addView(titleCol)
-            headRow.addView(removeBtn)
-            addView(headRow)
-
-            if (!saved?.warnings.isNullOrEmpty()) {
+                setPadding(dp(12), dp(4), dp(6), dp(4))
                 addView(TextView(context).apply {
-                    text = saved.warnings.take(2).joinToString(" • ")
+                    text = name
+                    textSize = 15f
+                    setTextColor(pal.textPrimary)
+                    maxLines = 2
+                    ellipsize = TextUtils.TruncateAt.END
+                })
+                addView(TextView(context).apply {
+                    text = extensionSource(saved) + if (enabled) " · Включено" else " · Выключено"
+                    textSize = 12f
                     setTextColor(pal.textMuted)
-                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
-                    setPadding(0, dp(4), 0, 0)
                 })
-            }
-
-            val actionsRow = LinearLayout(context).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-                layoutParams = LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.MATCH_PARENT,
-                    LinearLayout.LayoutParams.WRAP_CONTENT
-                ).apply { topMargin = dp(10) }
-            }
-
-            val canUse = enabled && (!callbacks.isCurrentTabPrivate() || live?.allowedInPrivateBrowsing == true)
-            if (live?.hasAction == true && canUse) {
-                actionsRow.addView(buildMiniPill(pal, "Popup", highlighted = true) {
-                    closeAll()
-                    callbacks.onTriggerExtensionAction(extId)
-                })
-            }
-            if (!live?.optionsPageUrl.isNullOrBlank() && canUse) {
-                actionsRow.addView(buildMiniPill(pal, "Настр.", highlighted = false) {
-                    closeAll()
-                    callbacks.onOpenExtensionOptions(extId)
-                })
-            }
-            actionsRow.addView(View(context).apply {
-                layoutParams = LinearLayout.LayoutParams(0, 1, 1f)
+            }, LinearLayout.LayoutParams(0, -2, 1f))
+            addView(android.widget.Switch(context).apply {
+                isChecked = enabled
+                contentDescription = "Включить $name для всех сайтов"
+                isEnabled = extBusyStatus == null
+                minimumHeight = dp(48)
+                var reverting = false
+                setOnCheckedChangeListener { button, isNowChecked ->
+                    if (reverting || isNowChecked == enabled) return@setOnCheckedChangeListener
+                    // Show only the state confirmed by Gecko, including after a failed change.
+                    reverting = true
+                    button.isChecked = enabled
+                    reverting = false
+                    callbacks.onToggleExtension(extId, isNowChecked)
+                }
             })
-            actionsRow.addView(buildMiniPill(pal, if (enabled) "ВКЛ" else "ВЫКЛ", highlighted = enabled, endMargin = 0) {
-                callbacks.onToggleExtension(extId, !enabled)
-            })
-            addView(actionsRow)
         }
     }
 
@@ -775,9 +1202,11 @@ class QuellOverlays(
 
     // --- Shield, Privacy & RAM Preset Sheet ---
 
-    fun openShieldSheet() {
+    fun openShieldSheet(onBack: (() -> Unit)? = null) {
+        panelOnBack = null
         panelOverlay?.visibility = View.GONE
         if (shieldOverlay == null) buildShieldOverlay()
+        shieldOnBack = onBack
         refreshShieldSheet()
         shieldOverlay?.visibility = View.VISIBLE
         callbacks.onVisibilityChanged(true)
@@ -809,6 +1238,15 @@ class QuellOverlays(
                 LinearLayout.LayoutParams.WRAP_CONTENT
             ).apply { bottomMargin = dp(12) }
         }
+        val backBtn = ImageView(context).apply {
+            setImageResource(R.drawable.ic_chevron_left)
+            contentDescription = "Назад в настройки"
+            scaleType = ImageView.ScaleType.CENTER_INSIDE
+            setPadding(dp(10), dp(10), dp(10), dp(10))
+            layoutParams = LinearLayout.LayoutParams(dp(44), dp(44))
+            visibility = View.GONE
+            setOnClickListener { navigateBack() }
+        }
         val title = TextView(context).apply {
             text = "Щит Quell, приватность и ОЗУ"
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 18.5f)
@@ -821,10 +1259,12 @@ class QuellOverlays(
             gravity = Gravity.CENTER
             layoutParams = LinearLayout.LayoutParams(dp(44), dp(44))
             setOnClickListener {
+                shieldOnBack = null
                 overlay.visibility = View.GONE
                 callbacks.onVisibilityChanged(isAnyVisible())
             }
         }
+        header.addView(backBtn)
         header.addView(title)
         header.addView(closeBtn)
         col.addView(header)
@@ -832,7 +1272,10 @@ class QuellOverlays(
         val scroll = ScrollView(context).apply {
             layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f)
         }
-        val body = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
+        val body = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(0, 0, 0, dp(24))
+        }
         scroll.addView(body)
         col.addView(scroll)
 
@@ -846,6 +1289,7 @@ class QuellOverlays(
         )
         shieldOverlay = overlay
         shieldCol = col
+        shieldBack = backBtn
         shieldTitle = title
         shieldClose = closeBtn
         shieldBody = body
@@ -854,7 +1298,9 @@ class QuellOverlays(
     private fun refreshShieldSheet() {
         val body = shieldBody ?: return
         val pal = ThemePalette.from(callbacks.currentTheme())
-        shieldOverlay?.setBackgroundColor(pal.sheetFill)
+        shieldOverlay?.setBackgroundColor(pal.sheetBase)
+        shieldBack?.visibility = if (shieldOnBack != null) View.VISIBLE else View.GONE
+        shieldBack?.setColorFilter(pal.textPrimary)
         shieldTitle?.setTextColor(pal.textPrimary)
         shieldClose?.setTextColor(pal.textMuted)
         body.removeAllViews()
@@ -893,7 +1339,9 @@ class QuellOverlays(
             val siteProtected = state.enabled && !state.hostWhitelisted
             val subtitle = when {
                 !state.enabled -> "Глобальная защита отключена"
+                callbacks.isCurrentTabPrivate() && state.hostWhitelisted -> "Исключение только на эту приватную сессию"
                 state.hostWhitelisted -> "Сайт в исключениях"
+                callbacks.isCurrentTabPrivate() -> "Приватный режим: изменение не сохраняется на диск"
                 else -> "Реклама и трекеры блокируются"
             }
             body.addView(
@@ -911,6 +1359,17 @@ class QuellOverlays(
                 )
             )
         }
+
+        // Site permissions manager (backed by GeckoView StorageController)
+        body.addView(
+            buildActionCard(
+                pal = pal,
+                title = "Разрешения сайтов",
+                subtitle = "Просмотр и отзыв сохранённых разрешений (камера, микрофон, геолокация и др.)",
+                pillText = "Открыть",
+                onClick = { openSitePermissionsDialog() }
+            )
+        )
 
         // Subscription updater
         body.addView(
@@ -957,6 +1416,14 @@ class QuellOverlays(
                 }
             )
         )
+
+        val paused = core.preferences().pauseHistory
+        body.addView(buildToggleCard(pal, "Запоминать страницы",
+            if (paused) "История приостановлена. Открытые вкладки сохраняются."
+            else "Только в обычных вкладках", !paused) {
+            core.pauseHistory(!paused)
+            refreshShieldSheet()
+        })
 
         // Hide history in private mode
         body.addView(
@@ -1030,15 +1497,16 @@ class QuellOverlays(
         }
     }
 
-    private fun styleCapsuleTab(pal: ThemePalette, btn: TextView, active: Boolean) {
+    private fun styleCapsuleTab(pal: ThemePalette, btn: ImageView, active: Boolean) {
+        btn.isSelected = active
         if (active) {
-            btn.setTextColor(pal.accentOn)
+            btn.setColorFilter(pal.accentOn)
             btn.background = GradientDrawable().apply {
                 setColor(pal.accent)
                 cornerRadius = dp(999).toFloat()
             }
         } else {
-            btn.setTextColor(pal.textMuted)
+            btn.setColorFilter(pal.textMuted)
             btn.background = null
         }
     }
@@ -1153,19 +1621,69 @@ class QuellOverlays(
         addView(pill)
     }
 
+    private fun openSitePermissionsDialog() {
+        callbacks.onListSitePermissions { perms ->
+            if (!callbacks.isCoreOpen() || shieldOverlay?.visibility != View.VISIBLE) return@onListSitePermissions
+            val permsSheet = sheet("Разрешения сайтов")
+            if (perms.isEmpty()) {
+                permsSheet.caption("Сохранённых разрешений сайтов пока нет.")
+            } else {
+                permsSheet.caption("Нажмите на запись, чтобы сбросить разрешение к повторному запросу.")
+                for (perm in perms) {
+                    val label = when (perm.permission) {
+                        org.mozilla.geckoview.GeckoSession.PermissionDelegate.PERMISSION_GEOLOCATION -> "Геолокация"
+                        org.mozilla.geckoview.GeckoSession.PermissionDelegate.PERMISSION_DESKTOP_NOTIFICATION -> "Уведомления"
+                        org.mozilla.geckoview.GeckoSession.PermissionDelegate.PERMISSION_PERSISTENT_STORAGE -> "Постоянное хранилище"
+                        org.mozilla.geckoview.GeckoSession.PermissionDelegate.PERMISSION_XR -> "XR / VR-устройства"
+                        org.mozilla.geckoview.GeckoSession.PermissionDelegate.PERMISSION_AUTOPLAY_INAUDIBLE -> "Автовоспроизведение без звука"
+                        org.mozilla.geckoview.GeckoSession.PermissionDelegate.PERMISSION_AUTOPLAY_AUDIBLE -> "Автозвук"
+                        org.mozilla.geckoview.GeckoSession.PermissionDelegate.PERMISSION_MEDIA_KEY_SYSTEM_ACCESS -> "DRM-медиа"
+                        org.mozilla.geckoview.GeckoSession.PermissionDelegate.PERMISSION_TRACKING -> "Исключение трекинга"
+                        org.mozilla.geckoview.GeckoSession.PermissionDelegate.PERMISSION_STORAGE_ACCESS -> "Доступ к хранилищу (cookies)"
+                        org.mozilla.geckoview.GeckoSession.PermissionDelegate.PERMISSION_LOCAL_DEVICE_ACCESS -> "Локальные устройства"
+                        org.mozilla.geckoview.GeckoSession.PermissionDelegate.PERMISSION_LOCAL_NETWORK_ACCESS -> "Локальная сеть"
+                        else -> "Разрешение #${perm.permission}"
+                    }
+                    val stateText = if (perm.value == org.mozilla.geckoview.GeckoSession.PermissionDelegate.ContentPermission.VALUE_ALLOW) {
+                        "Разрешено"
+                    } else {
+                        "Запрещено"
+                    }
+                    val cleanUri = org.quell.browser.gecko.GeckoHost.stripControlsAndBidi(perm.uri, 80)
+                    permsSheet.row(cleanUri, R.drawable.ic_shield, "$label · $stateText") {
+                        callbacks.onResetSitePermission(perm) { ok ->
+                            message(if (ok) "Разрешение сброшено" else "Не удалось сбросить разрешение")
+                        }
+                    }
+                }
+            }
+            permsSheet.show()
+        }
+    }
+
     private fun buildLinkCard(
         pal: ThemePalette,
         primary: String,
         secondary: String,
+        leadingIcon: Int? = null,
         onOpen: () -> Unit,
         onRemove: (() -> Unit)?
     ): View = LinearLayout(context).apply {
         orientation = LinearLayout.HORIZONTAL
         gravity = Gravity.CENTER_VERTICAL
-        setPadding(dp(16), dp(10), dp(10), dp(10))
+        setPadding(dp(if (leadingIcon != null) 12 else 16), dp(10), dp(10), dp(10))
         background = cardDrawable(pal, false)
         layoutParams = cardLayoutParams()
         setOnClickListener { onOpen() }
+
+        if (leadingIcon != null) {
+            addView(ImageView(context).apply {
+                setImageResource(leadingIcon)
+                setColorFilter(pal.textMuted)
+                scaleType = ImageView.ScaleType.CENTER_INSIDE
+                layoutParams = LinearLayout.LayoutParams(dp(22), dp(22)).apply { marginEnd = dp(12) }
+            })
+        }
 
         val col = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
@@ -1190,7 +1708,7 @@ class QuellOverlays(
         if (onRemove != null) {
             addView(TextView(context).apply {
                 text = "×"
-                contentDescription = "Удалить закладку"
+                contentDescription = "Удалить запись"
                 setTextColor(pal.textMuted)
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 20f)
                 gravity = Gravity.CENTER
@@ -1200,16 +1718,43 @@ class QuellOverlays(
         }
     }
 
-    private fun emptyStateText(pal: ThemePalette, msg: String): View = TextView(context).apply {
-        text = msg
-        setTextColor(pal.textMuted)
-        setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
-        gravity = Gravity.CENTER
-        setPadding(dp(20), dp(40), dp(20), dp(40))
+    private fun emptyStateText(pal: ThemePalette, msg: String, iconRes: Int? = null): View {
+        if (iconRes == null) {
+            return TextView(context).apply {
+                text = msg
+                setTextColor(pal.textMuted)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+                gravity = Gravity.CENTER
+                setPadding(dp(20), dp(40), dp(20), dp(40))
+            }
+        }
+        return LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            setPadding(dp(24), dp(44), dp(24), dp(28))
+            addView(FrameLayout(context).apply {
+                background = GradientDrawable().apply {
+                    shape = GradientDrawable.OVAL
+                    setColor(pal.cardBase)
+                    setStroke(dp(1), pal.dividerStrong)
+                }
+                addView(ImageView(context).apply {
+                    setImageResource(iconRes)
+                    setColorFilter(pal.textMuted)
+                    scaleType = ImageView.ScaleType.CENTER_INSIDE
+                }, FrameLayout.LayoutParams(dp(38), dp(38), Gravity.CENTER))
+            }, LinearLayout.LayoutParams(dp(84), dp(84)).apply { bottomMargin = dp(18) })
+            addView(TextView(context).apply {
+                text = msg
+                setTextColor(pal.textMuted)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+                gravity = Gravity.CENTER
+            })
+        }
     }
 
     private fun cardDrawable(pal: ThemePalette, highlighted: Boolean): GradientDrawable = GradientDrawable().apply {
-        setColor(pal.cardFill)
+        setColor(pal.cardBase)
         cornerRadius = dp(16).toFloat()
         setStroke(dp(1), if (highlighted) pal.accent else pal.dividerStrong)
     }

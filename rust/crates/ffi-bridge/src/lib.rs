@@ -1,8 +1,8 @@
 use adblock_net::{AdblockEngine, MatchOutcome, ShieldExport};
 use anyhow::{bail, Result};
 use core_storage::{
-    BookmarkRecord, DownloadRecord, ExtensionRecord, HistoryRecord, PrivacyConfig, Storage,
-    TabRecord, ThemeConfig,
+    BookmarkRecord, DownloadRecord, ExtensionRecord, HistoryRecord, LibraryItem, PageLibraryState,
+    PrivacyConfig, Storage, TabRecord, ThemeConfig,
 };
 use ext_converter::{
     inspect_xpi, parse_store_input, verify_and_convert_crx, CrxConversionReport,
@@ -18,6 +18,48 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, CString};
 use std::os::raw::c_char;
 use std::sync::Mutex;
+
+#[derive(Debug, Default, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum SearchEngine {
+    #[default]
+    DuckDuckGo,
+    Google,
+    Yandex,
+    Bing,
+    Brave,
+    Startpage,
+    Qwant,
+    Ecosia,
+    Kagi,
+    Mojeek,
+}
+
+impl SearchEngine {
+    fn template(self) -> Option<&'static str> {
+        match self {
+            Self::DuckDuckGo => None,
+            Self::Google => Some("https://www.google.com/search?q=%s"),
+            Self::Yandex => Some("https://yandex.ru/search/?text=%s"),
+            Self::Bing => Some("https://www.bing.com/search?q=%s"),
+            Self::Brave => Some("https://search.brave.com/search?q=%s"),
+            Self::Startpage => Some("https://www.startpage.com/sp/search?query=%s"),
+            Self::Qwant => Some("https://www.qwant.com/?q=%s"),
+            Self::Ecosia => Some("https://www.ecosia.org/search?q=%s"),
+            Self::Kagi => Some("https://kagi.com/search?q=%s"),
+            Self::Mojeek => Some("https://www.mojeek.com/search?q=%s"),
+        }
+    }
+}
+
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BrowserPreferences {
+    engine: SearchEngine,
+    private_engine: SearchEngine,
+    pause_history: bool,
+    pinned: HashSet<String>,
+}
 
 #[derive(Debug, Deserialize)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
@@ -69,6 +111,11 @@ pub enum Command {
     SetRamPreset {
         preset: RamPreset,
     },
+    Library { reading: bool, query: String },
+    GetPageState { url: String },
+    SaveNote { id: Option<i64>, text: String },
+    SaveReading,
+    RemoveLibrary { id: i64 },
     ToggleBookmark {
         url: String,
         title: String,
@@ -106,6 +153,14 @@ pub enum Command {
         count: u64,
     },
     ClearHistory,
+    GetPreferences,
+    SetSearchEngine {
+        engine: SearchEngine,
+        #[serde(default)]
+        is_private: bool,
+    },
+    PauseHistory { paused: bool },
+    PinExtension { ext_id: String, pinned: bool },
     GetPrivacy,
     UpdatePrivacy {
         config: PrivacyConfig,
@@ -158,6 +213,7 @@ pub enum Command {
 #[derive(Debug, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ResponseData {
+    Preferences { preferences: BrowserPreferences },
     Bootstrap {
         active_tab: TabRecord,
         tab_count: usize,
@@ -193,6 +249,8 @@ pub enum ResponseData {
     Theme {
         config: ThemeConfig,
     },
+    LibraryItems { items: Vec<LibraryItem> },
+    PageState { state: PageLibraryState },
     BookmarkToggled {
         saved: bool,
     },
@@ -261,6 +319,7 @@ struct TabFlags {
 }
 
 pub struct QuellCore {
+    preferences: BrowserPreferences,
     storage: Storage,
     preset: RamPreset,
     live_tabs: HashSet<i64>,
@@ -276,6 +335,8 @@ pub struct QuellCore {
     ext_dir: Option<std::path::PathBuf>,
     shield_enabled: bool,
     shield_whitelist: HashSet<String>,
+    private_shield_whitelist: HashSet<String>,
+    last_recorded_url: HashMap<i64, String>,
     shield_total_blocked: u64,
     filters_updated_ms: i64,
 }
@@ -283,6 +344,10 @@ pub struct QuellCore {
 impl QuellCore {
     pub fn open(db_path: &str) -> Result<Self> {
         let storage = Storage::open(db_path)?;
+        let preferences = storage
+            .get_setting("browser_preferences")?
+            .and_then(|json| serde_json::from_str::<BrowserPreferences>(&json).ok())
+            .unwrap_or_default();
         let preset = storage
             .get_setting("ram_preset")?
             .and_then(|s| serde_json::from_str(&s).ok())
@@ -312,6 +377,7 @@ impl QuellCore {
             .parent()
             .map(|p| p.join("extensions"));
         Ok(Self {
+            preferences,
             storage,
             preset,
             live_tabs: HashSet::new(),
@@ -325,6 +391,8 @@ impl QuellCore {
             ext_dir,
             shield_enabled,
             shield_whitelist,
+            private_shield_whitelist: HashSet::new(),
+            last_recorded_url: HashMap::new(),
             shield_total_blocked,
             filters_updated_ms,
         })
@@ -332,6 +400,7 @@ impl QuellCore {
 
     pub fn open_in_memory() -> Result<Self> {
         Ok(Self {
+            preferences: BrowserPreferences::default(),
             storage: Storage::open_in_memory()?,
             preset: RamPreset::default(),
             live_tabs: HashSet::new(),
@@ -345,6 +414,8 @@ impl QuellCore {
             ext_dir: None,
             shield_enabled: true,
             shield_whitelist: HashSet::new(),
+            private_shield_whitelist: HashSet::new(),
+            last_recorded_url: HashMap::new(),
             shield_total_blocked: 0,
             filters_updated_ms: 0,
         })
@@ -406,7 +477,12 @@ impl QuellCore {
                 })
             }
             Command::ResolveAndNavigate { tab_id, raw_input } => {
-                let resolved = resolve_input(&raw_input, None);
+                let eng = if tab_id < 0 {
+                    self.preferences.private_engine
+                } else {
+                    self.preferences.engine
+                };
+                let resolved = resolve_input(&raw_input, eng.template());
                 let mut effects = Vec::new();
                 if let ResolvedNavigation::OpenUrl { ref url }
                 | ResolvedNavigation::Search { ref url, .. } = resolved
@@ -458,8 +534,16 @@ impl QuellCore {
                         false
                     }
                 } else if self.storage.get_tab(tab_id)?.is_some() {
+                    let same_url = self.last_recorded_url.get(&tab_id).map(String::as_str) == Some(clean.as_str());
                     self.storage.update_tab_navigation(tab_id, &clean, &title)?;
-                    self.storage.record_history(&clean, &title)?;
+                    if !self.preferences.pause_history {
+                        if !same_url {
+                            self.storage.record_history(&clean, &title)?;
+                            self.last_recorded_url.insert(tab_id, clean);
+                        } else if !title.is_empty() {
+                            self.storage.update_history_title(&clean, &title)?;
+                        }
+                    }
                     true
                 } else {
                     false
@@ -601,6 +685,9 @@ impl QuellCore {
                 let mut effects = vec![EngineEffect::EvictAndClose { tab_id }];
                 let next_active = if tab_id < 0 {
                     self.private_tabs.remove(&tab_id);
+                    if self.private_tabs.is_empty() {
+                        self.private_shield_whitelist.clear();
+                    }
                     if was_active {
                         if let Some(next_priv) = self.private_tabs.values().max_by_key(|t| t.last_active_ms).map(|t| t.id) {
                             for (id, pt) in self.private_tabs.iter_mut() {
@@ -694,9 +781,36 @@ impl QuellCore {
                     yaml: generate_geckoview_config_yaml(preset, active_user_exts),
                 })
             }
-            Command::ToggleBookmark { url, title } => Ok(ResponseData::BookmarkToggled {
-                saved: self.storage.toggle_bookmark(&url, &title)?,
+            Command::Library { reading, query } => Ok(ResponseData::LibraryItems {
+                items: self.storage.library(reading, &query)?,
             }),
+            Command::GetPageState { url } => {
+                let clean = omnibox_sec::strip_tracking_params(&url);
+                Ok(ResponseData::PageState {
+                    state: self.storage.page_library_state(&clean)?,
+                })
+            }
+            Command::SaveNote { id, text } => {
+                self.require_normal_tab()?;
+                self.storage.save_note(id, &text)?;
+                Ok(ResponseData::Ok)
+            }
+            Command::SaveReading => {
+                let tab = self.require_normal_tab()?;
+                self.storage.save_reading(&tab.title, tab.url.as_deref().unwrap_or_default())?;
+                Ok(ResponseData::Ok)
+            }
+            Command::RemoveLibrary { id } => {
+                self.require_normal_tab()?;
+                self.storage.remove_library(id)?;
+                Ok(ResponseData::Ok)
+            }
+            Command::ToggleBookmark { url, title } => {
+                let clean = omnibox_sec::strip_tracking_params(&url);
+                Ok(ResponseData::BookmarkToggled {
+                    saved: self.storage.toggle_bookmark(&clean, &title)?,
+                })
+            }
             Command::ListBookmarks { limit } => Ok(ResponseData::Bookmarks {
                 items: self.storage.list_bookmarks(limit.unwrap_or(50))?,
             }),
@@ -736,9 +850,9 @@ impl QuellCore {
                 page_url,
                 is_private,
             } => {
+                let effective = self.effective_whitelist(is_private);
                 let outcome = if self.shield_enabled {
-                    self.adblock
-                        .check(&url, page_url.as_deref(), &self.shield_whitelist)
+                    self.adblock.check(&url, page_url.as_deref(), effective)
                 } else {
                     MatchOutcome {
                         blocked: false,
@@ -768,20 +882,31 @@ impl QuellCore {
             }
             Command::ToggleShieldSite { host } => {
                 let clean = normalize_host(&host);
+                let is_private = self.active_tab_id.unwrap_or(0) < 0;
                 if !clean.is_empty() {
-                    if let Some(matched) = matching_whitelist_entry(&clean, &self.shield_whitelist) {
-                        self.shield_whitelist.remove(&matched);
+                    if is_private {
+                        if let Some(matched) =
+                            matching_whitelist_entry(&clean, &self.private_shield_whitelist)
+                        {
+                            self.private_shield_whitelist.remove(&matched);
+                        } else {
+                            self.private_shield_whitelist.insert(clean);
+                        }
                     } else {
-                        self.shield_whitelist.insert(clean);
+                        if let Some(matched) = matching_whitelist_entry(&clean, &self.shield_whitelist) {
+                            self.shield_whitelist.remove(&matched);
+                        } else {
+                            self.shield_whitelist.insert(clean);
+                        }
+                        let mut list: Vec<String> = self.shield_whitelist.iter().cloned().collect();
+                        list.sort();
+                        self.storage
+                            .set_setting("shield_whitelist", &serde_json::to_string(&list)?)?;
+                        self.storage.set_setting(
+                            "shield_total_blocked",
+                            &self.shield_total_blocked.to_string(),
+                        )?;
                     }
-                    let mut list: Vec<String> = self.shield_whitelist.iter().cloned().collect();
-                    list.sort();
-                    self.storage
-                        .set_setting("shield_whitelist", &serde_json::to_string(&list)?)?;
-                    self.storage.set_setting(
-                        "shield_total_blocked",
-                        &self.shield_total_blocked.to_string(),
-                    )?;
                 }
                 Ok(self.build_shield_state(Some(&host)))
             }
@@ -802,6 +927,33 @@ impl QuellCore {
                 self.storage.clear_history()?;
                 Ok(ResponseData::Ok)
             }
+            Command::GetPreferences => Ok(ResponseData::Preferences {
+                preferences: self.preferences.clone(),
+            }),
+            Command::SetSearchEngine { engine, is_private } => {
+                self.update_preferences(|prefs| {
+                    if is_private {
+                        prefs.private_engine = engine;
+                    } else {
+                        prefs.engine = engine;
+                    }
+                })
+            }
+            Command::PauseHistory { paused } => {
+                self.update_preferences(|prefs| prefs.pause_history = paused)
+            }
+            Command::PinExtension { ext_id, pinned } => {
+                if pinned && !self.storage.list_extensions()?.iter().any(|e| e.ext_id == ext_id) {
+                    bail!("Unknown extension");
+                }
+                self.update_preferences(|prefs| {
+                    if pinned {
+                        prefs.pinned.insert(ext_id);
+                    } else {
+                        prefs.pinned.remove(&ext_id);
+                    }
+                })
+            }
             Command::GetPrivacy => Ok(ResponseData::Privacy {
                 config: self.storage.get_privacy()?,
             }),
@@ -819,6 +971,7 @@ impl QuellCore {
                     self.private_tabs.remove(&id);
                     effects.push(EngineEffect::EvictAndClose { tab_id: id });
                 }
+                self.private_shield_whitelist.clear();
                 let next_active = self.storage.ensure_initial_tab()?;
                 self.active_tab_id = Some(next_active.id);
                 if next_active.url.is_some() || next_active.session_state.is_some() {
@@ -892,6 +1045,10 @@ impl QuellCore {
                 self.storage.clear_history()?;
                 self.storage.clear_downloads()?;
                 self.closed_tabs.clear();
+                self.shield_whitelist.clear();
+                self.private_shield_whitelist.clear();
+                self.last_recorded_url.clear();
+                self.storage.set_setting("shield_whitelist", "[]")?;
                 Ok(ResponseData::Ok)
             }
             Command::ReloadFilterLists { paths } => {
@@ -977,6 +1134,9 @@ impl QuellCore {
             }
             Command::RemoveExtension { ext_id } => {
                 self.storage.remove_extension(&ext_id)?;
+                if self.preferences.pinned.contains(&ext_id) {
+                    self.update_preferences(|prefs| { prefs.pinned.remove(&ext_id); })?;
+                }
                 self.build_extensions_response()
             }
         }
@@ -1048,6 +1208,21 @@ impl QuellCore {
         Ok(items)
     }
 
+    fn update_preferences(&mut self, edit: impl FnOnce(&mut BrowserPreferences)) -> Result<ResponseData> {
+        let mut next = self.preferences.clone();
+        edit(&mut next);
+        self.storage.set_setting("browser_preferences", &serde_json::to_string(&next)?)?;
+        self.preferences = next.clone();
+        Ok(ResponseData::Preferences { preferences: next })
+    }
+
+    fn require_normal_tab(&self) -> Result<TabRecord> {
+        match self.current_active_tab()? {
+            Some(tab) if !tab.is_private => Ok(tab),
+            _ => bail!("A non-private tab is required"),
+        }
+    }
+
     fn current_active_tab(&self) -> Result<Option<TabRecord>> {
         match self.active_tab_id {
             Some(id) if id < 0 => Ok(self.private_tabs.get(&id).cloned()),
@@ -1056,20 +1231,34 @@ impl QuellCore {
         }
     }
 
+    fn effective_whitelist(&self, is_private: bool) -> &HashSet<String> {
+        if is_private {
+            &self.private_shield_whitelist
+        } else {
+            &self.shield_whitelist
+        }
+    }
+
     fn build_shield_state(&self, host: Option<&str>) -> ResponseData {
+        let is_private = self.active_tab_id.unwrap_or(0) < 0;
+        let wl = self.effective_whitelist(is_private);
         let host_whitelisted = host
             .map(normalize_host)
             .filter(|h| !h.is_empty())
-            .map(|h| matching_whitelist_entry(&h, &self.shield_whitelist).is_some())
+            .map(|h| matching_whitelist_entry(&h, wl).is_some())
             .unwrap_or(false);
+        let mut export = self
+            .adblock
+            .export_for_extension(self.shield_enabled, &self.shield_whitelist);
+        let mut priv_wl: Vec<String> = self.private_shield_whitelist.iter().cloned().collect();
+        priv_wl.sort();
+        export.private_whitelist = priv_wl;
         ResponseData::ShieldState {
             enabled: self.shield_enabled,
             host_whitelisted,
             total_blocked: self.shield_total_blocked,
             rule_count: self.adblock.rule_count(),
-            export: self
-                .adblock
-                .export_for_extension(self.shield_enabled, &self.shield_whitelist),
+            export,
         }
     }
 
@@ -1207,6 +1396,54 @@ pub unsafe extern "C" fn quell_core_close(handle: *mut CoreHandle) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn search_choices_are_independent_for_normal_and_private_tabs() -> Result<()> {
+        let mut core = QuellCore::open_in_memory()?;
+        let mut dispatch = |cmd: serde_json::Value| -> Result<serde_json::Value> {
+            let response: serde_json::Value = serde_json::from_str(&core.dispatch_json(&cmd.to_string()))?;
+            assert_eq!(response["ok"], true, "{response}");
+            Ok(response["data"].clone())
+        };
+        let normal = dispatch(serde_json::json!({"cmd":"bootstrap"}))?["active_tab"]["id"].as_i64().unwrap();
+        let private = dispatch(serde_json::json!({"cmd":"create_tab","is_private":true}))?["active_tab"]["id"].as_i64().unwrap();
+        let choices = [
+            ("duck_duck_go", "duckduckgo.com"), ("google", "www.google.com"),
+            ("yandex", "yandex.ru"), ("bing", "www.bing.com"), ("brave", "search.brave.com"),
+            ("startpage", "www.startpage.com"), ("qwant", "www.qwant.com"),
+            ("ecosia", "www.ecosia.org"), ("kagi", "kagi.com"), ("mojeek", "www.mojeek.com"),
+        ];
+        for (i, (engine, domain)) in choices.iter().enumerate() {
+            let (other, other_domain) = choices[(i + 1) % choices.len()];
+            for (name, private_mode) in [(*engine, false), (other, true)] {
+                dispatch(serde_json::json!({"cmd":"set_search_engine", "engine":name, "is_private":private_mode}))?;
+            }
+            for (tab, expected) in [(normal, *domain), (private, other_domain)] {
+                let nav = dispatch(serde_json::json!({
+                    "cmd":"resolve_and_navigate", "tab_id":tab, "raw_input":"quell search"
+                }))?;
+                let url = nav["resolved"]["url"].as_str().unwrap();
+                assert!(url.starts_with(&format!("https://{expected}/")), "{url}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn shield_exceptions_are_isolated_between_profiles() -> Result<()> {
+        let mut core = QuellCore::open_in_memory()?;
+        core.handle(Command::Bootstrap)?;
+        core.handle(Command::ToggleShieldSite { host: "regular.example".into() })?;
+        core.handle(Command::CreateTab { is_private: true, is_popup: false, initial_url: None })?;
+        core.handle(Command::ToggleShieldSite { host: "private.example".into() })?;
+        assert!(!core.effective_whitelist(true).contains("regular.example"));
+        assert!(!core.effective_whitelist(false).contains("private.example"));
+        assert!(core.effective_whitelist(true).contains("private.example"));
+        core.handle(Command::CloseAllPrivateTabs)?;
+        assert!(core.effective_whitelist(true).is_empty());
+        assert!(core.effective_whitelist(false).contains("regular.example"));
+        Ok(())
+    }
 
     #[test]
     fn full_vertical_slice_json_dispatch() -> Result<()> {

@@ -30,6 +30,13 @@ data class UserExtensionInfo(
     val hasAction: Boolean,
     val optionsPageUrl: String?,
     val allowedInPrivateBrowsing: Boolean,
+    val incognitoMode: String = "",
+    val requiredPermissions: List<String> = emptyList(),
+    val requiredOrigins: List<String> = emptyList(),
+    val optionalPermissions: List<String> = emptyList(),
+    val grantedOptionalPermissions: List<String> = emptyList(),
+    val optionalOrigins: List<String> = emptyList(),
+    val grantedOptionalOrigins: List<String> = emptyList(),
 )
 
 /**
@@ -56,7 +63,7 @@ class GeckoHost(
         fun onAudioStateChanged(tabId: Long, isPlaying: Boolean)
         fun shouldBlockSubframe(tabId: Long, url: String, triggerUri: String?): Boolean
         fun onShieldBlocked(count: Long, source: String)
-        fun isProtectionEnabledForUrl(url: String?): Boolean
+        fun isProtectionEnabledForUrl(url: String?, isPrivate: Boolean): Boolean
         fun onDownloadRequest(
             url: String,
             mimeType: String,
@@ -83,6 +90,10 @@ class GeckoHost(
             dataCollection: List<String>,
             onDecision: (Boolean) -> Unit
         )
+        fun onStorePageReady()
+        fun onStoreButtonStatus(replaced: Boolean, pageUrl: String, isPrivate: Boolean)
+        fun onStoreInstallClick(pageUrl: String, action: String, isPrivate: Boolean)
+        fun onScrollChanged(tabId: Long, scrollY: Int) {}
     }
 
     private val appContext = context.applicationContext
@@ -99,7 +110,7 @@ class GeckoHost(
         latestShieldConfig = initialShieldConfig
         if (sharedRuntime != null) {
             pushShieldConfigToPort(shieldPort, initialShieldConfig)
-            syncUserExtensions(sharedRuntime!!)
+            sharedRuntime?.let { syncUserExtensions(it) }
         }
     }
 
@@ -135,6 +146,13 @@ class GeckoHost(
                     hasAction = action != null && (action.enabled != false),
                     optionsPageUrl = meta.optionsPageUrl?.takeIf { it.isNotBlank() },
                     allowedInPrivateBrowsing = meta.allowedInPrivateBrowsing,
+                    incognitoMode = meta.incognito.orEmpty(),
+                    requiredPermissions = meta.requiredPermissions.orEmpty().toList(),
+                    requiredOrigins = meta.requiredOrigins.orEmpty().toList(),
+                    optionalPermissions = meta.optionalPermissions.orEmpty().toList(),
+                    grantedOptionalPermissions = meta.grantedOptionalPermissions.orEmpty().toList(),
+                    optionalOrigins = meta.optionalOrigins.orEmpty().toList(),
+                    grantedOptionalOrigins = meta.grantedOptionalOrigins.orEmpty().toList(),
                 )
             }
 
@@ -224,13 +242,15 @@ class GeckoHost(
         }
         res.accept(
             { updated ->
-                if (updated != null) {
-                    registerUserExtension(updated)
+                if (updated == null) {
+                    android.util.Log.w("QuellDiag", "toggleExtension($enabled) returned null")
+                    syncUserExtensions(rt) { onDone(false) }
+                    return@accept
                 }
+                registerUserExtension(updated)
                 if (!enabled) {
                     userActions.remove(ext.id)
                 }
-                activeCallbacks?.onExtensionsChanged()
                 onDone(true)
             },
             { err ->
@@ -242,7 +262,7 @@ class GeckoHost(
 
     fun uninstallExtension(extId: String, onDone: (Boolean) -> Unit) {
         val rt = runtime
-        if (extId == SHIELD_EXT_ID) return onDone(false)
+        if (extId.equals(SHIELD_EXT_ID, ignoreCase = true)) return onDone(false)
         rt.webExtensionController.list().accept({ installed ->
             if (installed == null) return@accept onDone(false)
             val ext = installed.firstOrNull { it.id == extId }
@@ -258,6 +278,7 @@ class GeckoHost(
     }
 
     fun triggerExtensionAction(extId: String): Boolean {
+        if (activeExtSession?.isOpen != true) return false
         val ext = userExtensions[extId] ?: return false
         if (!canUseExtension(ext)) return false
         val action = userActions[extId] ?: return false
@@ -276,6 +297,135 @@ class GeckoHost(
         if (!canUseExtension(ext) || !isExtensionUrl(ext, url)) return false
         callbacks.onOpenExtensionTab(url)
         return true
+    }
+
+    fun setExtensionPrivateAllowed(extId: String, allowed: Boolean, onDone: (Boolean) -> Unit) {
+        if (extId.equals(SHIELD_EXT_ID, ignoreCase = true)) return onDone(false)
+        val rt = runtime
+        val ext = userExtensions[extId]
+        if (ext == null) {
+            syncUserExtensions(rt) {
+                val refreshed = userExtensions[extId]
+                if (refreshed == null) onDone(false) else setPrivateAllowedInternal(rt, refreshed, allowed, onDone)
+            }
+            return
+        }
+        setPrivateAllowedInternal(rt, ext, allowed, onDone)
+    }
+
+    private fun setPrivateAllowedInternal(
+        rt: GeckoRuntime,
+        ext: WebExtension,
+        allowed: Boolean,
+        onDone: (Boolean) -> Unit
+    ) {
+        if (allowed && ext.metaData.incognito.equals("not_allowed", ignoreCase = true)) {
+            return onDone(false)
+        }
+        rt.webExtensionController.setAllowedInPrivateBrowsing(ext, allowed).accept(
+            { updated ->
+                if (updated == null) {
+                    syncUserExtensions(rt) { onDone(false) }
+                    return@accept
+                }
+                registerUserExtension(updated)
+                onDone(true)
+            },
+            { err ->
+                android.util.Log.w("QuellDiag", "setAllowedInPrivateBrowsing(${ext.id}, $allowed) failed: ${err?.message}")
+                onDone(false)
+            }
+        )
+    }
+
+    fun setExtensionOptionalAccess(
+        extId: String,
+        permissions: Array<String> = emptyArray(),
+        origins: Array<String> = emptyArray(),
+        grant: Boolean,
+        onDone: (Boolean) -> Unit
+    ) {
+        if (extId.equals(SHIELD_EXT_ID, ignoreCase = true)) return onDone(false)
+        if (permissions.isEmpty() && origins.isEmpty()) return onDone(false)
+        val rt = runtime
+        val ext = userExtensions[extId]
+        if (ext == null) {
+            syncUserExtensions(rt) {
+                val refreshed = userExtensions[extId]
+                if (refreshed == null) onDone(false) else setOptionalAccessInternal(rt, refreshed, permissions, origins, grant, onDone)
+            }
+            return
+        }
+        setOptionalAccessInternal(rt, ext, permissions, origins, grant, onDone)
+    }
+
+    private fun setOptionalAccessInternal(
+        rt: GeckoRuntime,
+        ext: WebExtension,
+        permissions: Array<String>,
+        origins: Array<String>,
+        grant: Boolean,
+        onDone: (Boolean) -> Unit
+    ) {
+        val extId = ext.id
+        // A site-specific grant can be narrower than the declared wildcard.
+        // Only add declared permissions, but remove precisely what Gecko granted.
+        val meta = ext.metaData
+        val allowedPerms = if (grant) meta.optionalPermissions else meta.grantedOptionalPermissions
+        val allowedOrigins = if (grant) meta.optionalOrigins else meta.grantedOptionalOrigins
+        if (!permissions.all { it in allowedPerms.orEmpty() } || !origins.all { it in allowedOrigins.orEmpty() }) {
+            return onDone(false)
+        }
+        val req = if (grant) {
+            rt.webExtensionController.addOptionalPermissions(extId, permissions, origins, emptyArray())
+        } else {
+            rt.webExtensionController.removeOptionalPermissions(extId, permissions, origins, emptyArray())
+        }
+        req.accept(
+            { updated ->
+                if (updated == null) {
+                    syncUserExtensions(rt) { onDone(false) }
+                    return@accept
+                }
+                registerUserExtension(updated)
+                onDone(true)
+            },
+            { err ->
+                android.util.Log.w("QuellDiag", "optionalAccess($extId, grant=$grant) failed: ${err?.message}")
+                onDone(false)
+            }
+        )
+    }
+
+    fun listSitePermissions(onResult: (List<GeckoSession.PermissionDelegate.ContentPermission>) -> Unit) {
+        val rt = runtime
+        rt.storageController.allPermissions.accept(
+            { list ->
+                val filtered = list.orEmpty().filter {
+                    it.value != GeckoSession.PermissionDelegate.ContentPermission.VALUE_PROMPT &&
+                        !it.privateMode
+                }
+                onResult(filtered)
+            },
+            { err ->
+                android.util.Log.w("QuellDiag", "getAllPermissions failed: ${err?.message}")
+                onResult(emptyList())
+            }
+        )
+    }
+
+    fun resetSitePermission(perm: GeckoSession.PermissionDelegate.ContentPermission, onDone: (Boolean) -> Unit) {
+        val rt = sharedRuntime ?: return onDone(false)
+        try {
+            rt.storageController.setPermission(
+                perm,
+                GeckoSession.PermissionDelegate.ContentPermission.VALUE_PROMPT
+            )
+            onDone(true)
+        } catch (e: Exception) {
+            android.util.Log.w("QuellDiag", "setPermission failed: ${e.message}")
+            onDone(false)
+        }
     }
 
     private fun markActiveExtensionSession(session: GeckoSession?) {
@@ -338,6 +488,11 @@ class GeckoHost(
     fun updateShieldConfig(config: JSONObject) {
         latestShieldConfig = config
         pushShieldConfigToPort(shieldPort, config)
+    }
+
+    fun pushStoreState(state: JSONObject) {
+        latestStoreState = state
+        pushStoreStateToPort(shieldPort, state)
     }
 
     fun setTrackingProtection(tabId: Long, enabled: Boolean) {
@@ -441,7 +596,7 @@ class GeckoHost(
     }
 
     fun loadUrl(tabId: Long, isPrivate: Boolean, url: String) {
-        val protect = callbacks.isProtectionEnabledForUrl(url)
+        val protect = callbacks.isProtectionEnabledForUrl(url, isPrivate)
         val session = getOrCreateSession(tabId, isPrivate, initialTrackingProtection = protect)
         session.settings.useTrackingProtection = protect
         attachedTabId = tabId
@@ -449,6 +604,13 @@ class GeckoHost(
         markActiveExtensionSession(session)
         geckoView?.let { bindSessionToView(it, session) }
         session.loadUri(url)
+    }
+
+    fun setHomeVisible(id: Long, home: Boolean) {
+        if (attachedTabId != id) return
+        val session = sessions[id]
+        session?.setActive(!home)
+        markActiveExtensionSession(if (home) null else session)
     }
 
     fun warmUp() {
@@ -486,7 +648,8 @@ class GeckoHost(
 
     fun goBack(tabId: Long): Boolean {
         if (canGoBack(tabId)) {
-            sessions[tabId]?.goBack()
+            val session = sessions[tabId]?.takeIf { it.isOpen } ?: return false
+            session.goBack()
             return true
         }
         return false
@@ -544,7 +707,7 @@ class GeckoHost(
         val restored = getOrCreateSession(
             tabId,
             tab.isPrivate,
-            initialTrackingProtection = callbacks.isProtectionEnabledForUrl(tab.url)
+            initialTrackingProtection = callbacks.isProtectionEnabledForUrl(tab.url, tab.isPrivate)
         )
         restored.setActive(true)
         markActiveExtensionSession(restored)
@@ -634,7 +797,7 @@ class GeckoHost(
                     }
                 }
                 if (lowerUri.startsWith("http://") || lowerUri.startsWith("https://")) {
-                    s.settings.useTrackingProtection = callbacks.isProtectionEnabledForUrl(uri)
+                    s.settings.useTrackingProtection = callbacks.isProtectionEnabledForUrl(uri, s.settings.usePrivateMode)
                 }
                 return GeckoResult.fromValue(AllowOrDeny.ALLOW)
             }
@@ -675,6 +838,21 @@ class GeckoHost(
             }
 
             override fun onNewSession(s: GeckoSession, uri: String): GeckoResult<GeckoSession> {
+                if (attachedTabId != tabId) {
+                    return GeckoResult.fromValue(null)
+                }
+                val lowerUri = uri.lowercase()
+                val allowedPopup = lowerUri == "about:blank" ||
+                    lowerUri.startsWith("https://") ||
+                    lowerUri.startsWith("http://")
+                if (!allowedPopup) {
+                    return GeckoResult.fromValue(null)
+                }
+                val nowMs = android.os.SystemClock.elapsedRealtime()
+                if (nowMs - lastPopupTabOpenMs < 750L) {
+                    return GeckoResult.fromValue(null)
+                }
+                lastPopupTabOpenMs = nowMs
                 val newId = callbacks.onOpenNewTabRequest(uri, isPrivate)
                 // Normal tab IDs are >= 1, private tab IDs are <= -1; 0L is the failure sentinel.
                 if (newId == 0L) {
@@ -686,7 +864,7 @@ class GeckoHost(
                     newId,
                     isPrivate,
                     openImmediately = false,
-                    initialTrackingProtection = callbacks.isProtectionEnabledForUrl(uri)
+                    initialTrackingProtection = callbacks.isProtectionEnabledForUrl(uri, isPrivate)
                 )
                 attachedTabId = newId
                 geckoView?.post {
@@ -802,6 +980,10 @@ class GeckoHost(
                 permissions: Array<out String>?,
                 callback: GeckoSession.PermissionDelegate.Callback
             ) {
+                if (attachedTabId != tabId) {
+                    callback.reject()
+                    return
+                }
                 if (permissions.isNullOrEmpty()) {
                     callback.grant()
                     return
@@ -908,6 +1090,7 @@ class GeckoHost(
         session.scrollDelegate = object : GeckoSession.ScrollDelegate {
             override fun onScrollChanged(s: GeckoSession, scrollX: Int, scrollY: Int) {
                 scrollYMap[tabId] = scrollY.toDouble()
+                callbacks.onScrollChanged(tabId, scrollY)
             }
         }
 
@@ -973,6 +1156,14 @@ class GeckoHost(
             .replace("'", "&#39;")
 
     companion object {
+        fun stripControlsAndBidi(raw: String, maxChars: Int = 120): String =
+            raw.replace(Regex("[\\r\\n\\t\\u0000-\\u001F\\u007F-\\u009F\\u00AD\\u061C\\u200B-\\u200F\\u2028-\\u202E\\u2060\\u2066-\\u2069\\uFEFF]"), "")
+                .trim()
+                .take(maxChars)
+
+        @Volatile
+        private var lastPopupTabOpenMs: Long = 0L
+
         private const val SHIELD_EXT_ID = "quell-shield@quell.browser"
 
         @Volatile
@@ -986,6 +1177,8 @@ class GeckoHost(
         @Volatile
         private var latestShieldConfig: JSONObject = JSONObject()
         @Volatile
+        private var latestStoreState: JSONObject? = null
+        @Volatile
         private var activeCallbacks: Callbacks? = null
         @Volatile
         private var activeHost: GeckoHost? = null
@@ -994,6 +1187,8 @@ class GeckoHost(
         @Volatile
         private var latestResistFp: Boolean = false
         @Volatile
+        private var lastExtTabOpenMs: Long = 0L
+        @Volatile
         private var latestIsLight: Boolean = false
         private val userExtensions = ConcurrentHashMap<String, WebExtension>()
         private val userActions = ConcurrentHashMap<String, WebExtension.Action>()
@@ -1001,7 +1196,7 @@ class GeckoHost(
         private data class Approval(val id: String, val permissions: Set<String>, val existing: Set<String>) {
             fun matches(actual: String): Boolean =
                 actual !in existing && !actual.equals(SHIELD_EXT_ID, true) && (id == actual ||
-                    (id.endsWith("@local.quell.browser") && !actual.endsWith("@crx.quell.browser")))
+                    (id.endsWith("@local.quell.browser", true) && !actual.endsWith("@crx.quell.browser", true)))
         }
         private val pendingInstalls = ConcurrentHashMap<String, Approval>()
 
@@ -1011,7 +1206,10 @@ class GeckoHost(
 
         private fun isExtensionUrl(ext: WebExtension, raw: String): Boolean {
             val base = ext.metaData.baseUrl
-            return raw.startsWith("moz-extension://") && raw.startsWith(base.trimEnd('/') + "/")
+            val parsedBase = try { Uri.parse(base) } catch (_: Exception) { return false }
+            if (!parsedBase.scheme.equals("moz-extension", true) || parsedBase.host.isNullOrBlank()) return false
+            return raw.startsWith("moz-extension://", ignoreCase = true) &&
+                raw.startsWith(base.trimEnd('/') + "/")
         }
 
         @Synchronized
@@ -1179,6 +1377,13 @@ class GeckoHost(
                         activeCallbacks?.onExtensionsChanged()
                     }
                 }
+
+                override fun onOptionalPermissionsChanged(extension: WebExtension) {
+                    if (extension.id != SHIELD_EXT_ID) {
+                        registerUserExtension(extension)
+                        activeCallbacks?.onExtensionsChanged()
+                    }
+                }
             })
         }
 
@@ -1248,6 +1453,10 @@ class GeckoHost(
                     createDetails: WebExtension.CreateTabDetails
                 ): GeckoResult<GeckoSession> {
                     if (createDetails.active == false || !canUseExtension(source)) return GeckoResult.fromValue(null)
+                    val nowMs = android.os.SystemClock.elapsedRealtime()
+                    val prevMs = lastExtTabOpenMs
+                    if (nowMs - prevMs < 750L) return GeckoResult.fromValue(null)
+                    lastExtTabOpenMs = nowMs
                     val rawUrl = createDetails.url.orEmpty().trim()
                     val lower = rawUrl.lowercase()
                     val allowed = rawUrl.isEmpty() ||
@@ -1267,7 +1476,7 @@ class GeckoHost(
                         newId,
                         isPrivate = privateTab,
                         openImmediately = false,
-                        initialTrackingProtection = cb.isProtectionEnabledForUrl(rawUrl)
+                        initialTrackingProtection = cb.isProtectionEnabledForUrl(rawUrl, privateTab)
                     )
                     host.attachedTabId = newId
                     host.geckoView?.post {
@@ -1310,8 +1519,10 @@ class GeckoHost(
                     val uri = request.uri
                     val lower = uri.lowercase()
                     if (lower.startsWith("http://") || lower.startsWith("https://")) {
-                        cb.onOpenExtensionTab(uri)
-                        cb.onCloseExtensionPopup(session)
+                        if (request.hasUserGesture) {
+                            cb.onOpenExtensionTab(uri)
+                            cb.onCloseExtensionPopup(session)
+                        }
                         return GeckoResult.fromValue(AllowOrDeny.DENY)
                     }
                     val allowed = lower == "about:blank" || isExtensionUrl(extension, uri)
@@ -1360,6 +1571,19 @@ class GeckoHost(
                                                     if (lastConfigPushedPort !== p) {
                                                         pushShieldConfigToPort(p, latestShieldConfig)
                                                     }
+                                                    latestStoreState?.let { pushStoreStateToPort(p, it) }
+                                                }
+                                                "store_page_ready" -> {
+                                                    activeCallbacks?.onStorePageReady()
+                                                }
+                                                "store_button_status" -> {
+                                                    val replaced = obj.optBoolean("replaced", false)
+                                                    val pageUrl = obj.optString("url")
+                                                    activeCallbacks?.onStoreButtonStatus(replaced, pageUrl, obj.optBoolean("isPrivate"))
+                                                }
+                                                "store_install_click" -> {
+                                                    val pageUrl = obj.optString("url")
+                                                    activeCallbacks?.onStoreInstallClick(pageUrl, obj.optString("action"), obj.optBoolean("isPrivate"))
                                                 }
                                                 "debug" -> {
                                                     val safe = obj.optString("msg")
@@ -1408,6 +1632,16 @@ class GeckoHost(
                 android.util.Log.i("QuellDiag", "pushShieldConfig ok chars=${payload.toString().length}")
             } catch (e: Exception) {
                 android.util.Log.e("QuellDiag", "pushShieldConfig failed: ${e.message}", e)
+            }
+        }
+
+        private fun pushStoreStateToPort(port: WebExtension.Port?, state: JSONObject) {
+            if (port == null) return
+            try {
+                val payload = JSONObject().put("type", "store_state").put("state", state)
+                port.postMessage(payload)
+            } catch (e: Exception) {
+                android.util.Log.w("QuellDiag", "pushStoreState failed: ${e.message}")
             }
         }
     }

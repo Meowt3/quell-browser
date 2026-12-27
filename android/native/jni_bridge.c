@@ -24,6 +24,9 @@ static char* copy_jbytes_to_cstr(JNIEnv* env, jbyteArray arr) {
 
 static jbyteArray cstr_to_jbytes(JNIEnv* env, const char* s) {
     size_t len = s ? strlen(s) : 0;
+    if (len > (size_t)INT32_MAX) {
+        return NULL;
+    }
     jbyteArray out = (*env)->NewByteArray(env, (jsize)len);
     if (out != NULL && len > 0) {
         (*env)->SetByteArrayRegion(env, out, 0, (jsize)len, (const jbyte*)s);

@@ -14,7 +14,7 @@ import java.io.File
 import java.io.FileOutputStream
 
 /**
- * Approved Quell Demo 5 design tokens (Dark / OLED / Light), 5 accent options,
+ * Approved Quell Plume design tokens (Dark / OLED / Light), 5 accent options,
  * Android 12+ RenderEffect blur helper, and memory-safe wallpaper downscaler
  * (uses inSampleSize so 12MP photos never allocate a 48 MB JVM Bitmap).
  */
@@ -47,11 +47,11 @@ data class ThemePalette(
 
     companion object {
         val ACCENTS = listOf(
-            "#ffffff" to "Белый",
-            "#8ab4f8" to "Голубой",
-            "#e0434b" to "Красный",
-            "#34d399" to "Изумруд",
-            "#f59e0b" to "Янтарь"
+            "#ffffff" to "Нейтральный",
+            "#b8caff" to "Голубой",
+            "#b8ecd6" to "Мятный",
+            "#dec5ff" to "Сиреневый",
+            "#ffbf9d" to "Персиковый"
         )
 
         fun from(cfg: ThemeConfig): ThemePalette {

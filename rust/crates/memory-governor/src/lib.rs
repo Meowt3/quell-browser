@@ -163,6 +163,7 @@ pub fn generate_geckoview_config_yaml(preset: RamPreset, active_extensions: usiz
          \x20\x20extensions.systemAddon.update.enabled: false\n\
          \x20\x20extensions.getAddons.cache.enabled: false\n\
          \x20\x20extensions.formautofill.addresses.capture.enabled: false\n\
+         \x20\x20extensions.webextensions.restrictedDomains: \"accounts-static.cdn.mozilla.net,accounts.firefox.com,addons.cdn.mozilla.net,addons.mozilla.org,api.accounts.firefox.com,content.cdn.mozilla.net,discovery.addons.mozilla.org,oauth.accounts.firefox.com,profile.accounts.firefox.com,support.mozilla.org,sync.services.mozilla.com,chromewebstore.google.com,chrome.google.com\"\n\
          \x20\x20xpinstall.signatures.required: false\n\
          \x20\x20devtools.console.stdout.chrome: false\n\
          \x20\x20browser.dom.window.dump.enabled: false\n\
