@@ -428,7 +428,7 @@ browser.runtime.onMessage.addListener((msg, sender) => {
     if (!senderOrigin) return undefined;
     const msgOrigin = typeof msg.origin === "string" ? msg.origin : "";
     if (msgOrigin !== senderOrigin || !/^[a-f0-9]{32}$/.test(msg.docKey) ||
-        !["username","password","none","cancel","advance"].includes(msg.stage)) return undefined;
+        !["username","password","none","cancel","advance","enter"].includes(msg.stage)) return undefined;
     if (nativePort) {
       try {
         nativePort.postMessage({

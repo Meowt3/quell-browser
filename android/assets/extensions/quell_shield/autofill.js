@@ -14,7 +14,7 @@
   function isUsableInput(el) {
     if (!el || el.nodeType !== 1 || el.tagName !== "INPUT") return false;
     if (el.disabled || el.readOnly) return false;
-    if (el.closest('[aria-hidden="true"], [inert]')) return false;
+    if (el.closest('[aria-hidden="true"], [inert], [hidden]')) return false;
     if (typeof el.checkVisibility === "function") {
       try {
         if (!el.checkVisibility({ opacityProperty: true, visibilityProperty: true })) return false;
@@ -56,19 +56,25 @@
     return (btn.innerText || btn.textContent || btn.value || btn.getAttribute("aria-label") || "").trim();
   }
   function nextButton(user) {
-    // A wizard may put its footer outside the form. Only use an unambiguous
-    // sibling control inside a single login surface, never a link or other form.
-    const wizard = user.closest('[role="dialog"], [role="form"], main, section') || document;
-    const scope = wizard.querySelectorAll("form").length <= 1 ? wizard : scopeOf(user);
-    const buttons = Array.from(scope.querySelectorAll('button,[role="button"],input[type="submit"],input[type="button"]'))
-      .filter(btn => nextText.test(stepLabel(btn)) && !btn.disabled && btn.getAttribute("aria-disabled") !== "true" &&
-        !btn.closest('[inert],[hidden],[aria-hidden="true"]') && (!btn.form || btn.form === user.form) &&
-        sameTarget(btn) && btn.getBoundingClientRect().width > 0 && btn.getBoundingClientRect().height > 0 &&
-        getComputedStyle(btn).visibility === "visible" && getComputedStyle(btn).opacity !== "0");
+    // A section often contains just the identifier. The footer may belong to
+    // its enclosing form or to the same single-form sign-in surface.
+    const surface = '[role="dialog"],dialog,[role="form"],main,[role="main"]';
+    const wizard = user.closest(surface) || user.closest("section") || document;
+    const owner = user.form;
+    const scope = owner && !wizard.contains(owner) ? owner :
+      wizard.querySelectorAll("form").length > 1 ? scopeOf(user) : wizard;
+    const controls = 'button,[role="button"],input[type="submit"],input[type="button"]';
+    const buttons = Array.from(scope.querySelectorAll(controls)).filter(btn =>
+      (!btn.form || btn.form === owner) && btn.closest("form") === (btn.form || null) &&
+      btn.closest(surface) === user.closest(surface) && nextText.test(stepLabel(btn)) &&
+      !btn.matches(":disabled") && !btn.closest('[inert],[hidden],[aria-hidden="true"],[aria-disabled="true"]') &&
+      sameTarget(btn) && btn.getBoundingClientRect().width > 0 && btn.getBoundingClientRect().height > 0 &&
+      getComputedStyle(btn).visibility === "visible" && getComputedStyle(btn).opacity !== "0");
     if (buttons.length !== 1) return null;
     const button = buttons[0];
-    if (!user.form?.contains(button) && Array.from(scope.querySelectorAll("input")).some(el => el !== user && isUsableInput(el) &&
-          ["text","email","tel","password"].includes(el.type))) return null;
+    const fields = owner?.contains(button) ? owner : scope;
+    if (Array.from(fields.querySelectorAll("input")).some(el => el !== user &&
+        ["text","email","tel","number","password"].includes(el.type) && isUsableInput(el))) return null;
     return button;
   }
 
@@ -177,21 +183,29 @@
     const advance = () => {
       if (pendingStep !== step) return;
       if (document.visibilityState !== "visible" || user.value !== username || !sameTarget(user)) return endStep(true);
-      const {stage} = detect();
+      const {stage, user:detectedUser} = detect();
       if (stage === "password") {
         stepSignal("advance");
         reportFormState(true);
       } else {
-        if (stage !== "username" || !user.isConnected ||
-            document.querySelector('input[autocomplete~="one-time-code" i]')) return endStep(true);
+        if (stage !== "username" || detectedUser !== user || !user.isConnected ||
+            Array.from(document.querySelectorAll('input[autocomplete~="one-time-code" i]')).some(isUsableInput)) return endStep(true);
         const next = nextButton(user);
         if (!next) {
           if (++step.attempts >= 10) return endStep(true);
           step.timer = setTimeout(advance, 100);
           return;
         }
-        stepSignal("advance");
-        next.click();
+        const form = user.form;
+        if (form && next.form === form && next.type === "submit") {
+          stepSignal("advance");
+          HTMLFormElement.prototype.requestSubmit.call(form, next);
+        } else {
+          // A JS-only wizard can handle the normal Enter key in its identifier.
+          if (document.activeElement !== user) return endStep(true);
+          step.awaitingEnter = true;
+          stepSignal("enter");
+        }
       }
       if (pendingStep === step) step.timer = setTimeout(() => endStep(true), 15000);
     };
@@ -213,11 +227,26 @@
       stepSignal("cancel");
     }
   }
+  document.addEventListener("keydown", e => {
+    const step = pendingStep;
+    if (!step?.awaitingEnter || !e.isTrusted || e.key !== "Enter") return;
+    if (e.target !== step.user || step.user.value !== step.username ||
+        detect().user !== step.user || !nextButton(step.user)) {
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      return endStep(true);
+    }
+    step.awaitingEnter = false;
+    step.enterSubmitter = nextButton(step.user);
+    setTimeout(() => { step.enterSubmitter = null; }, 0);
+    stepSignal("advance");
+  }, true);
   document.addEventListener("input", identityChanged, true);
   document.addEventListener("change", identityChanged, true);
   // A separate manual action between steps may select an entirely different account.
   document.addEventListener("click", e => {
-    if (e.isTrusted && e.target.closest?.('button,a,[role="button"],[role="option"],input[type="submit"]')) {
+    if (e.isTrusted && !(pendingStep?.enterSubmitter && e.target.closest?.('button,input') === pendingStep.enterSubmitter) &&
+        e.target.closest?.('button,a,[role="button"],[role="option"],input[type="submit"]')) {
       endStep();
       stepSignal("cancel");
     }

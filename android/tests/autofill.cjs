@@ -21,9 +21,9 @@ function form(t, html, path = "/login") {
 }
 
 test("identifier first, no secret sent to step one, transition, no submission of password",async t=>{
-  const {el,fill,reports}=form(t,'<form><input type=email id=identifierId autocomplete="username webauthn"><button type=button>Далее</button></form>');
+  const {el,fill,reports}=form(t,'<form><input type=email id=identifierId autocomplete="username webauthn"><button type=submit>Далее</button></form>');
   assert.equal(reports.at(-1).stage,"username");
-  el("button").onclick = () => el("form").innerHTML = '<input type=password autocomplete=current-password><button>Войти</button>';
+  el("form").onsubmit = e => { e.preventDefault(); el("form").innerHTML = '<input type=password autocomplete=current-password><button>Войти</button>'; };
   assert.equal((await fill()).status,"username");
   assert.equal(el("input").value,"demo@site.test");
   await wait(550);
@@ -71,11 +71,11 @@ test("refuse a changed identity or password field",async t=>{
 test("separate Next button in a login wizard, do not click if user edits",async t=>{
   const html='<main><h1>Sign in</h1><form><input type=email name=identifier autocomplete=username></form><div><button>Next</button></div></main>';
   for (const edit of [false,true]) {
-    const {fill,el}=form(t,html);
+    const {fill,el,reports}=form(t,html);
     let clicks=0;el("button").onclick=()=>clicks++;
     await fill();
     if (edit) el("input").value="other@site.test";
-    await wait(210);assert.equal(clicks,edit?0:1);
+    await wait(210);assert.equal(clicks,0);assert.equal(reports.filter(m=>m.stage==="enter").length,edit?0:1);
   }
 });
 test("do not advance unrelated, cross-origin or ambiguous forms",async t=>{
@@ -127,11 +127,11 @@ test("no auto-advance if the document is hidden during application",async t=>{
   assert.equal(clicks,0);
 });
 test("a delayed submit button is rechecked once enabled",async t=>{
-  const {el,fill}=form(t,'<form><input autocomplete=username><button type=button disabled>Next</button></form>');
-  let clicks=0;el("button").onclick=()=>clicks++;
+  const {el,fill}=form(t,'<form><input autocomplete=username><button type=submit disabled>Next</button></form>');
+  let submits=0;el("form").onsubmit=e=>{e.preventDefault();submits++};
   await fill();
   await wait(110);el("button").disabled=false;
-  await wait(210);assert.equal(clicks,1);
+  await wait(210);assert.equal(submits,1);
 });
 test("background routes only to the same active web tab and main frame",async()=>{
   const background = require("node:fs").readFileSync(__dirname + "/../assets/extensions/quell_shield/background.js","utf8");
@@ -174,4 +174,49 @@ test("typing in a replacement SPA login cancels the previous account",async t=>{
   el("input").value="another";
   el("input").dispatchEvent(new w.Event("input",{bubbles:true}));
   assert.ok(reports.some(r=>r.stage==="cancel"));
+});
+
+test("wizard with identifier in section and Next in footer advances exactly once",async t=>{
+  const {fill,el,reports}=form(t,'<form><section><input name=identifier autocomplete="username webauthn"><input type=password aria-hidden=true></section><footer><button id=identifierNext value=1>Далее</button></footer></form><form></form>');
+  let submits=0,clicks=0;
+  el("button").onclick=()=>clicks++;
+  el("form").onsubmit=e=>{e.preventDefault();assert.equal(e.submitter,el("button"));submits++};
+  await fill();await wait(360);
+  assert.equal(submits,1);
+  assert.equal(clicks,0);
+  assert.equal(reports.filter(m=>m.stage==="advance").length,1);
+});
+test("a single wizard can put its footer outside the section and form",async t=>{
+  const {fill,el,reports}=form(t,'<div role=main><section><form><input autocomplete=username><input hidden autocomplete=one-time-code></form></section><footer><button><span>Continue</span></button></footer></div>');
+  let clicks=0;el("button").onclick=()=>clicks++;
+  await fill();await wait(300);assert.equal(clicks,0);
+  assert.equal(reports.filter(m=>m.stage==="enter").length,1);
+});
+test("never advance through a visible OTP, another form, dialog or ambiguous footer",async t=>{
+  for (const html of [
+    '<form><section><input autocomplete=username><input autocomplete=one-time-code></section><button>Next</button></form>',
+    '<main><form><input autocomplete=username></form><form><button>Next</button></form></main>',
+    '<main><section><input autocomplete=username></section><div role=dialog><button>Continue</button></div></main>',
+    '<main><form><section><input autocomplete=username></section></form><button>Next</button><button>Continue</button></main>'
+  ]) {
+    const {w,fill,reports}=form(t,html);
+    let clicks=0;w.document.onclick=e=>{e.preventDefault();clicks++};
+    await fill();await wait(180);assert.equal(clicks,0);
+    assert.ok(!reports.some(m=>["enter","advance"].includes(m.stage)));
+  }
+});
+
+test("formless identifier requests native Enter once, never a click or untrusted continuation",async t=>{
+  const {w,reports,el,fill}=form(t,'<main><section><input id=identifierId autocomplete="username webauthn"></section><div id=identifierNext><button>Далее</button></div></main>');
+  let clicks=0;el("button").onclick=()=>clicks++;
+  await fill();await wait(300);
+  assert.equal(reports.filter(m=>m.stage==="enter").length,1);
+  el("input").dispatchEvent(new w.KeyboardEvent("keydown",{key:"Enter",bubbles:true}));
+  assert.equal(reports.filter(m=>m.stage==="advance").length,0);
+  assert.equal(clicks,0);
+});
+test("do not send Enter after focus moves or the selected identity changes",async t=>{
+  const {reports,el,fill}=form(t,'<main><input autocomplete=username><button>Next</button></main>');
+  await fill();el("button").focus();await wait(200);
+  assert.ok(!reports.some(m=>["enter","advance"].includes(m.stage)));
 });

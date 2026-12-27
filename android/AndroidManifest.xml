@@ -72,6 +72,12 @@
             android:exported="false"
             android:windowSoftInputMode="adjustResize|stateAlwaysHidden" />
 
+        <activity
+            android:name="org.quell.browser.passwords.AutofillActivity"
+            android:exported="false"
+            android:theme="@style/Theme.Quell.Autofill"
+            android:windowSoftInputMode="adjustResize|stateAlwaysHidden" />
+
         <!-- GECKOVIEW_COMPONENTS_PLACEHOLDER -->
     </application>
 </manifest>

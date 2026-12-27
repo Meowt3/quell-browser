@@ -163,12 +163,13 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
     private data class LoginForm(val origin: String, val webTab: Int, val docKey: String, val stage: String)
     private val autofillFormOrigins = mutableMapOf<Long, LoginForm>()
     private var selectedForm: LoginForm? = null
+    private var enterRequested = false
     private var stepAdvanced = false
     private var secondDocument: String? = null
     private var awaitingPassword = false
     private var sentStage: String? = null
     private var fillRequest: String? = null
-    private val autofillTimeout = Runnable { cancelFill() }
+    private val autofillTimeout = Runnable { cancelFill(); syncAutofillBar() }
     private val dismissedAutofill = mutableMapOf<Long, String>()
     private val vault by lazy { org.quell.browser.passwords.Vault(applicationContext) }
     private var pendingAutofillToken: String? = null
@@ -585,6 +586,7 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
         rootContainer.removeCallbacks(autofillTimeout)
         selectedForm?.let { geckoHost.cancelAutofill(it.webTab, it.docKey, fillRequest) }
         secondDocument = null
+        enterRequested = false
         stepAdvanced = false
         pendingAutofillGrant?.wipe()
         pendingAutofillGrant = null
@@ -1380,6 +1382,7 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
         themeConfig = core.updateTheme(next)
         geckoHost.setPreferredColorScheme(themeConfig.theme.equals("light", ignoreCase = true))
         applyThemeVisuals()
+        syncAutofillBar()
         if (!themeConfig.autoHideToolbar || themeConfig.barPosition == "bottom") {
             resetPageGestures()
         }
@@ -1779,26 +1782,28 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
             visibility = View.GONE
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(14), 0, dp(6), 0)
+            setPadding(dp(14), 0, 0, 0)
             filterTouchesWhenObscured = true
             elevation = dp(8).toFloat()
             val icon = ImageView(this@MainActivity).apply {
                 setImageResource(R.drawable.ic_key)
-                layoutParams = LinearLayout.LayoutParams(dp(18), dp(18)).apply { marginEnd = dp(10) }
+                layoutParams = LinearLayout.LayoutParams(dp(16), dp(16)).apply { marginEnd = dp(8) }
             }
             val label = TextView(this@MainActivity).apply {
                 text = "Заполнить пароль"
-                textSize = 14.5f
+                textSize = 13.5f
+                isSingleLine = true
+                ellipsize = android.text.TextUtils.TruncateAt.END
                 paint.isFakeBoldText = true
                 gravity = Gravity.CENTER_VERTICAL
-                layoutParams = LinearLayout.LayoutParams(0, -1, 1f)
+                layoutParams = LinearLayout.LayoutParams(-2, -1, 1f)
             }
             val dismiss = TextView(this@MainActivity).apply {
                 text = "×"
                 contentDescription = "Скрыть"
                 textSize = 20f
                 gravity = Gravity.CENTER
-                layoutParams = LinearLayout.LayoutParams(dp(40), dp(40))
+                layoutParams = LinearLayout.LayoutParams(dp(48), dp(48))
                 setOnClickListener {
                     val tab = activeTab ?: return@setOnClickListener
                     val origin = currentOrigin() ?: return@setOnClickListener
@@ -1815,7 +1820,7 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
         rootContainer.addView(
             autofillBar,
             if (geckoIdx >= 0) geckoIdx + 1 else -1,
-            FrameLayout.LayoutParams(-1, dp(46), Gravity.BOTTOM)
+            FrameLayout.LayoutParams(-2, dp(48), Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL)
         )
         val spinnerIcon = ImageView(this).apply {
             setImageResource(R.drawable.ic_reload)
@@ -2174,8 +2179,9 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
         selectedForm = form
         val token = org.quell.browser.passwords.AutofillBridge.begin(tab.id, tab.isPrivate, origin)
         pendingAutofillToken = token
-        val intent = Intent(this, org.quell.browser.passwords.PasswordActivity::class.java)
-            .putExtra(org.quell.browser.passwords.PasswordActivity.EXTRA_MODE, org.quell.browser.passwords.PasswordActivity.MODE_AUTOFILL)
+        syncAutofillBar()
+        val intent = Intent(this, org.quell.browser.passwords.AutofillActivity::class.java)
+            .putExtra(org.quell.browser.passwords.AutofillActivity.EXTRA_THEME, themeConfig.theme)
             .putExtra(org.quell.browser.passwords.PasswordActivity.EXTRA_TOKEN, token)
         try {
             @Suppress("DEPRECATION")
@@ -2184,6 +2190,7 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
             org.quell.browser.passwords.AutofillBridge.cancel(token)
             pendingAutofillToken = null
             cancelFill()
+            syncAutofillBar()
             Toast.makeText(this, "Не удалось открыть пароли", Toast.LENGTH_SHORT).show()
         }
     }
@@ -2195,7 +2202,7 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
         val storeVisible = ::installButton.isInitialized && installButton.visibility == View.VISIBLE
         val show = tab != null && origin != null &&
             (origin.startsWith("https://") || isLocalHttpUrl(origin)) &&
-            !storeVisible &&
+            pendingAutofillToken == null && pendingAutofillGrant == null && !storeVisible &&
             !isFullScreen &&
             bottomDock.visibility == View.VISIBLE &&
             findBar?.visibility != View.VISIBLE &&
@@ -2206,17 +2213,19 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
         autofillBar.visibility = if (show) View.VISIBLE else View.GONE
         if (show) {
             val pal = ThemePalette.from(themeConfig)
-            autofillBar.background = GradientDrawable().apply {
-                cornerRadius = dp(23).toFloat()
-                setColor(pal.accent)
+            val surface = GradientDrawable().apply {
+                cornerRadius = dp(12).toFloat()
+                setColor(pal.sheetBase)
                 setStroke(dp(1), pal.dividerStrong)
             }
-            (autofillBar.getChildAt(0) as? ImageView)?.setColorFilter(pal.accentOn)
+            // Keep a 48dp touch target around the 40dp surface.
+            autofillBar.background = android.graphics.drawable.InsetDrawable(surface, 0, dp(4), 0, dp(4))
+            (autofillBar.getChildAt(0) as? ImageView)?.setColorFilter(pal.textPrimary)
             (autofillBar.getChildAt(1) as? TextView)?.apply {
-                setTextColor(pal.accentOn)
-                text = if (autofillFormOrigins[tab.id]?.stage == "username") "Вставить логин и пароль" else "Заполнить пароль"
+                setTextColor(pal.textPrimary)
+                text = if (autofillFormOrigins[tab.id]?.stage == "username") "Логин и пароль" else "Заполнить пароль"
             }
-            (autofillBar.getChildAt(2) as? TextView)?.setTextColor(pal.accentOn)
+            (autofillBar.getChildAt(2) as? TextView)?.setTextColor(pal.textMuted)
         }
         if (changed) applyChromeInsets()
     }
@@ -4220,10 +4229,27 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
             if (isPrivate != tab.isPrivate || tab.id in homeTabs || currentOrigin() != origin ||
                 webTab < 0 || docKey.length != 32) return@runOnUiThread
             val prior = autofillFormOrigins[tab.id]
+            if (stage == "enter") {
+                val grant = pendingAutofillGrant ?: return@runOnUiThread
+                val view = geckoView ?: return@runOnUiThread
+                if (enterRequested || stepAdvanced || !awaitingPassword || grant.tabId != tab.id ||
+                    grant.origin != origin || grant.isPrivate != isPrivate || prior != selectedForm ||
+                    prior != LoginForm(origin, webTab, docKey, "username") || !view.hasWindowFocus() ||
+                    !view.hasFocus() || !view.isShown || isStoreActionBlocked() ||
+                    android.os.SystemClock.elapsedRealtime() >= pendingAutofillExpiresAt) return@runOnUiThread
+                // Only the foreground GeckoView receives Enter. Never send a system-wide key.
+                enterRequested = true
+                view.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_ENTER))
+                view.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_ENTER))
+                return@runOnUiThread
+            }
             if (stage == "cancel" || stage == "advance") {
                 val selected = selectedForm ?: return@runOnUiThread
                 if (selected.webTab != webTab) return@runOnUiThread
-                if (stage == "cancel") cancelFill() else if (selected.docKey == docKey) {
+                if (stage == "cancel") {
+                    cancelFill()
+                    syncAutofillBar()
+                } else if (selected.docKey == docKey) {
                     stepAdvanced = true
                     if (awaitingPassword) deliverFill()
                 }

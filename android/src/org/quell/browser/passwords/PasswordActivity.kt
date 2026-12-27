@@ -11,7 +11,10 @@ import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import android.text.InputType
+import android.view.Gravity
 import android.view.View
+import org.quell.browser.core.ThemeConfig
+import org.quell.browser.ui.ThemePalette
 import android.view.ViewGroup
 import android.view.WindowManager
 import android.view.inputmethod.EditorInfo
@@ -19,7 +22,7 @@ import android.widget.*
 import java.util.concurrent.Executors
 
 /** Separate, non-exported screen. No secrets in intents, saved state or the clipboard. */
-class PasswordActivity : Activity() {
+open class PasswordActivity : Activity() {
     private val handler = Handler(Looper.getMainLooper())
     private var rows = emptyList<Login>()
     private var dialog: AlertDialog? = null
@@ -38,9 +41,11 @@ class PasswordActivity : Activity() {
     override fun onCreate(state: Bundle?) {
         super.onCreate(state)
         window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
-        window.setBackgroundDrawableResource(android.R.color.black)
+        if (this !is AutofillActivity) window.setBackgroundDrawableResource(android.R.color.black)
         if (state != null) { finish(); return }
-        if (intent?.getStringExtra(EXTRA_MODE) == MODE_AUTOFILL) {
+        if (this is AutofillActivity) {
+            window.addFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND)
+            window.setDimAmount(0.48f)
             val token = intent.getStringExtra(EXTRA_TOKEN)
             val expected = AutofillBridge.expect(token)
             if (token == null || expected == null) {
@@ -161,19 +166,47 @@ class PasswordActivity : Activity() {
             finishAutofill(token, matches[0])
             return
         }
-        val root = column().apply { setBackgroundColor(0xFF141518.toInt()) }
-        applySystemInsets(root)
-        root.addView(TextView(this).apply {
-            text = "Выберите логин"
-            textSize = 22f
+        val pal = ThemePalette.from(ThemeConfig(theme = intent.getStringExtra(AutofillActivity.EXTRA_THEME) ?: "dark"))
+        val backdrop = FrameLayout(this).apply {
+            setOnClickListener { finish() }
+            filterTouchesWhenObscured = true
+        }
+        applySystemInsets(backdrop)
+        val root = column().apply {
+            isClickable = true
+            setPadding(padding, dp(10), padding, padding)
+            background = android.graphics.drawable.GradientDrawable().apply {
+                setColor(pal.sheetBase)
+                cornerRadius = dp(20).toFloat()
+                setStroke(dp(1), pal.divider)
+            }
+        }
+        root.addView(View(this).apply {
+            background = android.graphics.drawable.GradientDrawable().apply {
+                setColor(pal.dividerStrong)
+                cornerRadius = dp(2).toFloat()
+            }
+        }, LinearLayout.LayoutParams(dp(36), dp(4)).apply { gravity = Gravity.CENTER_HORIZONTAL })
+        val title = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
+        title.addView(TextView(this).apply {
+            text = "Выберите аккаунт"
+            textSize = 19f
             paint.isFakeBoldText = true
-            setTextColor(0xFFEEF0F4.toInt())
-            setPadding(0, dp(4), 0, dp(4))
-        })
+            setTextColor(pal.textPrimary)
+        }, LinearLayout.LayoutParams(0, -2, 1f))
+        title.addView(TextView(this).apply {
+            text = "×"
+            contentDescription = "Отмена"
+            gravity = Gravity.CENTER
+            textSize = 22f
+            setTextColor(pal.textMuted)
+            setOnClickListener { finish() }
+        }, LinearLayout.LayoutParams(dp(48), dp(48)))
+        root.addView(title)
         root.addView(TextView(this).apply {
             text = origin
             textSize = 13.5f
-            setTextColor(0xFF9397A3.toInt())
+            setTextColor(pal.textMuted)
             setPadding(0, 0, 0, dp(14))
         })
         val list = ListView(this).apply {
@@ -185,13 +218,13 @@ class PasswordActivity : Activity() {
             override fun getView(position: Int, convert: View?, parent: ViewGroup): View {
                 val tv = (convert as? TextView) ?: TextView(this@PasswordActivity).apply {
                     textSize = 15.5f
-                    setTextColor(0xFFEEF0F4.toInt())
+                    setTextColor(pal.textPrimary)
                     setPadding(dp(16), dp(14), dp(16), dp(14))
                     minimumHeight = dp(48)
                     background = android.graphics.drawable.GradientDrawable().apply {
-                        setColor(0xFF1E2026.toInt())
-                        cornerRadius = dp(16).toFloat()
-                        setStroke(dp(1), 0x1EFFFFFF)
+                        setColor(pal.cardBase)
+                        cornerRadius = dp(12).toFloat()
+                        setStroke(dp(1), pal.divider)
                     }
                 }
                 tv.text = getItem(position)!!.user.ifEmpty { "Без логина" }
@@ -201,13 +234,18 @@ class PasswordActivity : Activity() {
         list.setOnItemClickListener { _, _, i, _ ->
             if (unlocked()) finishAutofill(token, matches[i])
         }
-        root.addView(list, LinearLayout.LayoutParams(-1, 0, 1f).apply { bottomMargin = dp(10) })
-        root.addView(action("Отмена") {
-            AutofillBridge.cancel(token)
-            finish()
-        }.apply { minimumHeight = dp(48) })
-        setContentView(root)
-        root.requestApplyInsets()
+        val height = minOf(dp(60) * minOf(matches.size, 5), resources.displayMetrics.heightPixels / 2)
+        root.addView(list, LinearLayout.LayoutParams(-1, height, 1f))
+        backdrop.addView(root, FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM))
+        setContentView(backdrop)
+        backdrop.requestApplyInsets()
+        root.addOnLayoutChangeListener(object : View.OnLayoutChangeListener {
+            override fun onLayoutChange(v: View, l: Int, t: Int, r: Int, b: Int, ol: Int, ot: Int, or: Int, ob: Int) {
+                v.removeOnLayoutChangeListener(this)
+                v.translationY = (backdrop.height - t).toFloat()
+                v.animate().translationY(0f).setDuration(210L).start()
+            }
+        })
     }
 
     private fun finishAutofill(token: String, chosen: Login) {
@@ -598,13 +636,16 @@ class PasswordActivity : Activity() {
     }
 
     companion object {
-        const val EXTRA_MODE = "mode"
         const val EXTRA_TOKEN = "token"
-        const val MODE_AUTOFILL = "autofill"
         private const val AUTH = 51
         private const val IMPORT = 52
         private const val EXPORT = 53
         private val io = Executors.newSingleThreadExecutor()
         private val safIo = Executors.newSingleThreadExecutor()
     }
+}
+
+/** The picker has a translucent window. The vault manager remains opaque. */
+class AutofillActivity : PasswordActivity() {
+    companion object { const val EXTRA_THEME = "theme" }
 }
