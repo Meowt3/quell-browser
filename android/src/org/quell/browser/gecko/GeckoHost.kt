@@ -93,8 +93,8 @@ class GeckoHost(
         fun onStorePageReady(pageUrl: String, isPrivate: Boolean)
         fun onStoreButtonStatus(replaced: Boolean, pageUrl: String, isPrivate: Boolean)
         fun onStoreInstallClick(pageUrl: String, action: String, isPrivate: Boolean)
-        fun onAutofillFormState(origin: String, hasPasswordField: Boolean, isPrivate: Boolean) {}
-        fun onAutofillResult(filled: Boolean, isPrivate: Boolean) {}
+        fun onAutofillFormState(origin: String, webTab: Int, docKey: String, stage: String, focused: Boolean, isPrivate: Boolean) {}
+        fun onAutofillResult(request: String, status: String, isPrivate: Boolean) {}
         fun onScrollChanged(tabId: Long, scrollY: Int) {}
     }
 
@@ -497,11 +497,27 @@ class GeckoHost(
         pushStoreStateToPort(shieldPort, state)
     }
 
-    fun applyAutofill(origin: String, isPrivate: Boolean, username: String, password: String): Boolean {
+    fun cancelAutofill(webTab: Int, docKey: String, request: String?) {
+        try {
+            shieldPort?.postMessage(JSONObject().put("type", "autofill_cancel").put("request", request)
+                .put("webTab", webTab).put("docKey", docKey))
+        } catch (_: Exception) {}
+    }
+
+    fun scanAutofill() {
+        try { shieldPort?.postMessage(JSONObject().put("type", "autofill_scan")) } catch (_: Exception) {}
+    }
+
+    fun applyAutofill(origin: String, isPrivate: Boolean, username: String, password: String,
+                      webTab: Int, docKey: String, request: String, continuation: Boolean): Boolean {
         val port = shieldPort ?: return false
         return try {
             val payload = JSONObject()
                 .put("type", "autofill_apply")
+                .put("webTab", webTab)
+                .put("docKey", docKey)
+                .put("request", request)
+                .put("continuation", continuation)
                 .put("origin", origin)
                 .put("isPrivate", isPrivate)
                 .put("username", username)
@@ -1614,7 +1630,10 @@ class GeckoHost(
                                                     if (origin.isNotEmpty()) {
                                                         activeCallbacks?.onAutofillFormState(
                                                             origin,
-                                                            obj.optBoolean("hasPasswordField", false),
+                                                            obj.optInt("webTab", -1),
+                                                            obj.optString("docKey"),
+                                                            obj.optString("stage"),
+                                                            obj.optBoolean("focused", false),
                                                             obj.optBoolean("isPrivate")
                                                         )
                                                     }
@@ -1622,7 +1641,8 @@ class GeckoHost(
                                                 "autofill_result" -> {
                                                     if (obj.opt("isPrivate") !is Boolean) return
                                                     activeCallbacks?.onAutofillResult(
-                                                        obj.optBoolean("filled", false),
+                                                        obj.optString("request"),
+                                                        obj.optString("status"),
                                                         obj.optBoolean("isPrivate")
                                                     )
                                                 }

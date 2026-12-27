@@ -1,7 +1,7 @@
 {
   "manifest_version": 2,
   "name": "Quell Shield",
-  "version": "1.0.9",
+  "version": "1.0.12",
   "description": "Built-in ad, tracker, and cosmetic filter powered by Quell Rust adblock-net",
   "browser_specific_settings": {
     "gecko": {

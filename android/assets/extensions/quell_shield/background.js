@@ -83,8 +83,19 @@ function broadcastStoreState(state) {
   });
 }
 
+function scanLoginTab(tabId) {
+  browser.tabs.sendMessage(tabId, {type:"autofill_scan"}, {frameId:0}).catch(() => {});
+}
+
+function scanActiveLogins() {
+  browser.tabs.query({active:true}).then(tabs => {
+    for (const t of tabs) if (Number.isInteger(t.id) && t.active) scanLoginTab(t.id);
+  }).catch(() => {});
+}
+
 if (browser.tabs && browser.tabs.onActivated) {
   browser.tabs.onActivated.addListener((activeInfo) => {
+    if (Number.isInteger(activeInfo?.tabId)) scanLoginTab(activeInfo.tabId);
     if (activeInfo && Number.isInteger(activeInfo.tabId) && storeTabs.has(activeInfo.tabId)) {
       activeStoreTabId = activeInfo.tabId;
       lastReadyAt.delete(activeInfo.tabId);
@@ -416,13 +427,17 @@ browser.runtime.onMessage.addListener((msg, sender) => {
     const senderOrigin = strictOrigin(sender.url || "");
     if (!senderOrigin) return undefined;
     const msgOrigin = typeof msg.origin === "string" ? msg.origin : "";
-    if (msgOrigin !== senderOrigin) return undefined;
+    if (msgOrigin !== senderOrigin || !/^[a-f0-9]{32}$/.test(msg.docKey) ||
+        !["username","password","none","cancel","advance"].includes(msg.stage)) return undefined;
     if (nativePort) {
       try {
         nativePort.postMessage({
           type: "autofill_form_detected",
           origin: senderOrigin,
-          hasPasswordField: Boolean(msg.hasPasswordField),
+          webTab: sender.tab.id,
+          docKey: msg.docKey,
+          stage: msg.stage,
+          focused: msg.focused === true,
           isPrivate: sender.tab.incognito
         });
       } catch (_) {}
@@ -471,58 +486,42 @@ function connectToApp() {
   try {
     const port = browser.runtime.connectNative("quell_shield");
     nativePort = port;
+    let pendingDelivery = null;
     port.onMessage.addListener((msg) => {
       if (msg && msg.type === "config") {
         reconnectDelayMs = 500;
         applyConfig(msg.config);
       } else if (msg && msg.type === "store_state" && msg.state && typeof msg.state === "object") {
         broadcastStoreState(msg.state);
-      } else if (msg && msg.type === "autofill_apply" && typeof msg.origin === "string" && typeof msg.isPrivate === "boolean") {
-        const isPriv = msg.isPrivate;
-        const postResult = (filled) => {
-          if (!nativePort) return;
-          try {
-            nativePort.postMessage({ type: "autofill_result", filled: Boolean(filled), isPrivate: isPriv });
-          } catch (_) {}
-        };
+      } else if (msg?.type === "autofill_cancel" && Number.isInteger(msg.webTab)) {
+        if (pendingDelivery?.webTab === msg.webTab && pendingDelivery.request === msg.request) pendingDelivery = null;
+        browser.tabs.sendMessage(msg.webTab, {type:"autofill_cancel",docKey:msg.docKey}, {frameId:0}).catch(() => {});
+      } else if (msg?.type === "autofill_scan") {
+        scanActiveLogins();
+      } else if (msg?.type === "autofill_apply" && typeof msg.isPrivate === "boolean") {
+        const {webTab, docKey, request, isPrivate, continuation} = msg;
         const targetOrigin = strictOrigin(msg.origin);
-        if (!targetOrigin || targetOrigin !== msg.origin) {
-          postResult(false);
-          return;
-        }
-        const username = typeof msg.username === "string" ? msg.username : "";
-        const password = typeof msg.password === "string" ? msg.password : "";
-        if (browser.tabs && browser.tabs.query && browser.tabs.sendMessage) {
-          browser.tabs.query({ active: true }).then((tabs) => {
-            const matches = Array.isArray(tabs)
-              ? tabs.filter((t) =>
-                  t &&
-                  Number.isInteger(t.id) &&
-                  t.active === true &&
-                  t.incognito === isPriv &&
-                  strictOrigin(t.url) === targetOrigin
-                )
-              : [];
-            const tab = matches.length === 1 ? matches[0] : null;
-            if (!tab) {
-              postResult(false);
-              return;
-            }
-            browser.tabs.sendMessage(tab.id, {
-              type: "autofill_apply",
-              origin: targetOrigin,
-              isPrivate: isPriv,
-              username,
-              password
-            }, { frameId: 0 }).then((res) => {
-              postResult(res && res.filled);
-            }).catch(() => {
-              postResult(false);
-            });
-          }).catch(() => {
-            postResult(false);
-          });
-        }
+        const result = status => {
+          if (port === nativePort) {
+            try { port.postMessage({type:"autofill_result", request, isPrivate, status}); } catch (_) {}
+          }
+        };
+        if (!targetOrigin || targetOrigin !== msg.origin || !Number.isInteger(webTab) ||
+            !/^[a-f0-9]{32}$/.test(docKey)) return result("failed");
+        const delivery = {webTab, request, deadline:Date.now() + 2000};
+        pendingDelivery = delivery;
+        browser.tabs.query({active:true}).then(tabs => {
+          if (pendingDelivery !== delivery) return;
+          pendingDelivery = null;
+          if (Date.now() > delivery.deadline) return result("failed");
+          const tab = tabs.find(t => t.id === webTab && t.active === true &&
+            t.incognito === isPrivate && strictOrigin(t.url) === targetOrigin);
+          if (!tab || port !== nativePort) return result("failed");
+          return browser.tabs.sendMessage(tab.id, {
+            type:"autofill_apply", origin:targetOrigin, isPrivate, docKey, continuation,
+            username:msg.username, password:msg.password
+          }, {frameId:0}).then(res => result(res?.status || "failed"));
+        }).catch(() => result("failed"));
       }
     });
     port.onDisconnect.addListener(() => {
@@ -532,6 +531,7 @@ function connectToApp() {
       }
     });
     port.postMessage({ type: "ready" });
+    scanActiveLogins();
   } catch (_) {
     scheduleReconnect();
   }

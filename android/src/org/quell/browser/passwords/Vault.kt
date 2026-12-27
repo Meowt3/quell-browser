@@ -92,6 +92,11 @@ internal class Vault(context: Context) {
         }
     }
 
+    // A vault created before the origin index was introduced needs one authenticated
+    // read to build it. PasswordActivity still enforces the exact origin after unlock.
+    fun canOfferLogin(origin: String): Boolean =
+        hasOrigin(origin) || (!hasHashesFile() && file.baseFile.exists())
+
     /** Fast check with zero Keystore prompt and zero plaintext origins stored on disk. */
     fun hasOrigin(origin: String?): Boolean {
         val norm = exactOrigin(origin) ?: return false

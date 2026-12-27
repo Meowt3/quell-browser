@@ -6,8 +6,9 @@
   if (proto !== "https:" && proto !== "http:") return;
   if (!window.location.origin || window.location.origin === "null") return;
 
-  let lastReportedHasPw = null;
-  let lastReportedOrigin = null;
+  const docKey = Array.from(crypto.getRandomValues(new Uint8Array(16)),
+    b => b.toString(16).padStart(2, "0")).join("");
+  let lastStage = null;
   let scanTimer = null;
 
   function isUsableInput(el) {
@@ -29,60 +30,93 @@
     return r.width > 12 && r.height > 12;
   }
 
-  function findPasswordInputs() {
-    const out = [];
-    for (const el of document.querySelectorAll('input[type="password"]')) {
-      if (el.type === "password" && isUsableInput(el)) out.push(el);
-    }
-    return out;
+  function sameTarget(el) {
+    const form = el.form;
+    if (el.hasAttribute("href") || el.closest("a[href]")) return false;
+    if (!form) return !el.hasAttribute("formaction") && !el.hasAttribute("formtarget");
+    const safe = (action, where) => {
+      const url = new URL(action || location.href, document.baseURI);
+      return url.origin === location.origin && url.protocol === location.protocol &&
+        !url.username && !url.password && (!where || where === "_self");
+    };
+    try {
+      if (!safe(form.action, form.target)) return false;
+      return Array.from(form.elements).every(btn =>
+        (!btn.hasAttribute("formaction") && !btn.hasAttribute("formtarget")) ||
+        safe(btn.getAttribute("formaction") ?? form.action, btn.getAttribute("formtarget") ?? form.target));
+    } catch (_) { return false; }
   }
 
-  function findUsernameInput(pwEl) {
-    const form = pwEl && pwEl.form;
-    const scope = form || (pwEl && pwEl.closest && pwEl.closest("main, section, article, [role='dialog']")) || document;
-    const candidates = Array.from(
-      scope.querySelectorAll(
-        'input[autocomplete~="username" i], input[type="email"], input[type="text"], input[type="tel"], input:not([type])'
-      )
-    ).filter((el) => {
-      if (!isUsableInput(el) || el === pwEl) return false;
-      const t = (el.getAttribute("type") || "text").toLowerCase();
-      if (t === "password" || t === "hidden" || t === "checkbox" || t === "radio" || t === "search" || t === "submit" || t === "button") {
-        return false;
-      }
-      const ac = (el.getAttribute("autocomplete") || "").toLowerCase();
-      if (ac.includes("one-time-code")) return false;
-      const im = (el.getAttribute("inputmode") || "").toLowerCase();
-      if (im === "search") return false;
-      if ((el.name || "").toLowerCase() === "q") return false;
-      const role = (el.getAttribute("role") || "").toLowerCase();
-      if (role === "searchbox" || role === "combobox") return false;
-      if (el.closest('[role="search"]')) return false;
-      return true;
-    });
-    if (candidates.length === 0) return null;
+  const ac = el => (el.getAttribute("autocomplete") || "").toLowerCase().split(/\s+/);
+  const scopeOf = el => el.form || el.closest('[role="dialog"], [role="form"], main, section') || document;
+  const blocked = /(?:sign[\s_-]?up|register|registration|forgot|reset|recovery|recover-password|newsletter|subscribe|checkout|payment|создать аккаунт|регистрац|восстанов|подписаться)/i;
+  const signIn = /(?:log[\s_-]?in|sign[\s_-]?in|auth(?:enticate)?|вход|войти|авторизац)/i;
+  const nextText = /^(?:next|continue|далее|дальше|продолжить|weiter|continuer|siguiente|continuar|avanti|suivant|volgende|próximo|次へ|다음|下一步|التالي)\s*[→›»]?$/i;
+  function stepLabel(btn) {
+    return (btn.innerText || btn.textContent || btn.value || btn.getAttribute("aria-label") || "").trim();
+  }
+  function nextButton(user) {
+    // A wizard may put its footer outside the form. Only use an unambiguous
+    // sibling control inside a single login surface, never a link or other form.
+    const wizard = user.closest('[role="dialog"], [role="form"], main, section') || document;
+    const scope = wizard.querySelectorAll("form").length <= 1 ? wizard : scopeOf(user);
+    const buttons = Array.from(scope.querySelectorAll('button,[role="button"],input[type="submit"],input[type="button"]'))
+      .filter(btn => nextText.test(stepLabel(btn)) && !btn.disabled && btn.getAttribute("aria-disabled") !== "true" &&
+        !btn.closest('[inert],[hidden],[aria-hidden="true"]') && (!btn.form || btn.form === user.form) &&
+        sameTarget(btn) && btn.getBoundingClientRect().width > 0 && btn.getBoundingClientRect().height > 0 &&
+        getComputedStyle(btn).visibility === "visible" && getComputedStyle(btn).opacity !== "0");
+    if (buttons.length !== 1) return null;
+    const button = buttons[0];
+    if (!user.form?.contains(button) && Array.from(scope.querySelectorAll("input")).some(el => el !== user && isUsableInput(el) &&
+          ["text","email","tel","password"].includes(el.type))) return null;
+    return button;
+  }
 
-    const acUser = candidates.find((el) => (el.getAttribute("autocomplete") || "").toLowerCase().includes("username"));
-    if (acUser) return acUser;
-
-    const beforePw = pwEl && pwEl !== document.body
-      ? candidates.filter((el) => Boolean(el.compareDocumentPosition(pwEl) & Node.DOCUMENT_POSITION_FOLLOWING))
-      : candidates;
-    const pool = form ? candidates : (beforePw.length > 0 ? beforePw : candidates);
-
-    const emailType = pool.find((el) => (el.getAttribute("type") || "").toLowerCase() === "email");
-    if (emailType) return emailType;
-
-    const hintRe = /(?:^|[^a-zа-яё0-9])(?:user(?:name)?|login|e-?mail|phone|account|логин|почт[а-яё0-9_]*|тел(?:ефон[а-яё0-9_]*)?|аккаунт[а-яё0-9_]*)(?:$|[^a-zа-яё0-9])/i;
-    const hinted = pool.find((el) =>
-      hintRe.test((el.name || "") + " " + (el.id || "") + " " + (el.placeholder || "") + " " + (el.getAttribute("aria-label") || ""))
-    );
-    if (hinted) return hinted;
-
-    if (pwEl && pwEl !== document.body && beforePw.length > 0) {
-      return beforePw[beforePw.length - 1];
+  function identityScore(el, paired) {
+    if (!["text","email","tel","number"].includes(el.type)) return 0;
+    const tokens = ac(el);
+    if (tokens.some(v => /^(?:one-time-code|new-password|current-password|cc-.*)$/.test(v)) ||
+        el.inputMode === "search" || el.closest('[role="search"],[role="searchbox"]') || el.name === "q") return 0;
+    const hints = [el.name,el.id,el.placeholder,el.getAttribute("aria-label")].join(" ");
+    if (/(?:otp|verification|captcha|passcode|coupon|search|newsletter|promo)/i.test(hints)) return 0;
+    const username = tokens.includes("username") || /(?:username|user[_-]?id|identifier|логин|login)/i.test(hints);
+    const email = el.type === "email" || tokens.includes("email") || /(?:e-?mail|phone|account|почт|телефон)/i.test(hints);
+    if (!paired) {
+      const form = el.form;
+      const context = [location.pathname, form?.id, form?.name, form?.getAttribute("action"),
+        (el.closest("main,[role=dialog]") || document).querySelector("h1,h2,legend")?.textContent].join(" ");
+      if (blocked.test(context) || (!username && !(email && signIn.test(context)))) return 0;
     }
-    return form ? candidates[0] : null;
+    if (!isUsableInput(el) || !sameTarget(el)) return 0;
+    return username ? 4 : email ? 3 : paired ? 1 : 0;
+  }
+
+  function detect() {
+    const active = document.activeElement;
+    const inputs = Array.from(document.querySelectorAll("input"));
+    const passwords = inputs.filter(el => el.type === "password" && isUsableInput(el));
+    const pw = passwords.includes(active) ? active :
+      passwords.find(el => active?.form && el.form === active.form) || (passwords.length === 1 ? passwords[0] : null);
+    if (passwords.length && (!pw || ac(pw).includes("new-password") || ac(pw).includes("one-time-code") ||
+        !sameTarget(pw) || passwords.some(other => other !== pw && scopeOf(other) === scopeOf(pw)))) {
+      return {stage:"none"};
+    }
+    const scope = pw && scopeOf(pw);
+    let user = null, best = 0;
+    for (const el of inputs) {
+      if (pw && (el.form !== pw.form || !scope.contains(el) ||
+          !(el.compareDocumentPosition(pw) & Node.DOCUMENT_POSITION_FOLLOWING))) continue;
+      const score = identityScore(el, Boolean(pw));
+      if (score && (score > best || el === active)) {
+        user = el;
+        best = score;
+        if (el === active) break;
+      }
+    }
+    if (active?.tagName === "INPUT" && active !== pw && active !== user && isUsableInput(active) &&
+        ["email","tel","text","number","search"].includes(active.type)) return {stage:"none"};
+    if (pw) return {stage:"password", pw, user};
+    return user ? {stage:"username", user} : {stage:"none"};
   }
 
   function setNativeValue(el, value) {
@@ -94,7 +128,7 @@
     }
     try {
       const ev = typeof InputEvent === "function"
-        ? new InputEvent("input", { bubbles: true, cancelable: true, inputType: "insertReplacementText", data: value })
+        ? new InputEvent("input", { bubbles: true, cancelable: true, inputType: "insertReplacementText", data: el.type === "password" ? null : value })
         : new Event("input", { bubbles: true, cancelable: true });
       el.dispatchEvent(ev);
     } catch (_) {
@@ -107,19 +141,11 @@
 
   function reportFormState(force) {
     if (document.visibilityState !== "visible") return;
-    const curOrigin = window.location.origin;
-    if (!curOrigin || curOrigin === "null") return;
-    const hasPw = findPasswordInputs().length > 0;
-    if (!force && hasPw === lastReportedHasPw && curOrigin === lastReportedOrigin) return;
-    lastReportedHasPw = hasPw;
-    lastReportedOrigin = curOrigin;
-    try {
-      browser.runtime.sendMessage({
-        type: "autofill_form_detected",
-        hasPasswordField: hasPw,
-        origin: curOrigin
-      }).catch(() => {});
-    } catch (_) {}
+    const {stage} = detect();
+    if (!force && stage === lastStage) return;
+    lastStage = stage;
+    browser.runtime.sendMessage({type:"autofill_form_detected", stage, docKey, origin:location.origin,
+      focused:document.activeElement?.tagName === "INPUT"}).catch(() => { lastStage = null; });
   }
 
   function scheduleScan() {
@@ -127,69 +153,125 @@
     scanTimer = setTimeout(() => {
       scanTimer = null;
       reportFormState(false);
-    }, 250);
+    }, 140);
+  }
+
+  let pendingStep = null;
+
+  function stepSignal(stage) {
+    browser.runtime.sendMessage({type:"autofill_form_detected", stage, docKey, origin:location.origin})
+      .catch(() => {});
+  }
+
+  function endStep(notify = false) {
+    if (!pendingStep) return;
+    clearTimeout(pendingStep.timer);
+    pendingStep = null;
+    if (notify) stepSignal("cancel");
+  }
+
+  function followLogin(user, username) {
+    endStep();
+    const step = {user, username, timer:null, attempts:0};
+    pendingStep = step;
+    const advance = () => {
+      if (pendingStep !== step) return;
+      if (document.visibilityState !== "visible" || user.value !== username || !sameTarget(user)) return endStep(true);
+      const {stage} = detect();
+      if (stage === "password") {
+        stepSignal("advance");
+        reportFormState(true);
+      } else {
+        if (stage !== "username" || !user.isConnected ||
+            document.querySelector('input[autocomplete~="one-time-code" i]')) return endStep(true);
+        const next = nextButton(user);
+        if (!next) {
+          if (++step.attempts >= 10) return endStep(true);
+          step.timer = setTimeout(advance, 100);
+          return;
+        }
+        stepSignal("advance");
+        next.click();
+      }
+      if (pendingStep === step) step.timer = setTimeout(() => endStep(true), 15000);
+    };
+    step.timer = setTimeout(advance, 80);
+  }
+
+  function isIdentity(field) {
+    return field.type === "email" || ac(field).includes("username") ||
+      /^(?:user(?:name)?|email|identifier|login|account)$/i.test(field.name);
+  }
+
+  function identityChanged(e) {
+    const field = e.target;
+    if (field?.tagName !== "INPUT" || (field !== pendingStep?.user && !isIdentity(field))) return;
+    if (pendingStep) {
+      if (field.value !== pendingStep.username) endStep(true);
+    } else if (e.isTrusted && e.type === "input") {
+      // A replacement field can belong to a new document with no local step state.
+      stepSignal("cancel");
+    }
+  }
+  document.addEventListener("input", identityChanged, true);
+  document.addEventListener("change", identityChanged, true);
+  // A separate manual action between steps may select an entirely different account.
+  document.addEventListener("click", e => {
+    if (e.isTrusted && e.target.closest?.('button,a,[role="button"],[role="option"],input[type="submit"]')) {
+      endStep();
+      stepSignal("cancel");
+    }
+  }, true);
+  window.addEventListener("pagehide", () => endStep());
+
+  function wrongAccount(pw, username) {
+    const identities = scopeOf(pw).querySelectorAll('input');
+    return Array.from(identities).some(el => el !== pw && el.value &&
+      isIdentity(el) && el.value !== username);
   }
 
   function applyNow(msg) {
-    if (window.top !== window || document.visibilityState !== "visible") return { filled: false };
-    if (typeof msg.origin !== "string" || window.location.origin !== msg.origin) return { filled: false };
-    const username = typeof msg.username === "string" ? msg.username : "";
-    const password = typeof msg.password === "string" ? msg.password : "";
-    const pws = findPasswordInputs();
-    const activeEl = document.activeElement;
-    const pwEl = pws.includes(activeEl) ? activeEl : pws[0];
-    if (!pwEl && !username) return { filled: false };
-    let userFilled = false;
-    let passFilled = false;
-    if (pwEl) {
-      const userEl = username ? findUsernameInput(pwEl) : null;
-      if (userEl) {
-        setNativeValue(userEl, username);
-        userFilled = true;
-      }
-      if (password && pwEl.type === "password") {
-        setNativeValue(pwEl, password);
-        passFilled = true;
-      }
-      try { pwEl.focus(); } catch (_) {}
-    } else if (username) {
-      // Multi-step login page (e.g. email first, password on next screen)
-      const userEl = findUsernameInput(document.body);
-      if (userEl) {
-        setNativeValue(userEl, username);
-        userFilled = true;
-        try { userEl.focus(); } catch (_) {}
-      }
+    const no = {filled:false, status:"failed"};
+    if (window.top !== window || document.visibilityState !== "visible" ||
+        location.origin !== msg.origin || msg.docKey !== docKey) return no;
+    const {user,pw,stage} = detect();
+    const username = msg.username || "";
+    if (stage === "none" || Boolean(pw) !== Boolean(msg.password) || pw?.value ||
+        (msg.continuation && !pw)) return no;
+    if (pw && (msg.continuation || !username) && (wrongAccount(pw, username) ||
+        (user && user.value !== username))) return no;
+    if (msg.continuation && pendingStep && pendingStep.user.value !== username) return no;
+    endStep();
+    if (user && username && user.value !== username) {
+      user.focus();
+      if (!user.isConnected || !identityScore(user, Boolean(pw))) return no;
+      setNativeValue(user, username);
+      if (user.value !== username) return no;
     }
-    return { filled: userFilled || passFilled, userFilled, passFilled };
-  }
-
-  function waitForVisibleAndApply(msg) {
-    if (document.visibilityState === "visible") {
-      return Promise.resolve(applyNow(msg));
+    if (!pw) {
+      if (!username || msg.password || !user) return no;
+      followLogin(user, username);
+      return {filled:true, status:"username"};
     }
-    return new Promise((resolve) => {
-      let done = false;
-      const finish = (res) => {
-        if (done) return;
-        done = true;
-        clearTimeout(timer);
-        document.removeEventListener("visibilitychange", onVis);
-        window.removeEventListener("pagehide", onHide);
-        resolve(res);
-      };
-      const onVis = () => {
-        if (document.visibilityState === "visible") finish(applyNow(msg));
-      };
-      const onHide = () => finish({ filled: false });
-      const timer = setTimeout(() => finish({ filled: false }), 1000);
-      document.addEventListener("visibilitychange", onVis);
-      window.addEventListener("pagehide", onHide, { once: true });
-    });
+    if (!msg.password || pw.value || detect().pw !== pw) return no;
+    pw.focus();
+    if (document.visibilityState !== "visible" || !pw.isConnected || pw.type !== "password" ||
+        !isUsableInput(pw) || pw.value || !sameTarget(pw) || detect().pw !== pw ||
+        (user && username && user.value !== username) || wrongAccount(pw, username)) return no;
+    setNativeValue(pw, msg.password);
+    return pw.value === msg.password ? {filled:true,status:"password"} : no;
   }
 
   browser.runtime.onMessage.addListener((msg, sender) => {
     if (!msg || !sender || sender.id !== browser.runtime.id || sender.tab) return undefined;
+    if (msg.type === "autofill_cancel" && msg.docKey === docKey) {
+      endStep();
+      return undefined;
+    }
+    if (msg.type === "autofill_scan") {
+      reportFormState(true);
+      return undefined;
+    }
     if (msg.type === "autofill_apply") {
       if (window.top !== window) return Promise.resolve({ filled: false });
       if (typeof msg.isPrivate !== "boolean" || browser.extension.inIncognitoContext !== msg.isPrivate) {
@@ -198,25 +280,28 @@
       if (typeof msg.origin !== "string" || window.location.origin !== msg.origin) {
         return Promise.resolve({ filled: false });
       }
-      return waitForVisibleAndApply(msg);
+      return Promise.resolve(applyNow(msg));
     }
     return undefined;
   });
 
-  const observer = new MutationObserver(() => scheduleScan());
-  if (document.documentElement) {
-    observer.observe(document.documentElement, { childList: true, subtree: true });
-  }
-  window.addEventListener("focusin", () => scheduleScan(), true);
-  window.addEventListener("pageshow", () => {
-    lastReportedHasPw = null;
-    scheduleScan();
+  // Ignore unrelated animations and feed updates on pages without login fields.
+  const observer = new MutationObserver(changes => {
+    if (!window.document || scanTimer !== null) return;
+    if (changes.some(change => change.target.tagName === "INPUT" ||
+        (change.type === "childList" && (lastStage !== "none" || document.querySelector("input"))) ||
+        (change.type === "attributes" && change.target.querySelector?.("input")))) scheduleScan();
   });
+  observer.observe(document, { childList:true, subtree:true, attributes:true,
+    attributeFilter:["type","autocomplete","hidden","disabled","readonly","aria-hidden","inert","style","class"] });
+  window.addEventListener("focusin", e => {
+    if (e.target?.tagName === "INPUT") reportFormState(true);
+  }, true);
+  window.addEventListener("focusout", scheduleScan, true);
+  window.addEventListener("pageshow", () => reportFormState(true));
   document.addEventListener("visibilitychange", () => {
-    if (document.visibilityState === "visible") {
-      lastReportedHasPw = null;
-      reportFormState(true);
-    }
+    if (document.visibilityState !== "visible") endStep();
+    else reportFormState(true);
   });
   reportFormState(true);
 })();

@@ -160,7 +160,15 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
     private val homeTabs = mutableSetOf<Long>()
     private val storePages = mutableMapOf<Long, StorePage>()
     private val replacedStoreKeys = mutableMapOf<Long, String>()
-    private val autofillFormOrigins = mutableMapOf<Long, String>()
+    private data class LoginForm(val origin: String, val webTab: Int, val docKey: String, val stage: String)
+    private val autofillFormOrigins = mutableMapOf<Long, LoginForm>()
+    private var selectedForm: LoginForm? = null
+    private var stepAdvanced = false
+    private var secondDocument: String? = null
+    private var awaitingPassword = false
+    private var sentStage: String? = null
+    private var fillRequest: String? = null
+    private val autofillTimeout = Runnable { cancelFill() }
     private val dismissedAutofill = mutableMapOf<Long, String>()
     private val vault by lazy { org.quell.browser.passwords.Vault(applicationContext) }
     private var pendingAutofillToken: String? = null
@@ -386,6 +394,7 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
 
     override fun onNewIntent(intent: Intent?) {
         super.onNewIntent(intent)
+        cancelFill()
         setIntent(intent)
         handleIntentNavigation(intent, isLaunch = false, boot = null)
     }
@@ -568,39 +577,66 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
     override fun onResume() {
         super.onResume()
         syncAutofillBar()
-        val grant = pendingAutofillGrant ?: return
+        // Wait for a fresh report from a visible document after device authentication.
+        geckoHost.scanAutofill()
+    }
+
+    private fun cancelFill() {
+        rootContainer.removeCallbacks(autofillTimeout)
+        selectedForm?.let { geckoHost.cancelAutofill(it.webTab, it.docKey, fillRequest) }
+        secondDocument = null
+        stepAdvanced = false
+        pendingAutofillGrant?.wipe()
         pendingAutofillGrant = null
-        val expires = pendingAutofillExpiresAt
         pendingAutofillExpiresAt = 0L
-        try {
-            if (isDestroyedFlag || !core.isOpen() || android.os.SystemClock.elapsedRealtime() >= expires) {
-                return
-            }
-            val tab = activeTab ?: return
-            val curOrigin = org.quell.browser.passwords.Vault.exactOrigin(tab.url)
-            if (tab.id != grant.tabId || tab.isPrivate != grant.isPrivate || tab.id in homeTabs || curOrigin != grant.origin) {
-                Toast.makeText(this, "Страница изменилась, автозаполнение отменено", Toast.LENGTH_SHORT).show()
-                return
-            }
-            val ok = geckoHost.applyAutofill(grant.origin, tab.isPrivate, grant.user, grant.passwordString())
-            if (!ok) {
-                Toast.makeText(this, "Не удалось передать пароль странице", Toast.LENGTH_SHORT).show()
-            }
-        } finally {
-            grant.wipe()
+        selectedForm = null
+        awaitingPassword = false
+        sentStage = null
+        fillRequest = null
+    }
+
+    private fun deliverFill() {
+        val grant = pendingAutofillGrant ?: return
+        val tab = activeTab
+        val selected = selectedForm
+        if (isDestroyedFlag || !core.isOpen() || android.os.SystemClock.elapsedRealtime() >= pendingAutofillExpiresAt ||
+            tab == null || tab.id != grant.tabId || tab.isPrivate != grant.isPrivate ||
+            currentOrigin() != grant.origin || selected == null || isStoreActionBlocked()) {
+            cancelFill()
+            return
+        }
+        if (fillRequest != null) return
+        val current = autofillFormOrigins[tab.id]
+        if (awaitingPassword && current == null) return
+        if (current == null || current.origin != grant.origin || current.webTab != selected.webTab ||
+            (!awaitingPassword && current != selected)) {
+            cancelFill()
+            return
+        }
+        if (awaitingPassword && (!stepAdvanced || current.stage != "password")) return
+        val request = java.util.UUID.randomUUID().toString()
+        sentStage = current.stage
+        fillRequest = request
+        // Only the username crosses the extension port on the first step.
+        val password = if (current.stage == "password") grant.passwordString() else ""
+        val ok = geckoHost.applyAutofill(grant.origin, tab.isPrivate, grant.user, password,
+            current.webTab, current.docKey, request, awaitingPassword)
+        if (current.stage == "password") grant.wipe()
+        if (!ok) {
+            cancelFill()
+            Toast.makeText(this, "Не удалось заполнить форму", Toast.LENGTH_SHORT).show()
         }
     }
 
     override fun onPause() {
-        pendingAutofillGrant?.wipe()
-        pendingAutofillGrant = null
-        pendingAutofillExpiresAt = 0L
+        if (pendingAutofillToken == null) cancelFill()
         flushShieldCounter()
         super.onPause()
     }
 
     override fun onDestroy() {
         isDestroyedFlag = true
+        cancelFill()
         resetPageGestures()
         flushShieldCounter()
         closeExtensionPopup()
@@ -668,17 +704,22 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
             val returnedToken = data?.getStringExtra(org.quell.browser.passwords.PasswordActivity.EXTRA_TOKEN)
             val savedToken = pendingAutofillToken
             pendingAutofillToken = null
-            if (savedToken != null && returnedToken != savedToken) {
+            if (savedToken != null && (resultCode != RESULT_OK || returnedToken != savedToken)) {
                 org.quell.browser.passwords.AutofillBridge.cancel(savedToken)
             }
             if (resultCode != RESULT_OK || savedToken == null || returnedToken != savedToken) {
+                cancelFill()
                 returnedToken?.let { org.quell.browser.passwords.AutofillBridge.cancel(it) }
                 return
             }
-            val grant = org.quell.browser.passwords.AutofillBridge.consume(savedToken) ?: return
+            val grant = org.quell.browser.passwords.AutofillBridge.consume(savedToken) ?: run {
+                cancelFill()
+                return
+            }
             pendingAutofillGrant?.wipe()
             pendingAutofillGrant = grant
             pendingAutofillExpiresAt = android.os.SystemClock.elapsedRealtime() + 15_000L
+            rootContainer.postDelayed(autofillTimeout, 15_000L)
         }
     }
 
@@ -1302,7 +1343,7 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
         if (::autofillBar.isInitialized && autofillBar.visibility == View.VISIBLE) {
             // Float as an overlay without resizing geckoLp.bottomMargin (avoids viewport-height oracle).
             val lp = autofillBar.layoutParams as FrameLayout.LayoutParams
-            lp.bottomMargin = maxOf(geckoLp.bottomMargin, if (themeConfig.barPosition == "bottom") navBarInsetPx + topBar.height else 0) + dp(8)
+            lp.bottomMargin = maxOf(imeInsetPx, geckoLp.bottomMargin) + dp(8)
             lp.leftMargin = leftInsetPx + pad12
             lp.rightMargin = rightInsetPx + pad12
             autofillBar.layoutParams = lp
@@ -1761,6 +1802,7 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
                 setOnClickListener {
                     val tab = activeTab ?: return@setOnClickListener
                     val origin = currentOrigin() ?: return@setOnClickListener
+                    cancelFill()
                     dismissedAutofill[tab.id] = origin
                     syncAutofillBar()
                 }
@@ -2117,11 +2159,19 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
         val tab = activeTab ?: return
         if (tab.id in homeTabs || isStoreActionBlocked()) return
         val origin = currentOrigin() ?: return
-        if (!vault.hasOrigin(origin)) {
+        if (!vault.canOfferLogin(origin)) {
             Toast.makeText(this, "Для этого сайта нет сохранённых паролей", Toast.LENGTH_SHORT).show()
             return
         }
         pendingAutofillToken?.let { org.quell.browser.passwords.AutofillBridge.cancel(it) }
+        cancelFill()
+        val form = autofillFormOrigins[tab.id]?.takeIf { it.origin == origin }
+        if (form == null) {
+            geckoHost.scanAutofill()
+            Toast.makeText(this, "Сначала выберите поле входа на странице", Toast.LENGTH_SHORT).show()
+            return
+        }
+        selectedForm = form
         val token = org.quell.browser.passwords.AutofillBridge.begin(tab.id, tab.isPrivate, origin)
         pendingAutofillToken = token
         val intent = Intent(this, org.quell.browser.passwords.PasswordActivity::class.java)
@@ -2133,6 +2183,7 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
         } catch (_: Exception) {
             org.quell.browser.passwords.AutofillBridge.cancel(token)
             pendingAutofillToken = null
+            cancelFill()
             Toast.makeText(this, "Не удалось открыть пароли", Toast.LENGTH_SHORT).show()
         }
     }
@@ -2148,9 +2199,9 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
             !isFullScreen &&
             bottomDock.visibility == View.VISIBLE &&
             findBar?.visibility != View.VISIBLE &&
-            autofillFormOrigins[tab.id] == origin &&
+            autofillFormOrigins[tab.id]?.origin == origin &&
             dismissedAutofill[tab.id] != origin &&
-            vault.hasOrigin(origin)
+            vault.canOfferLogin(origin)
         val changed = show != (autofillBar.visibility == View.VISIBLE)
         autofillBar.visibility = if (show) View.VISIBLE else View.GONE
         if (show) {
@@ -2161,7 +2212,10 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
                 setStroke(dp(1), pal.dividerStrong)
             }
             (autofillBar.getChildAt(0) as? ImageView)?.setColorFilter(pal.accentOn)
-            (autofillBar.getChildAt(1) as? TextView)?.setTextColor(pal.accentOn)
+            (autofillBar.getChildAt(1) as? TextView)?.apply {
+                setTextColor(pal.accentOn)
+                text = if (autofillFormOrigins[tab.id]?.stage == "username") "Вставить логин и пароль" else "Заполнить пароль"
+            }
             (autofillBar.getChildAt(2) as? TextView)?.setTextColor(pal.accentOn)
         }
         if (changed) applyChromeInsets()
@@ -2171,7 +2225,7 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
         val menu = sheet("Страница")
         val webUrl = currentWebUrl()
         val origin = org.quell.browser.passwords.Vault.exactOrigin(webUrl)
-        if (origin != null && vault.hasOrigin(origin)) {
+        if (origin != null && vault.canOfferLogin(origin)) {
             if (origin.startsWith("https://") || isLocalHttpUrl(origin)) {
                 menu.row("Заполнить пароль", R.drawable.ic_key, showChevron = false) {
                     launchAutofillForCurrentTab()
@@ -2194,7 +2248,7 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
                     activeDialogs.add(dlg)
                 }
             }
-        } else if (origin != null && activeTab?.let { autofillFormOrigins[it.id] == origin } == true) {
+        } else if (origin != null && activeTab?.let { autofillFormOrigins[it.id]?.origin == origin } == true) {
             menu.row("Пароли", R.drawable.ic_key) {
                 startActivity(Intent(this, org.quell.browser.passwords.PasswordActivity::class.java))
             }
@@ -2745,6 +2799,7 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
 
     private fun renderActiveTab(tab: TabRecord, tabCount: Int) {
         val pal = ThemePalette.from(themeConfig)
+        if (renderedTab != tab.id || tab.id in homeTabs) cancelFill()
         if (renderedTab != tab.id) resetPageGestures()
         renderedTab = tab.id
         val isBlankNewTab = tab.id in homeTabs || (tab.url.isNullOrEmpty() && tab.sessionState.isNullOrEmpty())
@@ -3268,6 +3323,8 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
     override fun onLocationChange(tabId: Long, url: String) {
         runOnUiThread {
             if (isDestroyedFlag || !core.isOpen()) return@runOnUiThread
+            if (activeTab?.id == tabId && selectedForm != null &&
+                org.quell.browser.passwords.Vault.exactOrigin(url) != selectedForm?.origin) cancelFill()
             val prevKey = storePages.remove(tabId)?.key
             val newPage = StorePage.parse(url)
             if (newPage != null) {
@@ -3349,6 +3406,7 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
         runOnUiThread {
             if (isDestroyedFlag) return@runOnUiThread
             tabProgress[tabId] = progress
+            if (progress >= 100 && activeTab?.id == tabId && tabId !in homeTabs) geckoHost.scanAutofill()
             if (progress >= 100 && refreshingTab == tabId) {
                 if (activeTab?.isPrivate == false) android.util.Log.i("QuellDiag", "refresh: page stopped")
                 finishRefresh()
@@ -4155,29 +4213,54 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
         }
     }
 
-    override fun onAutofillFormState(origin: String, hasPasswordField: Boolean, isPrivate: Boolean) {
+    override fun onAutofillFormState(origin: String, webTab: Int, docKey: String, stage: String, focused: Boolean, isPrivate: Boolean) {
         runOnUiThread {
             if (isDestroyedFlag || !core.isOpen()) return@runOnUiThread
             val tab = activeTab ?: return@runOnUiThread
-            if (isPrivate != tab.isPrivate || tab.id in homeTabs) return@runOnUiThread
-            if (currentOrigin() != origin) return@runOnUiThread
-            if (hasPasswordField) {
-                autofillFormOrigins[tab.id] = origin
-            } else if (autofillFormOrigins[tab.id] == origin) {
+            if (isPrivate != tab.isPrivate || tab.id in homeTabs || currentOrigin() != origin ||
+                webTab < 0 || docKey.length != 32) return@runOnUiThread
+            val prior = autofillFormOrigins[tab.id]
+            if (stage == "cancel" || stage == "advance") {
+                val selected = selectedForm ?: return@runOnUiThread
+                if (selected.webTab != webTab) return@runOnUiThread
+                if (stage == "cancel") cancelFill() else if (selected.docKey == docKey) {
+                    stepAdvanced = true
+                    if (awaitingPassword) deliverFill()
+                }
+                return@runOnUiThread
+            }
+            val selected = selectedForm
+            if (selected != null && selected.webTab == webTab && docKey != selected.docKey) {
+                // A failed login, account chooser or another navigation needs fresh consent.
+                if (stage == "username" || (secondDocument != null && secondDocument != docKey)) {
+                    cancelFill()
+                } else secondDocument = docKey
+            }
+            if (stage == "username" || stage == "password") {
+                if (prior?.docKey != docKey || prior.stage != stage || focused) dismissedAutofill.remove(tab.id)
+                autofillFormOrigins[tab.id] = LoginForm(origin, webTab, docKey, stage)
+            } else {
                 autofillFormOrigins.remove(tab.id)
             }
             syncAutofillBar()
+            if (pendingAutofillGrant != null) deliverFill()
         }
     }
 
-    override fun onAutofillResult(filled: Boolean, isPrivate: Boolean) {
+    override fun onAutofillResult(request: String, status: String, isPrivate: Boolean) {
         runOnUiThread {
-            if (isDestroyedFlag || activeTab?.isPrivate != isPrivate) return@runOnUiThread
-            Toast.makeText(
-                this,
-                if (filled) "Пароль подставлен" else "Поле пароля не найдено на странице",
-                Toast.LENGTH_SHORT
-            ).show()
+            if (isDestroyedFlag || request != fillRequest || activeTab?.isPrivate != isPrivate) return@runOnUiThread
+            fillRequest = null
+            if (sentStage == "username" && status == "username" && !awaitingPassword) {
+                awaitingPassword = true
+                deliverFill()
+                return@runOnUiThread
+            }
+            val success = sentStage == "password" && status == "password"
+            cancelFill()
+            if (success) activeTab?.let { tab -> currentOrigin()?.let { dismissedAutofill[tab.id] = it } }
+            syncAutofillBar()
+            Toast.makeText(this, if (success) "Пароль подставлен" else "Не удалось заполнить форму", Toast.LENGTH_SHORT).show()
         }
     }
 

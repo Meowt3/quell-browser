@@ -77,3 +77,10 @@ vault_kt = (src / 'passwords/Vault.kt').read_text()
 assert 'login_hashes.v1' in vault_kt and 'fun hasOrigin(' in vault_kt and 'sharedCache' in vault_kt and 'AtomicLong' in vault_kt
 assert 'decodeImport' in (src / 'passwords/Csv.kt').read_text()
 print('Autofill, Google CSV import and adaptive icon invariants present')
+assert 'maxOf(imeInsetPx, geckoLp.bottomMargin)' in af_block
+assert 'current.stage == "password") grant.passwordString() else ""' in activity
+assert 'current.webTab != selected.webTab' in activity and 'current != selected' in activity
+assert 'stepAdvanced' in activity and 'secondDocument != docKey' in activity
+assert 'pendingDelivery !== delivery' in bg_js and 't.id === webTab' in bg_js
+assert 'msg.docKey !== docKey' in af_js and 'stage:"username"' in af_js
+print('IME, document, tab and two-step credential boundaries present')
