@@ -60,3 +60,20 @@ print('System back and extension session isolation present')
 assert 'live.optionalOrigins + live.grantedOptionalOrigins' in overlay
 assert 'if (grant) meta.optionalOrigins else meta.grantedOptionalOrigins' in (src / 'gecko/GeckoHost.kt').read_text()
 assert 'changeSiteAccess(extId, name, listOf(origin), next)' in overlay
+assert 'AutofillBridge' in activity and 'REQ_AUTOFILL' in activity and 'syncAutofillBar()' in activity
+assert 'override fun onResume()' in activity and 'pendingAutofillGrant' in activity
+assert 'autofillFormOrigins.keys.removeAll { it < 0L }' in activity and 'dismissedAutofill.keys.removeAll { it < 0L }' in activity
+af_block = activity.split('if (::autofillBar.isInitialized && autofillBar.visibility == View.VISIBLE)', 1)[1].split('topBar.layoutParams', 1)[0]
+assert 'geckoLp.bottomMargin =' not in af_block
+af_js = (root / 'assets/extensions/quell_shield/autofill.js').read_text()
+assert 'el.type === "password"' in af_js and 'autocomplete="new-password"' not in af_js and 'inIncognitoContext !== msg.isPrivate' in af_js and 'sender.tab' in af_js
+assert 'strictOrigin(t.url) === targetOrigin' in bg_js
+assert 'autofill.js' in (root / 'assets/extensions/quell_shield/manifest.json').read_text()
+assert 'fillColor="#FFFFFFFF"' in (root / 'res/drawable/ic_launcher_monochrome.xml').read_text()
+assert 'strokeColor' not in (root / 'res/drawable/ic_launcher_monochrome.xml').read_text()
+assert 'lastStoreState' not in bg_js
+assert 'ownedButtons.has(btn)' in sr_js
+vault_kt = (src / 'passwords/Vault.kt').read_text()
+assert 'login_hashes.v1' in vault_kt and 'fun hasOrigin(' in vault_kt and 'sharedCache' in vault_kt and 'AtomicLong' in vault_kt
+assert 'decodeImport' in (src / 'passwords/Csv.kt').read_text()
+print('Autofill, Google CSV import and adaptive icon invariants present')

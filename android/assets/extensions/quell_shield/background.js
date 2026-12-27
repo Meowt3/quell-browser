@@ -18,7 +18,6 @@ let flushTimer = null;
 let nativePort = null;
 let reconnectTimer = null;
 let reconnectDelayMs = 500;
-let lastStoreState = null;
 let activeStoreTabId = null;
 const storeTabs = new Map();
 const lastReadyAt = new Map();
@@ -39,6 +38,16 @@ function isAllowedStoreSender(sender) {
     return h === "addons.mozilla.org" || h === "chromewebstore.google.com";
   } catch (_) {
     return false;
+  }
+}
+
+function strictOrigin(urlStr) {
+  try {
+    const u = new URL(urlStr || "");
+    if ((u.protocol !== "https:" && u.protocol !== "http:") || u.username || u.password) return null;
+    return u.origin && u.origin !== "null" ? u.origin : null;
+  } catch (_) {
+    return null;
   }
 }
 
@@ -78,6 +87,7 @@ if (browser.tabs && browser.tabs.onActivated) {
   browser.tabs.onActivated.addListener((activeInfo) => {
     if (activeInfo && Number.isInteger(activeInfo.tabId) && storeTabs.has(activeInfo.tabId)) {
       activeStoreTabId = activeInfo.tabId;
+      lastReadyAt.delete(activeInfo.tabId);
     } else {
       activeStoreTabId = null;
     }
@@ -393,6 +403,32 @@ browser.runtime.onMessage.addListener((msg, sender) => {
     }
     return undefined;
   }
+  if (msg.type === "autofill_form_detected") {
+    if (
+      sender.frameId !== 0 ||
+      !sender.tab ||
+      !Number.isInteger(sender.tab.id) ||
+      typeof sender.tab.incognito !== "boolean" ||
+      sender.tab.active !== true
+    ) {
+      return undefined;
+    }
+    const senderOrigin = strictOrigin(sender.url || "");
+    if (!senderOrigin) return undefined;
+    const msgOrigin = typeof msg.origin === "string" ? msg.origin : "";
+    if (msgOrigin !== senderOrigin) return undefined;
+    if (nativePort) {
+      try {
+        nativePort.postMessage({
+          type: "autofill_form_detected",
+          origin: senderOrigin,
+          hasPasswordField: Boolean(msg.hasPasswordField),
+          isPrivate: sender.tab.incognito
+        });
+      } catch (_) {}
+    }
+    return undefined;
+  }
   if (msg.type === "get_cosmetic") {
     const fallbackHost = typeof msg.host === "string" ? msg.host : "";
     const senderHost = extractHost(sender.url || "") || fallbackHost;
@@ -440,8 +476,53 @@ function connectToApp() {
         reconnectDelayMs = 500;
         applyConfig(msg.config);
       } else if (msg && msg.type === "store_state" && msg.state && typeof msg.state === "object") {
-        lastStoreState = msg.state.isPrivate === false ? msg.state : null;
         broadcastStoreState(msg.state);
+      } else if (msg && msg.type === "autofill_apply" && typeof msg.origin === "string" && typeof msg.isPrivate === "boolean") {
+        const isPriv = msg.isPrivate;
+        const postResult = (filled) => {
+          if (!nativePort) return;
+          try {
+            nativePort.postMessage({ type: "autofill_result", filled: Boolean(filled), isPrivate: isPriv });
+          } catch (_) {}
+        };
+        const targetOrigin = strictOrigin(msg.origin);
+        if (!targetOrigin || targetOrigin !== msg.origin) {
+          postResult(false);
+          return;
+        }
+        const username = typeof msg.username === "string" ? msg.username : "";
+        const password = typeof msg.password === "string" ? msg.password : "";
+        if (browser.tabs && browser.tabs.query && browser.tabs.sendMessage) {
+          browser.tabs.query({ active: true }).then((tabs) => {
+            const matches = Array.isArray(tabs)
+              ? tabs.filter((t) =>
+                  t &&
+                  Number.isInteger(t.id) &&
+                  t.active === true &&
+                  t.incognito === isPriv &&
+                  strictOrigin(t.url) === targetOrigin
+                )
+              : [];
+            const tab = matches.length === 1 ? matches[0] : null;
+            if (!tab) {
+              postResult(false);
+              return;
+            }
+            browser.tabs.sendMessage(tab.id, {
+              type: "autofill_apply",
+              origin: targetOrigin,
+              isPrivate: isPriv,
+              username,
+              password
+            }, { frameId: 0 }).then((res) => {
+              postResult(res && res.filled);
+            }).catch(() => {
+              postResult(false);
+            });
+          }).catch(() => {
+            postResult(false);
+          });
+        }
       }
     });
     port.onDisconnect.addListener(() => {

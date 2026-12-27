@@ -427,7 +427,7 @@
 
   function requestStoreAction(btn) {
     const state = stateForCurrentKey();
-    if (!btn || btn.disabled || !state.enabled || parseListingKey(location.pathname) !== currentKey) return;
+    if (!btn || !ownedButtons.has(btn) || btn.disabled || !state.enabled || parseListingKey(location.pathname) !== currentKey) return;
     if (btn.textContent !== state.label || btn.getAttribute("data-quell-status") !== state.status) return;
     if (state.status !== "ready" && state.status !== "installed") return;
     safeSend({

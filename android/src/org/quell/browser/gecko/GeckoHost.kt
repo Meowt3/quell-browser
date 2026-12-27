@@ -93,6 +93,8 @@ class GeckoHost(
         fun onStorePageReady(pageUrl: String, isPrivate: Boolean)
         fun onStoreButtonStatus(replaced: Boolean, pageUrl: String, isPrivate: Boolean)
         fun onStoreInstallClick(pageUrl: String, action: String, isPrivate: Boolean)
+        fun onAutofillFormState(origin: String, hasPasswordField: Boolean, isPrivate: Boolean) {}
+        fun onAutofillResult(filled: Boolean, isPrivate: Boolean) {}
         fun onScrollChanged(tabId: Long, scrollY: Int) {}
     }
 
@@ -493,6 +495,22 @@ class GeckoHost(
     fun pushStoreState(state: JSONObject) {
         latestStoreState = if (state.optBoolean("isPrivate", true)) null else state
         pushStoreStateToPort(shieldPort, state)
+    }
+
+    fun applyAutofill(origin: String, isPrivate: Boolean, username: String, password: String): Boolean {
+        val port = shieldPort ?: return false
+        return try {
+            val payload = JSONObject()
+                .put("type", "autofill_apply")
+                .put("origin", origin)
+                .put("isPrivate", isPrivate)
+                .put("username", username)
+                .put("password", password)
+            port.postMessage(payload)
+            true
+        } catch (_: Exception) {
+            false
+        }
     }
 
     fun setTrackingProtection(tabId: Long, enabled: Boolean) {
@@ -1589,6 +1607,24 @@ class GeckoHost(
                                                     if (obj.opt("isPrivate") !is Boolean) return
                                                     val pageUrl = obj.optString("url")
                                                     activeCallbacks?.onStoreInstallClick(pageUrl, obj.optString("action"), obj.optBoolean("isPrivate"))
+                                                }
+                                                "autofill_form_detected" -> {
+                                                    if (obj.opt("isPrivate") !is Boolean) return
+                                                    val origin = obj.optString("origin")
+                                                    if (origin.isNotEmpty()) {
+                                                        activeCallbacks?.onAutofillFormState(
+                                                            origin,
+                                                            obj.optBoolean("hasPasswordField", false),
+                                                            obj.optBoolean("isPrivate")
+                                                        )
+                                                    }
+                                                }
+                                                "autofill_result" -> {
+                                                    if (obj.opt("isPrivate") !is Boolean) return
+                                                    activeCallbacks?.onAutofillResult(
+                                                        obj.optBoolean("filled", false),
+                                                        obj.optBoolean("isPrivate")
+                                                    )
                                                 }
                                                 "debug" -> {
                                                     val safe = stripControlsAndBidi(obj.optString("msg"), 240)

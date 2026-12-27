@@ -81,6 +81,7 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
         private const val REQ_ANDROID_PERMS = 3002
         private const val REQ_STORAGE_PERM = 3003
         private const val REQ_PICK_EXTENSION = 3004
+        private const val REQ_AUTOFILL = 3005
     }
 
     private val bgExecutor = Executors.newSingleThreadExecutor()
@@ -159,6 +160,13 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
     private val homeTabs = mutableSetOf<Long>()
     private val storePages = mutableMapOf<Long, StorePage>()
     private val replacedStoreKeys = mutableMapOf<Long, String>()
+    private val autofillFormOrigins = mutableMapOf<Long, String>()
+    private val dismissedAutofill = mutableMapOf<Long, String>()
+    private val vault by lazy { org.quell.browser.passwords.Vault(applicationContext) }
+    private var pendingAutofillToken: String? = null
+    private var pendingAutofillGrant: org.quell.browser.passwords.AutofillBridge.Grant? = null
+    private var pendingAutofillExpiresAt: Long = 0L
+    private lateinit var autofillBar: LinearLayout
     private var cachedInstalledByStoreKey: Map<String, String> = emptyMap()
     private var cachedInstalledLegacyCrxIds: Set<String> = emptySet()
     private lateinit var installButton: TextView
@@ -557,7 +565,36 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
         applyToolbarOffset(topBarOffsetPx)
     }
 
+    override fun onResume() {
+        super.onResume()
+        syncAutofillBar()
+        val grant = pendingAutofillGrant ?: return
+        pendingAutofillGrant = null
+        val expires = pendingAutofillExpiresAt
+        pendingAutofillExpiresAt = 0L
+        try {
+            if (isDestroyedFlag || !core.isOpen() || android.os.SystemClock.elapsedRealtime() >= expires) {
+                return
+            }
+            val tab = activeTab ?: return
+            val curOrigin = org.quell.browser.passwords.Vault.exactOrigin(tab.url)
+            if (tab.id != grant.tabId || tab.isPrivate != grant.isPrivate || tab.id in homeTabs || curOrigin != grant.origin) {
+                Toast.makeText(this, "Страница изменилась, автозаполнение отменено", Toast.LENGTH_SHORT).show()
+                return
+            }
+            val ok = geckoHost.applyAutofill(grant.origin, tab.isPrivate, grant.user, grant.passwordString())
+            if (!ok) {
+                Toast.makeText(this, "Не удалось передать пароль странице", Toast.LENGTH_SHORT).show()
+            }
+        } finally {
+            grant.wipe()
+        }
+    }
+
     override fun onPause() {
+        pendingAutofillGrant?.wipe()
+        pendingAutofillGrant = null
+        pendingAutofillExpiresAt = 0L
         flushShieldCounter()
         super.onPause()
     }
@@ -578,6 +615,11 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
         pendingPermCallback?.invoke(false)
         pendingPermCallback = null
         pendingDownloadAction = null
+        pendingAutofillToken?.let { org.quell.browser.passwords.AutofillBridge.cancel(it) }
+        pendingAutofillToken = null
+        pendingAutofillGrant?.wipe()
+        pendingAutofillGrant = null
+        pendingAutofillExpiresAt = 0L
         if (::geckoHost.isInitialized) {
             geckoHost.detachCallbacks()
             geckoHost.detachView()
@@ -622,6 +664,21 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
         } else if (requestCode == REQ_PICK_EXTENSION && resultCode == RESULT_OK) {
             val uri = data?.data ?: return
             startExtensionInstallFromUri(uri)
+        } else if (requestCode == REQ_AUTOFILL) {
+            val returnedToken = data?.getStringExtra(org.quell.browser.passwords.PasswordActivity.EXTRA_TOKEN)
+            val savedToken = pendingAutofillToken
+            pendingAutofillToken = null
+            if (savedToken != null && returnedToken != savedToken) {
+                org.quell.browser.passwords.AutofillBridge.cancel(savedToken)
+            }
+            if (resultCode != RESULT_OK || savedToken == null || returnedToken != savedToken) {
+                returnedToken?.let { org.quell.browser.passwords.AutofillBridge.cancel(it) }
+                return
+            }
+            val grant = org.quell.browser.passwords.AutofillBridge.consume(savedToken) ?: return
+            pendingAutofillGrant?.wipe()
+            pendingAutofillGrant = grant
+            pendingAutofillExpiresAt = android.os.SystemClock.elapsedRealtime() + 15_000L
         }
     }
 
@@ -1242,6 +1299,14 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
             installButton.layoutParams = lp
             geckoLp.bottomMargin = lp.bottomMargin + dp(50)
         }
+        if (::autofillBar.isInitialized && autofillBar.visibility == View.VISIBLE) {
+            // Float as an overlay without resizing geckoLp.bottomMargin (avoids viewport-height oracle).
+            val lp = autofillBar.layoutParams as FrameLayout.LayoutParams
+            lp.bottomMargin = maxOf(geckoLp.bottomMargin, if (themeConfig.barPosition == "bottom") navBarInsetPx + topBar.height else 0) + dp(8)
+            lp.leftMargin = leftInsetPx + pad12
+            lp.rightMargin = rightInsetPx + pad12
+            autofillBar.layoutParams = lp
+        }
         topBar.layoutParams = topLp
         pageProgress.layoutParams = progLp
         bottomDock.layoutParams = dockLp
@@ -1627,6 +1692,7 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
         val changed = show != (installButton.visibility == View.VISIBLE)
         installButton.visibility = if (show) View.VISIBLE else View.GONE
         if (changed) applyChromeInsets()
+        syncAutofillBar()
         if (!show) return
         val installed = installedExtIdForListing(listing) != null
         val busy = preparing || installing || uninstalling
@@ -1665,6 +1731,47 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
         val geckoIdx = rootContainer.indexOfChild(geckoContainer)
         rootContainer.addView(
             installButton,
+            if (geckoIdx >= 0) geckoIdx + 1 else -1,
+            FrameLayout.LayoutParams(-1, dp(46), Gravity.BOTTOM)
+        )
+        autofillBar = LinearLayout(this).apply {
+            visibility = View.GONE
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(14), 0, dp(6), 0)
+            filterTouchesWhenObscured = true
+            elevation = dp(8).toFloat()
+            val icon = ImageView(this@MainActivity).apply {
+                setImageResource(R.drawable.ic_key)
+                layoutParams = LinearLayout.LayoutParams(dp(18), dp(18)).apply { marginEnd = dp(10) }
+            }
+            val label = TextView(this@MainActivity).apply {
+                text = "Заполнить пароль"
+                textSize = 14.5f
+                paint.isFakeBoldText = true
+                gravity = Gravity.CENTER_VERTICAL
+                layoutParams = LinearLayout.LayoutParams(0, -1, 1f)
+            }
+            val dismiss = TextView(this@MainActivity).apply {
+                text = "×"
+                contentDescription = "Скрыть"
+                textSize = 20f
+                gravity = Gravity.CENTER
+                layoutParams = LinearLayout.LayoutParams(dp(40), dp(40))
+                setOnClickListener {
+                    val tab = activeTab ?: return@setOnClickListener
+                    val origin = currentOrigin() ?: return@setOnClickListener
+                    dismissedAutofill[tab.id] = origin
+                    syncAutofillBar()
+                }
+            }
+            addView(icon)
+            addView(label)
+            addView(dismiss)
+            setOnClickListener { launchAutofillForCurrentTab() }
+        }
+        rootContainer.addView(
+            autofillBar,
             if (geckoIdx >= 0) geckoIdx + 1 else -1,
             FrameLayout.LayoutParams(-1, dp(46), Gravity.BOTTOM)
         )
@@ -2003,9 +2110,95 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
         menu.show(full = true)
     }
 
+    private fun currentOrigin(): String? =
+        org.quell.browser.passwords.Vault.exactOrigin(currentWebUrl())
+
+    private fun launchAutofillForCurrentTab() {
+        val tab = activeTab ?: return
+        if (tab.id in homeTabs || isStoreActionBlocked()) return
+        val origin = currentOrigin() ?: return
+        if (!vault.hasOrigin(origin)) {
+            Toast.makeText(this, "Для этого сайта нет сохранённых паролей", Toast.LENGTH_SHORT).show()
+            return
+        }
+        pendingAutofillToken?.let { org.quell.browser.passwords.AutofillBridge.cancel(it) }
+        val token = org.quell.browser.passwords.AutofillBridge.begin(tab.id, tab.isPrivate, origin)
+        pendingAutofillToken = token
+        val intent = Intent(this, org.quell.browser.passwords.PasswordActivity::class.java)
+            .putExtra(org.quell.browser.passwords.PasswordActivity.EXTRA_MODE, org.quell.browser.passwords.PasswordActivity.MODE_AUTOFILL)
+            .putExtra(org.quell.browser.passwords.PasswordActivity.EXTRA_TOKEN, token)
+        try {
+            @Suppress("DEPRECATION")
+            startActivityForResult(intent, REQ_AUTOFILL)
+        } catch (_: Exception) {
+            org.quell.browser.passwords.AutofillBridge.cancel(token)
+            pendingAutofillToken = null
+            Toast.makeText(this, "Не удалось открыть пароли", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun syncAutofillBar() {
+        if (!::autofillBar.isInitialized || isDestroyedFlag) return
+        val tab = activeTab
+        val origin = currentOrigin()
+        val storeVisible = ::installButton.isInitialized && installButton.visibility == View.VISIBLE
+        val show = tab != null && origin != null &&
+            (origin.startsWith("https://") || isLocalHttpUrl(origin)) &&
+            !storeVisible &&
+            !isFullScreen &&
+            bottomDock.visibility == View.VISIBLE &&
+            findBar?.visibility != View.VISIBLE &&
+            autofillFormOrigins[tab.id] == origin &&
+            dismissedAutofill[tab.id] != origin &&
+            vault.hasOrigin(origin)
+        val changed = show != (autofillBar.visibility == View.VISIBLE)
+        autofillBar.visibility = if (show) View.VISIBLE else View.GONE
+        if (show) {
+            val pal = ThemePalette.from(themeConfig)
+            autofillBar.background = GradientDrawable().apply {
+                cornerRadius = dp(23).toFloat()
+                setColor(pal.accent)
+                setStroke(dp(1), pal.dividerStrong)
+            }
+            (autofillBar.getChildAt(0) as? ImageView)?.setColorFilter(pal.accentOn)
+            (autofillBar.getChildAt(1) as? TextView)?.setTextColor(pal.accentOn)
+            (autofillBar.getChildAt(2) as? TextView)?.setTextColor(pal.accentOn)
+        }
+        if (changed) applyChromeInsets()
+    }
+
     private fun showPageMenu() {
         val menu = sheet("Страница")
         val webUrl = currentWebUrl()
+        val origin = org.quell.browser.passwords.Vault.exactOrigin(webUrl)
+        if (origin != null && vault.hasOrigin(origin)) {
+            if (origin.startsWith("https://") || isLocalHttpUrl(origin)) {
+                menu.row("Заполнить пароль", R.drawable.ic_key, showChevron = false) {
+                    launchAutofillForCurrentTab()
+                }
+            } else {
+                menu.row("Заполнить пароль (HTTP)", R.drawable.ic_key, showChevron = false) {
+                    val dlg = AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+                        .setTitle("Незащищённое соединение")
+                        .setMessage("Сайт $origin использует HTTP без шифрования. Всё равно заполнить пароль?")
+                        .setNegativeButton("Отмена", null)
+                        .setPositiveButton("Заполнить") { d, _ ->
+                            d.dismiss()
+                            if (currentOrigin() == origin) launchAutofillForCurrentTab()
+                        }
+                        .create()
+                    dlg.window?.decorView?.filterTouchesWhenObscured = true
+                    if (activeTab?.isPrivate == true) dlg.window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+                    dlg.show()
+                    activeDialogs.removeAll { !it.isShowing }
+                    activeDialogs.add(dlg)
+                }
+            }
+        } else if (origin != null && activeTab?.let { autofillFormOrigins[it.id] == origin } == true) {
+            menu.row("Пароли", R.drawable.ic_key) {
+                startActivity(Intent(this, org.quell.browser.passwords.PasswordActivity::class.java))
+            }
+        }
         if (activeTab?.isPrivate == false && webUrl != null) {
             val readingId = core.pageState(webUrl).readingId
             if (readingId != null) {
@@ -2518,6 +2711,8 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
         homeTabs.remove(tabId)
         storePages.remove(tabId)
         replacedStoreKeys.remove(tabId)
+        autofillFormOrigins.remove(tabId)
+        dismissedAutofill.remove(tabId)
         tabScrollY.remove(tabId)
         lastRecoveryMs.remove(tabId)
         geckoHost.removeDesktopMode(tabId)
@@ -2830,6 +3025,8 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
                             homeTabs.removeAll { it < 0L }
                             storePages.keys.removeAll { it < 0L }
                             replacedStoreKeys.keys.removeAll { it < 0L }
+                            autofillFormOrigins.keys.removeAll { it < 0L }
+                            dismissedAutofill.keys.removeAll { it < 0L }
                             lastRecoveryMs.keys.removeAll { it < 0L }
                             privateShieldWhitelist = emptySet()
                             val freshShield = core.getShieldState(null)
@@ -3083,12 +3280,15 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
                 url.startsWith("https://", ignoreCase = true)
             if (!isWeb) {
                 val isExtPage = url.startsWith("moz-extension://", ignoreCase = true)
+                autofillFormOrigins.remove(tabId)
                 if (isExtPage) {
                     tabUrls[tabId] = url
-                    tabTitles.remove(tabId)
-                    if (activeTab?.id == tabId) activeTab = activeTab?.copy(url = url, title = "")
+                } else {
+                    tabUrls.remove(tabId)
                 }
+                tabTitles.remove(tabId)
                 if (activeTab?.id == tabId) {
+                    activeTab = activeTab?.copy(url = url, title = "")
                     syncInstallButton()
                     if (tabId in homeTabs) return@runOnUiThread
                     val label = if (isExtPage) {
@@ -3107,6 +3307,9 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
                 return@runOnUiThread
             }
             val prevUrl = tabUrls[tabId]
+            if (org.quell.browser.passwords.Vault.exactOrigin(prevUrl) != org.quell.browser.passwords.Vault.exactOrigin(url)) {
+                autofillFormOrigins.remove(tabId)
+            }
             val titleForUrl = if (prevUrl == url) {
                 tabTitles[tabId].orEmpty()
             } else {
@@ -3949,6 +4152,32 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
                 replacedStoreKeys.remove(tab.id)
             }
             syncInstallButton(pushState = false)
+        }
+    }
+
+    override fun onAutofillFormState(origin: String, hasPasswordField: Boolean, isPrivate: Boolean) {
+        runOnUiThread {
+            if (isDestroyedFlag || !core.isOpen()) return@runOnUiThread
+            val tab = activeTab ?: return@runOnUiThread
+            if (isPrivate != tab.isPrivate || tab.id in homeTabs) return@runOnUiThread
+            if (currentOrigin() != origin) return@runOnUiThread
+            if (hasPasswordField) {
+                autofillFormOrigins[tab.id] = origin
+            } else if (autofillFormOrigins[tab.id] == origin) {
+                autofillFormOrigins.remove(tab.id)
+            }
+            syncAutofillBar()
+        }
+    }
+
+    override fun onAutofillResult(filled: Boolean, isPrivate: Boolean) {
+        runOnUiThread {
+            if (isDestroyedFlag || activeTab?.isPrivate != isPrivate) return@runOnUiThread
+            Toast.makeText(
+                this,
+                if (filled) "Пароль подставлен" else "Поле пароля не найдено на странице",
+                Toast.LENGTH_SHORT
+            ).show()
         }
     }
 

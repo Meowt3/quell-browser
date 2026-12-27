@@ -27,6 +27,8 @@ class PasswordActivity : Activity() {
     private var transfer: Uri? = null
     private var operation = 0
     private var expires = 0L
+    private var autofillToken: String? = null
+    private var autofillOrigin: String? = null
     @Volatile private var generation = 0
     private val transferStream = java.util.concurrent.atomic.AtomicReference<java.io.OutputStream?>()
     private val vault by lazy { Vault(applicationContext) }
@@ -38,6 +40,16 @@ class PasswordActivity : Activity() {
         window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
         window.setBackgroundDrawableResource(android.R.color.black)
         if (state != null) { finish(); return }
+        if (intent?.getStringExtra(EXTRA_MODE) == MODE_AUTOFILL) {
+            val token = intent.getStringExtra(EXTRA_TOKEN)
+            val expected = AutofillBridge.expect(token)
+            if (token == null || expected == null) {
+                finish()
+                return
+            }
+            autofillToken = token
+            autofillOrigin = expected.second
+        }
         authenticate()
     }
 
@@ -66,13 +78,24 @@ class PasswordActivity : Activity() {
         super.onPause()
     }
 
+    override fun onDestroy() {
+        autofillToken?.let { AutofillBridge.cancel(it) }
+        super.onDestroy()
+    }
+
     @Suppress("DEPRECATION")
     private fun authenticate() {
         val km = getSystemService(KeyguardManager::class.java)
         val prompt = if (km.isDeviceSecure) km.createConfirmDeviceCredentialIntent(
-            "Пароли Quell", if (operation == EXPORT) "Подтвердите экспорт незашифрованного CSV" else "Подтвердите доступ"
+            "Пароли Quell",
+            when {
+                autofillOrigin != null -> "Автозаполнение для ${autofillOrigin}"
+                operation == EXPORT -> "Подтвердите экспорт незашифрованного CSV"
+                else -> "Подтвердите доступ"
+            }
         ) else null
         if (prompt == null) {
+            autofillToken?.let { AutofillBridge.cancel(it) }
             message("Для доступа к паролям настройте блокировку экрана")
             finish()
         } else launch(prompt, AUTH)
@@ -92,7 +115,7 @@ class PasswordActivity : Activity() {
         super.onActivityResult(requestCode, resultCode, data)
         if (pending != requestCode || isFinishing) return
         pending = 0
-        if (resultCode != RESULT_OK) { finish(); return }
+        if (resultCode != RESULT_OK) { autofillToken?.let { AutofillBridge.cancel(it) }; finish(); return }
         if (requestCode != AUTH) {
             val uri = data?.data
             if (uri?.scheme != "content" || uri.authority.isNullOrEmpty() || uri.userInfo != null ||
@@ -114,10 +137,88 @@ class PasswordActivity : Activity() {
         operation = 0
         work("Не удалось открыть хранилище. Проверьте блокировку экрана.", { vault.read() }) {
             rows = it
+            val origin = autofillOrigin
+            val token = autofillToken
+            if (origin != null && token != null) {
+                pickForAutofill(token, origin, it)
+                return@work
+            }
             render()
             if (uri != null && op == IMPORT) importCsv(uri)
             if (uri != null && op == EXPORT) exportCsv(uri)
         }
+    }
+
+    private fun pickForAutofill(token: String, origin: String, all: List<Login>) {
+        val matches = all.filter { it.origin == origin }
+        if (matches.isEmpty()) {
+            AutofillBridge.cancel(token)
+            message("Для этого сайта нет сохранённых паролей")
+            finish()
+            return
+        }
+        if (matches.size == 1) {
+            finishAutofill(token, matches[0])
+            return
+        }
+        val root = column().apply { setBackgroundColor(0xFF141518.toInt()) }
+        applySystemInsets(root)
+        root.addView(TextView(this).apply {
+            text = "Выберите логин"
+            textSize = 22f
+            paint.isFakeBoldText = true
+            setTextColor(0xFFEEF0F4.toInt())
+            setPadding(0, dp(4), 0, dp(4))
+        })
+        root.addView(TextView(this).apply {
+            text = origin
+            textSize = 13.5f
+            setTextColor(0xFF9397A3.toInt())
+            setPadding(0, 0, 0, dp(14))
+        })
+        val list = ListView(this).apply {
+            divider = android.graphics.drawable.ColorDrawable(Color.TRANSPARENT)
+            dividerHeight = dp(8)
+            filterTouchesWhenObscured = true
+        }
+        list.adapter = object : ArrayAdapter<Login>(this, android.R.layout.simple_list_item_1, matches) {
+            override fun getView(position: Int, convert: View?, parent: ViewGroup): View {
+                val tv = (convert as? TextView) ?: TextView(this@PasswordActivity).apply {
+                    textSize = 15.5f
+                    setTextColor(0xFFEEF0F4.toInt())
+                    setPadding(dp(16), dp(14), dp(16), dp(14))
+                    minimumHeight = dp(48)
+                    background = android.graphics.drawable.GradientDrawable().apply {
+                        setColor(0xFF1E2026.toInt())
+                        cornerRadius = dp(16).toFloat()
+                        setStroke(dp(1), 0x1EFFFFFF)
+                    }
+                }
+                tv.text = getItem(position)!!.user.ifEmpty { "Без логина" }
+                return tv
+            }
+        }
+        list.setOnItemClickListener { _, _, i, _ ->
+            if (unlocked()) finishAutofill(token, matches[i])
+        }
+        root.addView(list, LinearLayout.LayoutParams(-1, 0, 1f).apply { bottomMargin = dp(10) })
+        root.addView(action("Отмена") {
+            AutofillBridge.cancel(token)
+            finish()
+        }.apply { minimumHeight = dp(48) })
+        setContentView(root)
+        root.requestApplyInsets()
+    }
+
+    private fun finishAutofill(token: String, chosen: Login) {
+        if (AutofillBridge.fulfill(token, chosen.user, chosen.password)) {
+            setResult(RESULT_OK, Intent().putExtra(EXTRA_TOKEN, token))
+        } else {
+            message("Время запроса истекло")
+        }
+        autofillToken = null
+        autofillOrigin = null
+        finish()
     }
 
     private fun unlocked() = !isFinishing && !isDestroyed && SystemClock.elapsedRealtime() < expires
@@ -136,9 +237,12 @@ class PasswordActivity : Activity() {
             handler.post {
                 if (ticket != generation || !unlocked()) return@post
                 result.fold(done) { err ->
-                    val msg = if (err is android.security.keystore.KeyPermanentlyInvalidatedException) {
-                        "Ключ шифрования устарел после смены блокировки экрана"
-                    } else error
+                    val msg = when (err) {
+                        is android.security.keystore.KeyPermanentlyInvalidatedException ->
+                            "Ключ шифрования устарел после смены блокировки экрана"
+                        is CsvFormatException -> err.message ?: error
+                        else -> error
+                    }
                     message(msg)
                     if (closeOnError) finish() else render()
                 }
@@ -325,11 +429,24 @@ class PasswordActivity : Activity() {
         return d
     }
 
+    private fun styleDialogField(et: EditText) = et.apply {
+        textSize = 15f
+        minimumHeight = dp(48)
+        setTextColor(0xFFEEF0F4.toInt())
+        setHintTextColor(0xFF9397A3.toInt())
+        setPadding(dp(14), dp(10), dp(14), dp(10))
+        background = android.graphics.drawable.GradientDrawable().apply {
+            setColor(0xFF1E2026.toInt())
+            cornerRadius = dp(14).toFloat()
+            setStroke(dp(1), 0x24FFFFFF)
+        }
+    }
+
     private fun edit(old: Login?) {
-        val body = column()
-        val site = field("https://example.org", old?.origin ?: "https://")
-        val user = field("Логин", old?.user.orEmpty())
-        val pass = object : EditText(this) {
+        val body = column().apply { setBackgroundColor(0xFF141518.toInt()) }
+        val site = styleDialogField(field("https://example.org", old?.origin ?: "https://"))
+        val user = styleDialogField(field("Логин", old?.user.orEmpty()))
+        val pass = styleDialogField(object : EditText(this) {
             override fun onTextContextMenuItem(id: Int): Boolean =
                 if (id == android.R.id.copy || id == android.R.id.cut) false else super.onTextContextMenuItem(id)
         }.apply {
@@ -347,18 +464,33 @@ class PasswordActivity : Activity() {
                 override fun onActionItemClicked(mode: android.view.ActionMode?, item: android.view.MenuItem?) = false
                 override fun onDestroyActionMode(mode: android.view.ActionMode?) = Unit
             }
-        }
-        body.addView(site)
-        body.addView(user)
-        body.addView(pass)
+        })
+        body.addView(site, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(8) })
+        body.addView(user, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(8) })
+        body.addView(pass, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(8) })
         body.addView(CheckBox(this).apply {
             text = "Показать пароль"
+            setTextColor(0xFFEEF0F4.toInt())
+            buttonTintList = android.content.res.ColorStateList.valueOf(Color.WHITE)
             setOnCheckedChangeListener { _, checked ->
                 val sel = pass.selectionStart.coerceAtLeast(0)
                 pass.transformationMethod = if (checked) null else android.text.method.PasswordTransformationMethod.getInstance()
                 pass.setSelection(minOf(sel, pass.text?.length ?: 0))
             }
         })
+        if (old != null && old.user.isNotEmpty()) {
+            body.addView(action("Скопировать логин") {
+                val cm = getSystemService(android.content.ClipboardManager::class.java)
+                val clip = android.content.ClipData.newPlainText("Логин", old.user)
+                if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {
+                    clip.description.extras = android.os.PersistableBundle().apply {
+                        putBoolean(android.content.ClipDescription.EXTRA_IS_SENSITIVE, true)
+                    }
+                }
+                cm?.setPrimaryClip(clip)
+                message("Логин скопирован")
+            }.apply { minimumHeight = dp(44) }, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(10) })
+        }
         val builder = AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
             .setTitle(if (old == null) "Новый пароль" else "Изменить пароль")
             .setView(ScrollView(this).apply { addView(body) })
@@ -398,11 +530,20 @@ class PasswordActivity : Activity() {
     }
 
     private fun importCsv(uri: Uri) {
-        work("Нужен CSV в UTF-8 с url, username, password. До 4 МБ и 5000 записей.", {
+        work("Не удалось импортировать CSV (проверьте кодировку UTF-8/UTF-16 и формат).", {
             val bytes = requireNotNull(contentResolver.openInputStream(uri)).use { Vault.bounded(it) }
-            try { Csv.decode(bytes) } finally { bytes.fill(0) }
-        }, executor = safIo, closeOnError = false) { incoming ->
+            try { Csv.decodeImport(bytes) } finally { bytes.fill(0) }
+        }, executor = safIo, closeOnError = false) { res ->
             render()
+            val incoming = res.logins
+            val skipParts = ArrayList<String>()
+            if (res.skippedNonHttp > 0) skipParts.add("не HTTP(S): ${res.skippedNonHttp}")
+            if (res.skippedEmptyPass > 0) skipParts.add("без пароля: ${res.skippedEmptyPass}")
+            if (res.skippedInvalid > 0) skipParts.add("некорректных строк: ${res.skippedInvalid}")
+            val skipNote = if (skipParts.isNotEmpty()) " Пропущено (${skipParts.joinToString(", ")})." else ""
+            if (incoming.isEmpty()) {
+                return@work message("Подходящих HTTP(S)-паролей не найдено.$skipNote")
+            }
             val uniqueIncoming = incoming.distinctBy { it.origin to it.user }
             val merged = runCatching { Csv.merge(rows, uniqueIncoming) }.getOrNull()
                 ?: return@work message("В хранилище помещается до 5000 записей")
@@ -411,7 +552,7 @@ class PasswordActivity : Activity() {
             val fileDups = incoming.size - uniqueIncoming.size
             val dupNote = if (fileDups > 0) " Дубликатов внутри файла — $fileDups." else ""
             secure(AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert).setTitle("Импорт паролей")
-                .setMessage("Новых записей — $added. Совпадений с хранилищем — $existingMatches.$dupNote Существующие пароли сохранятся.")
+                .setMessage("Новых записей — $added. Совпадений с хранилищем — $existingMatches.$dupNote$skipNote Существующие пароли сохранятся.")
                 .setNegativeButton("Отмена", null).setPositiveButton("Добавить") { _, _ -> if (added > 0) save(merged) })
         }
     }
@@ -454,6 +595,9 @@ class PasswordActivity : Activity() {
     }
 
     companion object {
+        const val EXTRA_MODE = "mode"
+        const val EXTRA_TOKEN = "token"
+        const val MODE_AUTOFILL = "autofill"
         private const val AUTH = 51
         private const val IMPORT = 52
         private const val EXPORT = 53
