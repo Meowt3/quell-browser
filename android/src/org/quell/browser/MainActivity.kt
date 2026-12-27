@@ -1782,7 +1782,6 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
             visibility = View.GONE
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(14), 0, 0, 0)
             filterTouchesWhenObscured = true
             elevation = dp(8).toFloat()
             val icon = ImageView(this@MainActivity).apply {
@@ -2220,6 +2219,7 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
             }
             // Keep a 48dp touch target around the 40dp surface.
             autofillBar.background = android.graphics.drawable.InsetDrawable(surface, 0, dp(4), 0, dp(4))
+            autofillBar.setPaddingRelative(dp(12), 0, 0, 0)
             (autofillBar.getChildAt(0) as? ImageView)?.setColorFilter(pal.textPrimary)
             (autofillBar.getChildAt(1) as? TextView)?.apply {
                 setTextColor(pal.textPrimary)
@@ -2227,7 +2227,17 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
             }
             (autofillBar.getChildAt(2) as? TextView)?.setTextColor(pal.textMuted)
         }
-        if (changed) applyChromeInsets()
+        if (changed) {
+            autofillBar.animate().cancel()
+            if (show) {
+                autofillBar.alpha = 0f
+                autofillBar.translationY = dp(6).toFloat()
+                autofillBar.animate().alpha(1f).translationY(0f)
+                    .setInterpolator(android.view.animation.DecelerateInterpolator())
+                    .setDuration(160L).start()
+            }
+            applyChromeInsets()
+        }
     }
 
     private fun showPageMenu() {

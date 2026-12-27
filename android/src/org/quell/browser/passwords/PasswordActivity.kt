@@ -13,12 +13,13 @@ import android.os.SystemClock
 import android.text.InputType
 import android.view.Gravity
 import android.view.View
-import org.quell.browser.core.ThemeConfig
-import org.quell.browser.ui.ThemePalette
 import android.view.ViewGroup
 import android.view.WindowManager
+import android.view.animation.DecelerateInterpolator
 import android.view.inputmethod.EditorInfo
 import android.widget.*
+import org.quell.browser.core.ThemeConfig
+import org.quell.browser.ui.ThemePalette
 import java.util.concurrent.Executors
 
 /** Separate, non-exported screen. No secrets in intents, saved state or the clipboard. */
@@ -44,8 +45,6 @@ open class PasswordActivity : Activity() {
         if (this !is AutofillActivity) window.setBackgroundDrawableResource(android.R.color.black)
         if (state != null) { finish(); return }
         if (this is AutofillActivity) {
-            window.addFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND)
-            window.setDimAmount(0.48f)
             val token = intent.getStringExtra(EXTRA_TOKEN)
             val expected = AutofillBridge.expect(token)
             if (token == null || expected == null) {
@@ -172,8 +171,19 @@ open class PasswordActivity : Activity() {
             filterTouchesWhenObscured = true
         }
         applySystemInsets(backdrop)
+        val dim = View(this).apply {
+            setBackgroundColor(0x7A000000)
+            alpha = 0f
+        }
+        // Keep the browser visible until the authenticated chooser is ready.
+        // Draw the dim layer behind the padded content area as well.
+        val container = FrameLayout(this)
+        container.addView(dim, FrameLayout.LayoutParams(-1, -1))
+        container.addView(backdrop, FrameLayout.LayoutParams(-1, -1))
         val root = column().apply {
             isClickable = true
+            alpha = 0f
+            translationY = dp(24).toFloat()
             setPadding(padding, dp(10), padding, padding)
             background = android.graphics.drawable.GradientDrawable().apply {
                 setColor(pal.sheetBase)
@@ -237,15 +247,11 @@ open class PasswordActivity : Activity() {
         val height = minOf(dp(60) * minOf(matches.size, 5), resources.displayMetrics.heightPixels / 2)
         root.addView(list, LinearLayout.LayoutParams(-1, height, 1f))
         backdrop.addView(root, FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM))
-        setContentView(backdrop)
+        setContentView(container)
         backdrop.requestApplyInsets()
-        root.addOnLayoutChangeListener(object : View.OnLayoutChangeListener {
-            override fun onLayoutChange(v: View, l: Int, t: Int, r: Int, b: Int, ol: Int, ot: Int, or: Int, ob: Int) {
-                v.removeOnLayoutChangeListener(this)
-                v.translationY = (backdrop.height - t).toFloat()
-                v.animate().translationY(0f).setDuration(210L).start()
-            }
-        })
+        val easing = DecelerateInterpolator()
+        dim.animate().alpha(1f).setInterpolator(easing).setDuration(220L).start()
+        root.animate().alpha(1f).translationY(0f).setInterpolator(easing).setDuration(220L).start()
     }
 
     private fun finishAutofill(token: String, chosen: Login) {
@@ -269,7 +275,7 @@ open class PasswordActivity : Activity() {
         done: (T) -> Unit
     ) {
         val ticket = generation
-        setContentView(ProgressBar(this))
+        if (this !is AutofillActivity) setContentView(ProgressBar(this))
         executor.execute {
             val result = runCatching { run() }
             handler.post {
