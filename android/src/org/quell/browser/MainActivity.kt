@@ -313,7 +313,7 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
             override fun currentHost(): String? = currentUrl()?.let { extractCleanHost(it) }
             override fun currentUrl(): String? = activeTab?.takeUnless { it.id in homeTabs }?.url?.takeIf { it.isNotBlank() }
             override fun activeSessionCount(): Int = geckoHost.activeSessionCount()
-            override fun totalTabCount(): Int = core.listTabs(true).size
+            override fun totalTabCount(): Int = siteTabCount()
             override fun currentPreset(): String = currentPreset
             override fun currentTheme(): ThemeConfig = themeConfig
             override fun currentPrivacy(): PrivacyConfig = privacyConfig
@@ -388,8 +388,12 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
         wireControls()
         registerBackNavigation()
         applyThemeVisuals()
-        renderActiveTab(boot.activeTab, boot.tabCount)
-        handleIntentNavigation(intent, isLaunch = true, boot = boot)
+        renderActiveTab(boot.activeTab, siteTabCount())
+        // A recreated task already has the destination in its saved tab.
+        val launchIntent = intent?.takeIf {
+            savedInstanceState == null && (it.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) == 0
+        }
+        handleIntentNavigation(launchIntent, isLaunch = true, boot = boot)
         preloadCachedFilterListsAsync()
     }
 
@@ -1273,12 +1277,15 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
                 @Suppress("DEPRECATION")
                 statusBarInsetPx = insets.systemWindowInsetTop
                 @Suppress("DEPRECATION")
-                navBarInsetPx = insets.systemWindowInsetBottom
+                val bottom = insets.systemWindowInsetBottom
+                @Suppress("DEPRECATION")
+                val stable = insets.stableInsetBottom
+                imeInsetPx = if (bottom > stable + dp(48)) bottom else 0
+                navBarInsetPx = if (imeInsetPx > 0) stable else bottom
                 @Suppress("DEPRECATION")
                 leftInsetPx = insets.systemWindowInsetLeft
                 @Suppress("DEPRECATION")
                 rightInsetPx = insets.systemWindowInsetRight
-                imeInsetPx = 0
             }
             applyChromeInsets()
             if (keyboardWasVisible != (imeInsetPx > 0)) syncInstallButton()
@@ -1296,15 +1303,18 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
         val dockLp = bottomDock.layoutParams as FrameLayout.LayoutParams
         val geckoLp = geckoContainer.layoutParams as FrameLayout.LayoutParams
 
+        // The dock has a fixed layout height. Use its top edge instead of a
+        // second rounded dp estimate, which exposed wallpaper above the dock.
+        dockLp.bottomMargin = navBarInsetPx + pad12
+        dockLp.leftMargin = leftInsetPx + pad12
+        dockLp.rightMargin = rightInsetPx + pad12
+        val dockTopInset = dockLp.bottomMargin + dockLp.height
         val findOpen = findBar?.visibility == View.VISIBLE
         if (isBottomBar) {
             topLp.gravity = Gravity.BOTTOM
-            topLp.bottomMargin = navBarInsetPx + dp(70)
+            topLp.bottomMargin = dockTopInset + dp(4)
             topLp.topMargin = 0
             topBar.setPadding(leftInsetPx + pad12, pad8, rightInsetPx + pad12, pad8)
-            dockLp.bottomMargin = navBarInsetPx + dp(12)
-            dockLp.leftMargin = leftInsetPx + pad12
-            dockLp.rightMargin = rightInsetPx + pad12
             progLp.gravity = Gravity.TOP
             progLp.topMargin = if (findOpen) statusBarInsetPx + dp(60) else statusBarInsetPx
             progLp.leftMargin = leftInsetPx
@@ -1314,7 +1324,6 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
                 findOpen -> statusBarInsetPx + dp(62)
                 else -> statusBarInsetPx
             }
-            geckoLp.bottomMargin = if (isFullScreen) 0 else navBarInsetPx + dp(132)
             geckoLp.leftMargin = if (isFullScreen) 0 else leftInsetPx
             geckoLp.rightMargin = if (isFullScreen) 0 else rightInsetPx
         } else {
@@ -1322,19 +1331,23 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
             topLp.topMargin = 0
             topLp.bottomMargin = 0
             topBar.setPadding(leftInsetPx + pad12, statusBarInsetPx + pad8, rightInsetPx + pad12, pad8)
-            dockLp.bottomMargin = navBarInsetPx + dp(12)
-            dockLp.leftMargin = leftInsetPx + pad12
-            dockLp.rightMargin = rightInsetPx + pad12
             progLp.gravity = Gravity.TOP
             progLp.topMargin = statusBarInsetPx + dp(60)
             progLp.leftMargin = leftInsetPx
             progLp.rightMargin = rightInsetPx
             geckoLp.topMargin = if (isFullScreen) 0 else statusBarInsetPx
-            geckoLp.bottomMargin = if (isFullScreen) 0 else navBarInsetPx + dp(74)
             geckoLp.leftMargin = if (isFullScreen) 0 else leftInsetPx
             geckoLp.rightMargin = if (isFullScreen) 0 else rightInsetPx
         }
-        if (::installButton.isInitialized && installButton.visibility == View.VISIBLE) {
+        // Gecko receives the keyboard height to compute its layout viewport.
+        // Its physical surface must also end at the visible edge of the IME.
+        val chromeInset = when {
+            isFullScreen -> 0
+            isBottomBar -> topLp.bottomMargin + dp(46) + 2 * pad8
+            else -> dockTopInset
+        }
+        geckoLp.bottomMargin = maxOf(chromeInset, imeInsetPx)
+        if (imeInsetPx == 0 && ::installButton.isInitialized && installButton.visibility == View.VISIBLE) {
             val lp = installButton.layoutParams as FrameLayout.LayoutParams
             lp.bottomMargin = maxOf(geckoLp.bottomMargin, if (themeConfig.barPosition == "bottom") navBarInsetPx + topBar.height else 0) + dp(4)
             lp.leftMargin = leftInsetPx + pad12
@@ -1605,7 +1618,7 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
         val tab = activeTab ?: return
         closeFindBar()
         homeTabs.add(tab.id)
-        renderActiveTab(tab, core.listTabs(true).size)
+        renderActiveTab(tab, siteTabCount())
     }
 
     private fun leaveHome(): Boolean {
@@ -1613,7 +1626,7 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
         if (!homeTabs.remove(tab.id)) return false
         ensureGeckoViewAttached()
         geckoHost.applyEffects(listOf(EngineEffect.ActivateOrRestore(tab.id))) { tab }
-        renderActiveTab(tab, core.listTabs(true).size)
+        renderActiveTab(tab, siteTabCount())
         return true
     }
 
@@ -2024,7 +2037,7 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
         geckoHost.applyEffects((createEffects + res.effects).distinct(), skipActivateTabId = newTab.id) { id -> findTabById(id) }
         ensureGeckoViewAttached()
         geckoHost.loadUrl(newTab.id, newTab.isPrivate, res.url)
-        renderActiveTab(activeTab!!, core.listTabs(true).size)
+        renderActiveTab(activeTab!!, siteTabCount())
     }
 
     private fun copyCurrentUrl() {
@@ -2084,7 +2097,7 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
         val about = sheet("О Quell")
         about.backButton(onBack)
         about.caption("Quell v0.1 · Браузер для Android на движке GeckoView + Rust")
-        about.caption("Открыто вкладок — " + core.listTabs(true).size +
+        about.caption("Открыто вкладок — " + siteTabCount() +
             "\nАктивных сессий — " + geckoHost.activeSessionCount() +
             "\nЗаблокировано запросов — " + shieldTotalBlocked)
         about.show()
@@ -2711,7 +2724,7 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
         ensureGeckoViewAttached()
         geckoHost.applyEffects(result.effects, skipActivateTabId = tab.id) { id -> findTabById(id) }
         geckoHost.loadUrl(tab.id, tab.isPrivate, targetUrl)
-        val totalTabs = core.listTabs(true).size
+        val totalTabs = siteTabCount()
         renderActiveTab(updatedTab, totalTabs)
         android.util.Log.i("QuellDiag", "nav tabs=$totalTabs liveSessions=${geckoHost.activeSessionCount()} shieldBlocked=$shieldTotalBlocked private=${tab.isPrivate}")
     }
@@ -2742,14 +2755,31 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
         }
     }
 
+    private fun siteTabCount(): Int = core.listTabs(includePrivate = true, sitesOnly = true).size
+
     private fun createAndSwitchNewTab(isPrivate: Boolean = false) {
         closeFindBar()
         resetFullScreenIfNeeded()
+        // A temporary search can return to Home without allocating another session.
+        val current = activeTab
+        if (current != null && current.isPrivate == isPrivate &&
+            core.listTabs(isPrivate, sitesOnly = true).none { it.id == current.id } &&
+            (current.url.isNullOrBlank() || current.url.startsWith("http", ignoreCase = true))) {
+            if (!current.url.isNullOrBlank()) showHome()
+            return
+        }
+        val blank = core.listTabs(isPrivate).firstOrNull {
+            it.isPrivate == isPrivate && it.url.isNullOrBlank() && it.sessionState.isNullOrEmpty()
+        }
+        if (blank != null) {
+            if (blank.id != activeTab?.id) selectTabById(blank.id)
+            return
+        }
         val (newTab, effects) = core.createTab(isPrivate)
         rememberOpener(newTab)
         activeTab = newTab
         geckoHost.applyEffects(effects) { id -> findTabById(id) }
-        renderActiveTab(newTab, core.listTabs(true).size)
+        renderActiveTab(newTab, siteTabCount())
     }
 
     private fun selectTabById(tabId: Long) {
@@ -2765,7 +2795,7 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
             }
             val filteredEffects = if (isHome) effects.filterNot { it is EngineEffect.ActivateOrRestore && it.tabId == selected.id } else effects
             geckoHost.applyEffects(filteredEffects) { id -> findTabById(id) }
-            renderActiveTab(selected, core.listTabs(true).size)
+            renderActiveTab(selected, siteTabCount())
         }
     }
 
@@ -2805,12 +2835,12 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
                 }
                 val filteredEffects = if (isHome) effects.filterNot { it is EngineEffect.ActivateOrRestore && it.tabId == nextActive.id } else effects
                 geckoHost.applyEffects(filteredEffects) { id -> findTabById(id) }
-                renderActiveTab(nextActive, core.listTabs(true).size)
+                renderActiveTab(nextActive, siteTabCount())
             }
         } else {
             // Only evict the closed background tab; keep the foreground tab and FLAG_SECURE intact!
             geckoHost.applyEffects(effects.filter { it is EngineEffect.EvictAndClose }) { id -> findTabById(id) }
-            tabCountBadge.text = core.listTabs(true).size.coerceAtLeast(1).toString()
+            tabCountBadge.text = siteTabCount().toString()
             activeTab?.let { updateNavButtons(geckoHost.canGoBack(it.id), geckoHost.canGoForward(it.id)) }
         }
         if (tabsOverlay?.visibility == View.VISIBLE) refreshTabsOverlayList()
@@ -2853,7 +2883,7 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
             }
         }
 
-        tabCountBadge.text = tabCount.coerceAtLeast(1).toString()
+        tabCountBadge.text = tabCount.toString()
         updateNavButtons(geckoHost.canGoBack(tab.id), geckoHost.canGoForward(tab.id))
     }
 
@@ -2942,7 +2972,7 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
                             activeTab = restored
                             ensureGeckoViewAttached()
                             geckoHost.applyEffects(effects) { id -> findTabById(id) }
-                            renderActiveTab(restored, core.listTabs(true).size)
+                            renderActiveTab(restored, siteTabCount())
                         }
                         refreshTabsOverlayList()
                     }
@@ -3067,14 +3097,22 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
         syncWindowSecurityFlag()
         when (tabsCategory) {
             TabsCategory.NORMAL -> {
-                val tabs = core.listTabs(false)
-                renderTabsCollection(pal, list, tabs)
+                val tabs = core.listTabs(sitesOnly = true)
+                if (tabs.isEmpty()) {
+                    list.addView(TextView(this).apply {
+                        text = "Нет открытых сайтов"
+                        setTextColor(pal.textMuted)
+                        textSize = 14f
+                        gravity = Gravity.CENTER
+                        setPadding(dp(20), dp(36), dp(20), dp(36))
+                    })
+                } else renderTabsCollection(pal, list, tabs)
             }
             TabsCategory.PRIVATE -> {
-                val privTabs = core.listTabs(true).filter { it.isPrivate }
-                if (privTabs.isNotEmpty()) {
+                val privTabs = core.listTabs(includePrivate = true, sitesOnly = true).filter { it.isPrivate }
+                if (privTabs.isNotEmpty() || core.listTabs(true).any { it.isPrivate }) {
                     val wipeBtn = TextView(this).apply {
-                        text = "Закрыть все приватные (${privTabs.size})"
+                        text = "Закрыть все приватные"
                         gravity = Gravity.CENTER
                         setTextColor(pal.textPrimary)
                         setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
@@ -3116,7 +3154,7 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
                                 if (!next.url.isNullOrEmpty() || !next.sessionState.isNullOrEmpty()) {
                                     ensureGeckoViewAttached()
                                 }
-                                renderActiveTab(next, core.listTabs(true).size)
+                                renderActiveTab(next, siteTabCount())
                             }
                             refreshTabsOverlayList()
                         }
@@ -3125,7 +3163,7 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
                 }
                 if (privTabs.isEmpty()) {
                     list.addView(TextView(this).apply {
-                        text = "Нет открытых приватных вкладок.\nОни живут только в ОЗУ и не сохраняются на диск."
+                        text = "Нет открытых сайтов в приватном режиме"
                         setTextColor(pal.textMuted)
                         setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
                         gravity = Gravity.CENTER
@@ -3165,7 +3203,7 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
                                     activeTab = restored
                                     ensureGeckoViewAttached()
                                     geckoHost.applyEffects(effects) { id -> findTabById(id) }
-                                    renderActiveTab(restored, core.listTabs(true).size)
+                                    renderActiveTab(restored, siteTabCount())
                                 }
                                 closeTabsOverlay()
                             }
@@ -3231,7 +3269,6 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
 
     private fun buildTabCard(pal: ThemePalette, tab: TabRecord, isGrid: Boolean): LinearLayout {
         val isActive = tab.id == activeTab?.id
-        val start = tab.id in homeTabs || tab.url.isNullOrBlank()
         val isLive = geckoHost.hasLiveSession(tab.id)
         val isAudio = tabAudioPlaying[tab.id] == true
         val statusLabel = when {
@@ -3240,8 +3277,6 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
             else -> "выгружена"
         }
         val titleText = when {
-            start && tab.isPrivate -> "Приватная вкладка"
-            start -> "Стартовая"
             tab.title.isNotBlank() -> tab.title
             !tab.url.isNullOrBlank() -> displayHost(tab.url)
             tab.isPrivate -> "Приватная вкладка"
@@ -3268,11 +3303,12 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
             ).apply { bottomMargin = dp(8) }
             setOnClickListener {
                 closeTabsOverlay()
+                homeTabs.remove(tab.id)
                 selectTabById(tab.id)
             }
 
-            val tile = if (tab.isPrivate || start) ImageView(context).apply {
-                setImageResource(if (tab.isPrivate) R.drawable.ic_private else R.drawable.ic_quell_mark)
+            val tile = if (tab.isPrivate) ImageView(context).apply {
+                setImageResource(R.drawable.ic_private)
                 setColorFilter(pal.textMuted)
                 scaleType = ImageView.ScaleType.FIT_CENTER
                 val inset = dp(if (isGrid) 24 else 10)
@@ -3312,7 +3348,6 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
             })
             textCol.addView(TextView(context).apply {
                 text = when {
-                    start -> "Quell"
                     tab.isPrivate -> "Приватная вкладка"
                     else -> displayHost(tab.url.orEmpty()) + " · " + statusLabel
                 }
@@ -3394,6 +3429,10 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
             }
             tabUrls[tabId] = url
             core.recordNavigation(tabId, url, titleForUrl)
+            if (prevUrl != url) {
+                tabCountBadge.text = siteTabCount().toString()
+                if (tabsOverlay?.visibility == View.VISIBLE) refreshTabsOverlayList()
+            }
             if (activeTab?.id == tabId) {
                 activeTab = activeTab?.copy(url = url, title = titleForUrl)
                 syncInstallButton()
@@ -3471,7 +3510,7 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
             closeSearchOverlay()
             resetFullScreenIfNeeded()
             ensureGeckoViewAttached()
-            renderActiveTab(createdTab, core.listTabs(true).size)
+            renderActiveTab(createdTab, siteTabCount())
         }
         return newTab.id
     }
@@ -4155,7 +4194,7 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
             ensureGeckoViewAttached()
             geckoHost.applyEffects(effects, skipActivateTabId = created.id) { id -> findTabById(id) }
             geckoHost.loadUrl(created.id, created.isPrivate, url)
-            renderActiveTab(created, core.listTabs(true).size)
+            renderActiveTab(created, siteTabCount())
         }
     }
 

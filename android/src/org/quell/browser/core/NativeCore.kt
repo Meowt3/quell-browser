@@ -302,8 +302,9 @@ class BrowserCore(dbPath: String) {
         return tab to parseEffects(data.optJSONArray("effects"))
     }
 
-    fun listTabs(includePrivate: Boolean = false): List<TabRecord> {
-        val data = dispatch(JSONObject().put("cmd", "list_tabs").put("include_private", includePrivate))
+    fun listTabs(includePrivate: Boolean = false, sitesOnly: Boolean = false): List<TabRecord> {
+        val data = dispatch(JSONObject().put("cmd", "list_tabs").put("include_private", includePrivate)
+            .put("sites_only", sitesOnly))
         val arr = data.optJSONArray("items") ?: return emptyList()
         val out = ArrayList<TabRecord>(arr.length())
         for (i in 0 until arr.length()) {

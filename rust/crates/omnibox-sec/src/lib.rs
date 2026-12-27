@@ -133,6 +133,31 @@ pub fn strip_tracking_params(raw_url: &str) -> String {
     parsed.into()
 }
 
+/// Keep search history navigable in Gecko, but omit transient pages from site cards.
+pub fn is_site_page(raw: &str) -> bool {
+    let Ok(url) = Url::parse(raw) else { return false };
+    if !matches!(url.scheme(), "http" | "https") {
+        return false;
+    }
+    let Some(host) = url.host_str() else { return false };
+    let host = host.trim_end_matches('.');
+    let host = host.strip_prefix("www.").unwrap_or(host);
+    let path = url.path().trim_end_matches('/');
+    let has_query = |key: &str| url.query_pairs().any(|(k, v)| k == key && !v.is_empty());
+    let search = match (host, path) {
+        // AI Mode can open the same search route before the first query.
+        ("google.com" | "google.ru" | "google.co.uk" | "google.de" | "google.com.tr",
+            "" | "/webhp" | "/search") => true,
+        ("duckduckgo.com" | "html.duckduckgo.com", "" | "/html" | "/lite")
+        | ("qwant.com", "")
+        | ("bing.com" | "search.brave.com" | "ecosia.org" | "kagi.com" | "mojeek.com", "/search") => has_query("q"),
+        ("yandex.ru" | "yandex.com" | "ya.ru", "/search") => has_query("text"),
+        ("startpage.com", "/sp/search" | "/do/search" | "/search") => true,
+        _ => false,
+    };
+    !search
+}
+
 pub fn resolve_input(raw: &str, search_template: Option<&str>) -> ResolvedNavigation {
     let input = raw.trim();
     if input.is_empty() {

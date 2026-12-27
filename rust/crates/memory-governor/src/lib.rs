@@ -173,6 +173,7 @@ pub fn generate_geckoview_config_yaml(preset: RamPreset, active_extensions: usiz
          \x20\x20javascript.options.mem.gc_min_empty_chunk_count: {js_min_empty_chunks}\n\
          \x20\x20dom.script_loader.bytecode_cache.enabled: true\n\
          \x20\x20dom.script_loader.bytecode_cache.strategy: -1\n\
+         \x20\x20dom.interactive_widget_default_resizes_visual: false\n\
          \x20\x20network.prefetch-next: false\n\
          \x20\x20network.dns.disablePrefetch: true\n\
          \x20\x20network.http.speculative-parallel-limit: 0\n\
@@ -284,6 +285,7 @@ mod tests {
         assert!(yaml0.contains("javascript.options.mem.nursery.max_kb: 4096"));
         assert!(yaml0.contains("javascript.options.mem.gc_min_empty_chunk_count: 0"));
         assert!(yaml0.contains("browser.safebrowsing.features.harmfuladdon.update: true"));
+        assert!(yaml0.contains("dom.interactive_widget_default_resizes_visual: false"));
         assert!(yaml0.contains("network.dns.disablePrefetch: true"));
         assert!(yaml0.contains("network.http.speculative-parallel-limit: 0"));
         assert!(yaml0.contains("dom.script_loader.bytecode_cache.strategy: -1"));

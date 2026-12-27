@@ -310,6 +310,16 @@ impl Storage {
         Ok(out)
     }
 
+    /// Avoid reading large serialized Gecko session states just to draw the switcher.
+    pub fn tab_summaries(&self) -> Result<Vec<TabRecord>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, url, title, is_private, is_active, NULL, scroll_y, last_active_ms
+             FROM tabs WHERE is_private = 0 AND url IS NOT NULL ORDER BY id ASC",
+        )?;
+        let rows = stmt.query_map([], Self::row_to_tab)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     pub fn set_active_tab(&self, id: i64) -> Result<()> {
         let ts = now_ms();
         let tx = self.conn.unchecked_transaction()?;

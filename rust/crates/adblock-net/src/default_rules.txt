@@ -324,3 +324,34 @@ habr.com##.pack-sponsor
 lenta.ru##.js-banner
 lenta.ru##.b-banner
 lenta.ru##.banner-box
+
+! Mobile search ads and publisher-hosted ad slots. Preserve organic results.
+||startpage.com/sp/afs/
+||startpage.com/afs/
+||startpage.com/sp/adsense/search/async-ads.js
+startpage.com##.a-bg-result
+startpage.com##.pa-amp
+startpage.com##.pa-bg
+startpage.com##[data-identifier="exoclick-native-impression"]
+startpage.com###main > div[data-bvs][data-identifier]
+startpage.com##.result:has(a[href^="https://ww44.affinity.net/"])
+startpage.com##iframe[src*="/afs/ads"]
+! Paid placements and ad skins. Avoid generic video, srcset and blob selectors.
+||trafficjunky.com^$third-party
+||ads.trafficjunky.net^
+pornhub.com,pornhub.org,pornhub.net##.sideAds
+pornhub.com,pornhub.org,pornhub.net###customSkin
+pornhub.com,pornhub.org,pornhub.net###customSkinCTA
+pornhub.com,pornhub.org,pornhub.net##a[data-event="header_paid_tabs"]
+pornhub.com,pornhub.org,pornhub.net##a[href*="/smartpop/"]
+pornhub.com,pornhub.org,pornhub.net##.hd:has(ins.adsbytrafficjunky)
+pornhub.com,pornhub.org,pornhub.net##.sectionWrapper > .videos[id] > li[class^="sniper"]:not(.videoblock,.videobox,[id^="playlist_"])
+##ins.adsbytrafficjunky
+##iframe[src*="ads.trafficjunky.net/"]
+##a[href^="https://ads.trafficjunky.net/"]
+##[data-ad-unit-id]
+##[data-ad-client^="ca-pub-"]
+
+! An offscreen analytics pixel below the footer extends the page by 1 CSS px.
+||yummyanime.tv/_p.gif?
+yummyanime.tv##body > img[width="1"][height="1"][src^="/_p.gif"]

@@ -744,6 +744,30 @@ mod tests {
     }
 
     #[test]
+    fn mobile_ads_are_scoped_to_the_publisher() {
+        let engine = AdblockEngine::new_default();
+        let empty = HashSet::new();
+        let export = engine.export_for_extension(true, &empty);
+        for (domain, selector) in [
+            ("yummyanime.tv", "/_p.gif"),
+            ("startpage.com", ".pa-amp"),
+            ("startpage.com", "exoclick-native-impression"),
+            ("pornhub.com", ".hd:has(ins.adsbytrafficjunky)"),
+            ("pornhub.com", "#customSkinCTA"),
+        ] {
+            assert!(export.domain_cosmetic[domain].contains(selector));
+            assert!(!export.cosmetic_css.contains(selector));
+        }
+        let site = "https://www.startpage.com/sp/search";
+        let ad = "https://www.startpage.com/sp/afs/ads?adsafe=high";
+        assert!(engine.check(ad, Some(site), &empty).blocked);
+        assert!(export.host_path_rules.iter().any(|r| r == "startpage.com/sp/afs/"));
+        assert!(!engine.check(site, Some(site), &empty).blocked);
+        assert!(!engine.check("https://other.test/sp/afs/ads", Some(site), &empty).blocked);
+        assert!(!engine.check(ad, Some(site), &HashSet::from(["startpage.com".into()])).blocked);
+    }
+
+    #[test]
     fn exports_domain_scoped_cosmetic_css_cleanly() {
         let engine = AdblockEngine::from_filter_lists(&[
             "habr.com##.header-banner-wrapper\nhabr.com##.my-feed-filter__banner",

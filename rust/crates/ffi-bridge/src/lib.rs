@@ -94,6 +94,8 @@ pub enum Command {
     },
     ListTabs {
         include_private: bool,
+        #[serde(default)]
+        sites_only: bool,
     },
     SaveTabState {
         tab_id: i64,
@@ -702,7 +704,7 @@ impl QuellCore {
                     }
                 } else {
                     if let Some(existing) = self.storage.get_tab(tab_id)? {
-                        if existing.url.as_ref().is_some_and(|u| !u.is_empty()) {
+                        if existing.url.as_deref().is_some_and(omnibox_sec::is_site_page) {
                             self.closed_tabs.insert(0, existing);
                             self.closed_tabs.truncate(15);
                         }
@@ -734,8 +736,8 @@ impl QuellCore {
                     effects,
                 })
             }
-            Command::ListTabs { include_private } => Ok(ResponseData::Tabs {
-                items: self.all_tabs(include_private)?,
+            Command::ListTabs { include_private, sites_only } => Ok(ResponseData::Tabs {
+                items: if sites_only { self.site_cards(include_private)? } else { self.all_tabs(include_private)? },
             }),
             Command::SaveTabState {
                 tab_id,
@@ -1198,6 +1200,26 @@ impl QuellCore {
         Ok(canon_target)
     }
 
+    fn site_cards(&self, include_private: bool) -> Result<Vec<TabRecord>> {
+        let mut items = self.storage.tab_summaries()?;
+        if include_private {
+            let first_private = items.len();
+            items.extend(self.private_tabs.values().map(|tab| TabRecord {
+                id: tab.id,
+                url: tab.url.clone(),
+                title: tab.title.clone(),
+                is_private: true,
+                is_active: tab.is_active,
+                session_state: None,
+                scroll_y: tab.scroll_y,
+                last_active_ms: tab.last_active_ms,
+            }));
+            items[first_private..].sort_by_key(|t| std::cmp::Reverse(t.id));
+        }
+        items.retain(|tab| tab.url.as_deref().is_some_and(omnibox_sec::is_site_page));
+        Ok(items)
+    }
+
     fn all_tabs(&self, include_private: bool) -> Result<Vec<TabRecord>> {
         let mut items = self.storage.list_tabs(false)?;
         if include_private {
@@ -1398,6 +1420,39 @@ mod tests {
     use super::*;
 
     #[test]
+    fn tab_cards_ignore_home_and_search_without_losing_back_history() -> Result<()> {
+        let mut core = QuellCore::open_in_memory()?;
+        let mut dispatch = |cmd: serde_json::Value| -> Result<serde_json::Value> {
+            let response: serde_json::Value = serde_json::from_str(&core.dispatch_json(&cmd.to_string()))?;
+            assert_eq!(response["ok"], true, "{response}");
+            Ok(response["data"].clone())
+        };
+        let id = dispatch(serde_json::json!({"cmd":"bootstrap"}))?["active_tab"]["id"].as_i64().unwrap();
+        let cards = serde_json::json!({"cmd":"list_tabs","include_private":true,"sites_only":true});
+        assert_eq!(dispatch(cards.clone())?["items"], serde_json::json!([]));
+        for (url, count) in [
+            ("https://www.google.com/search?q=quell", 0),
+            ("https://www.google.com/search?q=quell&udm=50", 0),
+            ("https://www.google.com/search?udm=50&hl=ru", 0),
+            ("https://www.google.com/webhp?hl=ru", 0),
+            ("https://google.com/", 0),
+            ("https://www.google.com/maps/", 1),
+            ("https://github.com/search?q=quell", 1),
+            ("https://startpage.com.example.org/sp/search?query=quell", 1),
+            ("https://www.startpage.com/sp/search?query=quell", 0),
+            ("https://accounts.google.com/", 1),
+        ] {
+            dispatch(serde_json::json!({"cmd":"record_navigation","tab_id":id,"url":url,"title":""}))?;
+            assert_eq!(dispatch(cards.clone())?["items"].as_array().unwrap().len(), count, "{url}");
+        }
+        let private = dispatch(serde_json::json!({"cmd":"create_tab","is_private":true}))?["active_tab"]["id"].as_i64().unwrap();
+        dispatch(serde_json::json!({"cmd":"resolve_and_navigate","tab_id":private,"raw_input":"some query"}))?;
+        assert_eq!(dispatch(cards.clone())?["items"].as_array().unwrap().len(), 1);
+        assert_eq!(dispatch(serde_json::json!({"cmd":"list_tabs","include_private":true}))?["items"].as_array().unwrap().len(), 2);
+        Ok(())
+    }
+
+    #[test]
     fn search_choices_are_independent_for_normal_and_private_tabs() -> Result<()> {
         let mut core = QuellCore::open_in_memory()?;
         let mut dispatch = |cmd: serde_json::Value| -> Result<serde_json::Value> {
@@ -1423,6 +1478,8 @@ mod tests {
                     "cmd":"resolve_and_navigate", "tab_id":tab, "raw_input":"quell search"
                 }))?;
                 let url = nav["resolved"]["url"].as_str().unwrap();
+                let cards = dispatch(serde_json::json!({"cmd":"list_tabs","include_private":true,"sites_only":true}))?;
+                assert_eq!(cards["items"], serde_json::json!([]), "{url}");
                 assert!(url.starts_with(&format!("https://{expected}/")), "{url}");
             }
         }

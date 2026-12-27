@@ -1,0 +1,10 @@
+[data-quell-fit="media"], [data-quell-fit="box"], [data-quell-fit="scroll"] {
+  box-sizing: border-box !important;
+  min-width: 0 !important;
+  max-width: 100% !important;
+}
+:is(img, video)[data-quell-fit="media"] { height: auto !important; }
+[data-quell-fit="wrap"] { overflow-wrap: anywhere !important; }
+[data-quell-fit="scroll"] { overflow-x: auto !important; }
+table[data-quell-fit="scroll"] { display: block !important; }
+html[data-quell-fit="edge"] { overflow-x: clip !important; }
