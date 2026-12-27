@@ -39,18 +39,19 @@ internal class Vault(context: Context) {
         require(bytes.size >= 28)
         val c = cipher()
         c.init(Cipher.DECRYPT_MODE, key(false), GCMParameterSpec(128, bytes, 0, 12))
-        c.updateAAD(alias.toByteArray())
+        c.updateAAD(alias.toByteArray(Charsets.UTF_8))
         val plain = c.doFinal(bytes, 12, bytes.size - 12)
         return try { Csv.decode(plain) } finally { plain.fill(0) }
     }
 
     fun write(rows: List<Login>) {
-        val plain = Csv.encode(rows).toByteArray()
+        val plain = Csv.encode(rows).toByteArray(Charsets.UTF_8)
         val c = cipher()
         val encrypted = try {
             require(plain.size <= Csv.MAX_BYTES)
-            c.init(Cipher.ENCRYPT_MODE, key(!file.baseFile.exists()))
-            c.updateAAD(alias.toByteArray())
+            val hasStore = file.baseFile.exists() || File(file.baseFile.path + ".bak").exists()
+            c.init(Cipher.ENCRYPT_MODE, key(!hasStore))
+            c.updateAAD(alias.toByteArray(Charsets.UTF_8))
             check(c.iv.size == 12)
             c.doFinal(plain)
         } finally { plain.fill(0) }
@@ -70,11 +71,16 @@ internal class Vault(context: Context) {
         fun bounded(input: InputStream, limit: Int = Csv.MAX_BYTES): ByteArray {
             val bytes = ByteArray(limit + 1)
             var n = 0
+            var zeroReads = 0
             try {
                 while (n <= limit) {
                     val count = input.read(bytes, n, bytes.size - n)
                     if (count < 0) return bytes.copyOf(n)
-                    require(count > 0)
+                    if (count == 0) {
+                        require(++zeroReads < 64) { "Stalled stream" }
+                        continue
+                    }
+                    zeroReads = 0
                     n += count
                 }
                 error("File too large")

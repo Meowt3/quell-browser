@@ -532,7 +532,9 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
                             // Preserve scrolling inside the conversation whenever it can move up.
                             val url = activeTab?.let { tabUrls[it.id] ?: it.url }
                             val gemini = url?.let { Uri.parse(it) }?.let {
-                                it.scheme == "https" && it.host == "gemini.google.com" && it.port in listOf(-1, 443)
+                                it.scheme.equals("https", ignoreCase = true) &&
+                                    it.host?.trimEnd('.').equals("gemini.google.com", ignoreCase = true) &&
+                                    it.port in listOf(-1, 443)
                             } == true
                             canPullHere = atTop && (pageAllows || gemini)
                         }
@@ -1678,6 +1680,9 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
         )
         pullRefreshView = spinner
         pullRefreshIcon = spinnerIcon
+        topBar.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
+            if (topBarOffsetPx > 0f) applyToolbarOffset(topBarOffsetPx)
+        }
         urlCapsule.setOnClickListener { openSearchOverlay() }
         btnEnginePicker.setOnClickListener {
             showSearchEnginePicker(isPrivate = activeTab?.isPrivate == true, returnToSettings = false)
@@ -3316,7 +3321,12 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
             toolbarMaxPx = max
             geckoView?.setDynamicToolbarMaxHeight(max)
         }
-        applyToolbarOffset(if (imeInsetPx > 0) 0f else topBarOffsetPx)
+        if (imeInsetPx > 0) {
+            toolbarSnap?.cancel()
+            applyToolbarOffset(0f)
+        } else {
+            applyToolbarOffset(topBarOffsetPx)
+        }
     }
 
     private fun applyToolbarOffset(value: Float) {

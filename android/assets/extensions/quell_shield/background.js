@@ -55,7 +55,7 @@ if (browser.tabs && browser.tabs.onUpdated) {
       try {
         const u = new URL(changeInfo.url);
         const h = u.hostname.toLowerCase();
-        if (u.protocol !== "https:" || (h !== "addons.mozilla.org" && h !== "chromewebstore.google.com")) {
+        if (u.protocol !== "https:" || u.port || (h !== "addons.mozilla.org" && h !== "chromewebstore.google.com")) {
           storeTabs.delete(tabId);
         }
       } catch (_) {
@@ -301,7 +301,7 @@ function buildCosmeticResponse(rawHost, isIncognito) {
 browser.runtime.onMessage.addListener((msg, sender) => {
   if (!msg || !sender || sender.id !== browser.runtime.id) return undefined;
   if (msg.type === "debug" && msg.msg) {
-    sendDebug(`cs: ${msg.msg}`);
+    if (!sender.tab || !sender.tab.incognito) sendDebug(`cs: ${String(msg.msg).slice(0, 240)}`);
     return undefined;
   }
   if (msg.type === "store_page_ready" || msg.type === "store_button_status" || msg.type === "store_install_click") {
@@ -320,7 +320,7 @@ browser.runtime.onMessage.addListener((msg, sender) => {
         } else if (msg.type === "store_button_status") {
           nativePort.postMessage({ type: "store_button_status", replaced: Boolean(msg.replaced), isPrivate: isIncog, url: sender.url || "" });
         } else if (msg.type === "store_install_click") {
-          if (msg.action === "install" || msg.action === "remove") {
+          if (sender.tab && sender.tab.active === true && (msg.action === "install" || msg.action === "remove")) {
             nativePort.postMessage({ type: "store_install_click", action: msg.action,
               isPrivate: isIncog, url: sender.url || "" });
           }
@@ -333,7 +333,8 @@ browser.runtime.onMessage.addListener((msg, sender) => {
     return undefined;
   }
   if (msg.type === "get_cosmetic") {
-    const senderHost = extractHost(sender.url || "") || msg.host || "";
+    const fallbackHost = typeof msg.host === "string" ? msg.host : "";
+    const senderHost = extractHost(sender.url || "") || fallbackHost;
     const senderIncog = Boolean(sender.tab && sender.tab.incognito);
     return waitForConfig().then(() => {
       const resp = buildCosmeticResponse(senderHost, senderIncog);

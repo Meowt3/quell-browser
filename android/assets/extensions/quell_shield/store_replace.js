@@ -467,7 +467,9 @@
       restoreAllReplaced();
       if (key) {
         setPrehideActive(true);
+        const reqKey = key;
         safeSend({ type: "store_page_ready" }).then((res) => {
+          if (currentKey !== reqKey) return;
           if (res && res.state) {
             storeState = res.state;
             refreshExistingButtons();
@@ -532,7 +534,9 @@
     currentKey = initialKey;
     lastPath = window.location.pathname || "";
     setPrehideActive(true);
+    const reqKey = initialKey;
     safeSend({ type: "store_page_ready" }).then((res) => {
+      if (currentKey !== reqKey) return;
       if (res && res.state) {
         storeState = res.state;
         refreshExistingButtons();

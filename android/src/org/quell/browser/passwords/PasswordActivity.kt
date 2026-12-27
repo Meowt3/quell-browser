@@ -56,6 +56,10 @@ class PasswordActivity : Activity() {
         setContentView(View(this))
     }
 
+    override fun onSaveInstanceState(outState: Bundle) {
+        // Never persist passwords or UI state into Activity instance state.
+    }
+
     override fun onPause() {
         clear()
         if (pending == 0) finish()
@@ -91,7 +95,8 @@ class PasswordActivity : Activity() {
         if (resultCode != RESULT_OK) { finish(); return }
         if (requestCode != AUTH) {
             val uri = data?.data
-            if (uri?.scheme != "content" || uri.authority.isNullOrEmpty() || uri.userInfo != null) {
+            if (uri?.scheme != "content" || uri.authority.isNullOrEmpty() || uri.userInfo != null ||
+                uri.authority == packageName || uri.authority?.startsWith("$packageName.") == true) {
                 message("Выберите документ в системном проводнике")
                 finish()
                 return
@@ -117,14 +122,26 @@ class PasswordActivity : Activity() {
 
     private fun unlocked() = !isFinishing && !isDestroyed && SystemClock.elapsedRealtime() < expires
 
-    private fun <T> work(error: String, run: () -> T, done: (T) -> Unit) {
+    private fun <T> work(
+        error: String,
+        run: () -> T,
+        executor: java.util.concurrent.ExecutorService = io,
+        closeOnError: Boolean = true,
+        done: (T) -> Unit
+    ) {
         val ticket = generation
         setContentView(ProgressBar(this))
-        io.execute {
+        executor.execute {
             val result = runCatching { run() }
             handler.post {
                 if (ticket != generation || !unlocked()) return@post
-                result.fold(done) { message(error); finish() }
+                result.fold(done) { err ->
+                    val msg = if (err is android.security.keystore.KeyPermanentlyInvalidatedException) {
+                        "Ключ шифрования устарел после смены блокировки экрана"
+                    } else error
+                    message(msg)
+                    if (closeOnError) finish() else render()
+                }
             }
         }
     }
@@ -145,38 +162,125 @@ class PasswordActivity : Activity() {
         filterTouchesWhenObscured = true
     }
 
-    private fun action(title: String, click: () -> Unit) = Button(this).apply {
+    private fun applySystemInsets(view: View) {
+        val base = padding
+        view.setPadding(base, base, base, base)
+        view.setOnApplyWindowInsetsListener { v, insets ->
+            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R) {
+                val bars = insets.getInsets(
+                    android.view.WindowInsets.Type.systemBars() or
+                        android.view.WindowInsets.Type.displayCutout() or
+                        android.view.WindowInsets.Type.ime()
+                )
+                v.setPadding(base + bars.left, base + bars.top, base + bars.right, base + bars.bottom)
+            } else {
+                @Suppress("DEPRECATION")
+                v.setPadding(
+                    base + insets.systemWindowInsetLeft,
+                    base + insets.systemWindowInsetTop,
+                    base + insets.systemWindowInsetRight,
+                    base + insets.systemWindowInsetBottom
+                )
+            }
+            insets
+        }
+        view.addOnAttachStateChangeListener(object : View.OnAttachStateChangeListener {
+            override fun onViewAttachedToWindow(v: View) {
+                v.removeOnAttachStateChangeListener(this)
+                v.requestApplyInsets()
+            }
+            override fun onViewDetachedFromWindow(v: View) = Unit
+        })
+    }
+
+    private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
+
+    private fun action(title: String, primary: Boolean = false, click: () -> Unit) = Button(this).apply {
         text = title
         isAllCaps = false
+        textSize = 14.5f
+        setTextColor(if (primary) 0xFF0C0D10.toInt() else 0xFFEEF0F4.toInt())
+        background = android.graphics.drawable.GradientDrawable().apply {
+            setColor(if (primary) Color.WHITE else 0xFF23262E.toInt())
+            cornerRadius = dp(16).toFloat()
+            if (!primary) setStroke(dp(1), 0x24FFFFFF)
+        }
+        minimumHeight = dp(46)
+        stateListAnimator = null
         filterTouchesWhenObscured = true
         setOnClickListener { if (unlocked()) click() }
     }
 
     private fun render() {
         val root = column()
-        root.setBackgroundColor(Color.rgb(20, 23, 30))
+        root.setBackgroundColor(0xFF141518.toInt())
+        applySystemInsets(root)
         root.addView(TextView(this).apply {
             text = "Пароли · ${rows.size}"
-            textSize = 24f
-            setTextColor(Color.WHITE)
-            setPadding(0,padding,0,padding)
+            textSize = 23f
+            paint.isFakeBoldText = true
+            setTextColor(0xFFEEF0F4.toInt())
+            setPadding(0, dp(4), 0, dp(14))
         })
-        root.addView(action("＋  Добавить пароль") { edit(null) })
+        root.addView(action("＋  Добавить пароль", primary = true) { edit(null) }.apply { minimumHeight = dp(48) },
+            LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(8) })
         val bar = LinearLayout(this)
-        bar.addView(action("Импорт CSV") { pick(false) }, LinearLayout.LayoutParams(0,-2,1f))
-        bar.addView(action("Экспорт CSV") { warnExport() }.apply { isEnabled = rows.isNotEmpty() },
-            LinearLayout.LayoutParams(0,-2,1f))
-        root.addView(bar)
-        val search = field("Поиск по сайту или логину", "")
-        root.addView(search)
-        val list = ListView(this).apply { filterTouchesWhenObscured = true }
+        bar.addView(action("Импорт CSV") { pick(false) }.apply { minimumHeight = dp(48) },
+            LinearLayout.LayoutParams(0, -2, 1f).apply { marginEnd = dp(4) })
+        bar.addView(action("Экспорт CSV") { warnExport() }.apply {
+            minimumHeight = dp(48)
+            isEnabled = rows.isNotEmpty()
+            alpha = if (rows.isNotEmpty()) 1f else 0.45f
+        }, LinearLayout.LayoutParams(0, -2, 1f).apply { marginStart = dp(4) })
+        root.addView(bar, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(10) })
+        val search = field("Поиск по сайту или логину", "").apply {
+            textSize = 15f
+            minimumHeight = dp(48)
+            setTextColor(0xFFEEF0F4.toInt())
+            setHintTextColor(0xFF9397A3.toInt())
+            setPadding(dp(14), dp(10), dp(14), dp(10))
+            background = android.graphics.drawable.GradientDrawable().apply {
+                setColor(0xFF1E2026.toInt())
+                cornerRadius = dp(16).toFloat()
+                setStroke(dp(1), 0x24FFFFFF)
+            }
+        }
+        root.addView(search, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(10) })
+        val list = ListView(this).apply {
+            divider = android.graphics.drawable.ColorDrawable(Color.TRANSPARENT)
+            dividerHeight = dp(8)
+            filterTouchesWhenObscured = true
+        }
         val adapter = object : ArrayAdapter<Login>(this, android.R.layout.simple_list_item_2) {
             override fun getView(position: Int, convert: View?, parent: ViewGroup): View {
-                val v = convert ?: layoutInflater.inflate(android.R.layout.simple_list_item_2, parent, false)
+                val card = (convert as? LinearLayout) ?: LinearLayout(this@PasswordActivity).apply {
+                    orientation = LinearLayout.VERTICAL
+                    setPadding(dp(16), dp(12), dp(16), dp(12))
+                    background = android.graphics.drawable.GradientDrawable().apply {
+                        setColor(0xFF1E2026.toInt())
+                        cornerRadius = dp(16).toFloat()
+                        setStroke(dp(1), 0x1EFFFFFF)
+                    }
+                    addView(TextView(this@PasswordActivity).apply {
+                        id = android.R.id.text1
+                        textSize = 15f
+                        setTextColor(0xFFEEF0F4.toInt())
+                        maxLines = 1
+                        ellipsize = android.text.TextUtils.TruncateAt.END
+                    })
+                    addView(TextView(this@PasswordActivity).apply {
+                        id = android.R.id.text2
+                        textSize = 12.5f
+                        setTextColor(0xFF9397A3.toInt())
+                        maxLines = 1
+                        ellipsize = android.text.TextUtils.TruncateAt.END
+                        setPadding(0, dp(2), 0, 0)
+                    })
+                }
                 val entry = getItem(position)!!
-                v.findViewById<TextView>(android.R.id.text1).text = entry.origin
-                v.findViewById<TextView>(android.R.id.text2).text = entry.user.ifEmpty { "Без логина" }
-                return v
+                card.findViewById<TextView>(android.R.id.text1).text = entry.origin
+                card.findViewById<TextView>(android.R.id.text2).text = entry.user.ifEmpty { "Без логина" }
+                return card
             }
         }
         list.adapter = adapter
@@ -191,11 +295,12 @@ class PasswordActivity : Activity() {
                 adapter.addAll(rows.filter { it.origin.contains(q,true) || it.user.contains(q,true) }.sortedBy { it.origin })
             }
         })
-        root.addView(list, LinearLayout.LayoutParams(-1,0,1f))
-        root.addView(action("Закрыть и заблокировать") { finish() })
+        root.addView(list, LinearLayout.LayoutParams(-1, 0, 1f).apply { bottomMargin = dp(10) })
+        root.addView(action("Закрыть и заблокировать") { finish() }.apply { minimumHeight = dp(48) })
         root.isFocusableInTouchMode = true
         root.requestFocus()
         setContentView(root)
+        root.requestApplyInsets()
     }
 
     private fun field(label: String, initial: String) = EditText(this).apply {
@@ -208,6 +313,7 @@ class PasswordActivity : Activity() {
     }
 
     private fun secure(builder: AlertDialog.Builder): AlertDialog {
+        dialog?.dismiss()
         val d = builder.create()
         d.window?.apply {
             addFlags(WindowManager.LayoutParams.FLAG_SECURE)
@@ -223,11 +329,24 @@ class PasswordActivity : Activity() {
         val body = column()
         val site = field("https://example.org", old?.origin ?: "https://")
         val user = field("Логин", old?.user.orEmpty())
-        val pass = field("Пароль", "").apply {
-            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD or InputType.TYPE_TEXT_FLAG_MULTI_LINE
+        val pass = object : EditText(this) {
+            override fun onTextContextMenuItem(id: Int): Boolean =
+                if (id == android.R.id.copy || id == android.R.id.cut) false else super.onTextContextMenuItem(id)
+        }.apply {
+            hint = "Пароль"
+            isSaveEnabled = false
+            imeOptions = EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING or EditorInfo.IME_FLAG_NO_EXTRACT_UI
+            importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
             setText(old?.password.orEmpty())
             isLongClickable = false
             setTextIsSelectable(false)
+            customSelectionActionModeCallback = object : android.view.ActionMode.Callback {
+                override fun onCreateActionMode(mode: android.view.ActionMode?, menu: android.view.Menu?) = false
+                override fun onPrepareActionMode(mode: android.view.ActionMode?, menu: android.view.Menu?) = false
+                override fun onActionItemClicked(mode: android.view.ActionMode?, item: android.view.MenuItem?) = false
+                override fun onDestroyActionMode(mode: android.view.ActionMode?) = Unit
+            }
         }
         body.addView(site)
         body.addView(user)
@@ -235,14 +354,18 @@ class PasswordActivity : Activity() {
         body.addView(CheckBox(this).apply {
             text = "Показать пароль"
             setOnCheckedChangeListener { _, checked ->
+                val sel = pass.selectionStart.coerceAtLeast(0)
                 pass.transformationMethod = if (checked) null else android.text.method.PasswordTransformationMethod.getInstance()
+                pass.setSelection(minOf(sel, pass.text?.length ?: 0))
             }
         })
-        val builder = AlertDialog.Builder(this).setTitle(if (old == null) "Новый пароль" else "Изменить пароль")
+        val builder = AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+            .setTitle(if (old == null) "Новый пароль" else "Изменить пароль")
             .setView(ScrollView(this).apply { addView(body) })
             .setNegativeButton("Отмена", null).setPositiveButton("Сохранить", null)
         if (old != null) builder.setNeutralButton("Удалить") { _, _ ->
-            secure(AlertDialog.Builder(this).setTitle("Удалить пароль для ${old.origin}?")
+            secure(AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+                .setTitle("Удалить пароль для ${old.origin}?")
                 .setNegativeButton("Отмена", null).setPositiveButton("Удалить") { _, _ -> save(rows - old) })
         }
         val d = secure(builder)
@@ -260,7 +383,7 @@ class PasswordActivity : Activity() {
     }
 
     private fun warnExport() {
-        secure(AlertDialog.Builder(this).setTitle("Экспорт без шифрования")
+        secure(AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert).setTitle("Экспорт без шифрования")
             .setMessage("Любой, у кого есть доступ к CSV, увидит пароли. Храните файл в надёжном месте. Не открывайте его в таблицах — поля могут содержать формулы. Удалите файл после переноса.")
             .setNegativeButton("Отмена", null).setPositiveButton("Выбрать файл") { _, _ -> pick(true) })
     }
@@ -278,14 +401,18 @@ class PasswordActivity : Activity() {
         work("Нужен CSV в UTF-8 с url, username, password. До 4 МБ и 5000 записей.", {
             val bytes = requireNotNull(contentResolver.openInputStream(uri)).use { Vault.bounded(it) }
             try { Csv.decode(bytes) } finally { bytes.fill(0) }
-        }) { incoming ->
+        }, executor = safIo, closeOnError = false) { incoming ->
             render()
-            val merged = runCatching { Csv.merge(rows, incoming) }.getOrNull()
+            val uniqueIncoming = incoming.distinctBy { it.origin to it.user }
+            val merged = runCatching { Csv.merge(rows, uniqueIncoming) }.getOrNull()
                 ?: return@work message("В хранилище помещается до 5000 записей")
-            val count = merged.size - rows.size
-            secure(AlertDialog.Builder(this).setTitle("Импорт паролей")
-                .setMessage("Новых записей — $count. Совпадений по сайту и логину — ${incoming.size - count}. Существующие пароли сохранятся.")
-                .setNegativeButton("Отмена", null).setPositiveButton("Добавить") { _, _ -> if (count > 0) save(merged) })
+            val added = merged.size - rows.size
+            val existingMatches = uniqueIncoming.size - added
+            val fileDups = incoming.size - uniqueIncoming.size
+            val dupNote = if (fileDups > 0) " Дубликатов внутри файла — $fileDups." else ""
+            secure(AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert).setTitle("Импорт паролей")
+                .setMessage("Новых записей — $added. Совпадений с хранилищем — $existingMatches.$dupNote Существующие пароли сохранятся.")
+                .setNegativeButton("Отмена", null).setPositiveButton("Добавить") { _, _ -> if (added > 0) save(merged) })
         }
     }
 
@@ -295,8 +422,10 @@ class PasswordActivity : Activity() {
         val token = generation
         fun checkActive() = check(token == generation && SystemClock.elapsedRealtime() < deadline)
         work("Экспорт прерван. Удалите неполный CSV.", {
-            val bytes = Csv.encode(snapshot).toByteArray()
+            val bytes = Csv.encode(snapshot).toByteArray(Charsets.UTF_8)
+            var wroteOk = false
             try {
+                require(bytes.size <= Csv.MAX_BYTES)
                 checkActive()
                 requireNotNull(contentResolver.openOutputStream(uri, "wt")).use { stream ->
                     transferStream.set(stream)
@@ -309,11 +438,19 @@ class PasswordActivity : Activity() {
                     }
                     checkActive()
                 }
+                wroteOk = true
             } finally {
                 transferStream.set(null)
                 bytes.fill(0)
+                if (!wroteOk) {
+                    try {
+                        android.provider.DocumentsContract.deleteDocument(contentResolver, uri)
+                    } catch (_: Exception) {
+                        // Best-effort cleanup of incomplete plaintext export.
+                    }
+                }
             }
-        }) { message("Пароли экспортированы без шифрования"); render() }
+        }, executor = safIo, closeOnError = false) { message("Пароли экспортированы без шифрования"); render() }
     }
 
     companion object {
@@ -321,5 +458,6 @@ class PasswordActivity : Activity() {
         private const val IMPORT = 52
         private const val EXPORT = 53
         private val io = Executors.newSingleThreadExecutor()
+        private val safIo = Executors.newSingleThreadExecutor()
     }
 }

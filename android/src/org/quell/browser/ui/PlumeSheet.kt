@@ -22,6 +22,27 @@ internal class PlumeSheet(
     private val secure: Boolean,
     private val track: (AlertDialog) -> Unit
 ) {
+    companion object {
+        fun styleSwitch(sw: android.widget.Switch, pal: ThemePalette, checked: Boolean) {
+            val enabledTrack = if (checked) {
+                pal.accent
+            } else if (pal.isLight) {
+                0xFF727785.toInt()
+            } else {
+                0xFF737D90.toInt()
+            }
+            val disabledTrack = pal.withAlpha(enabledTrack, 0.40f)
+            val enabledThumb = if (checked) pal.accentOn else Color.WHITE
+            val disabledThumb = pal.withAlpha(enabledThumb, 0.55f)
+            val states = arrayOf(
+                intArrayOf(android.R.attr.state_enabled),
+                intArrayOf(-android.R.attr.state_enabled)
+            )
+            sw.trackTintList = android.content.res.ColorStateList(states, intArrayOf(enabledTrack, disabledTrack))
+            sw.thumbTintList = android.content.res.ColorStateList(states, intArrayOf(enabledThumb, disabledThumb))
+        }
+    }
+
     data class Shortcut(
         val label: String,
         val icon: Int,
@@ -274,10 +295,8 @@ internal class PlumeSheet(
             addView(android.widget.Switch(context).apply {
                 isChecked = checked
                 isEnabled = enabled
-                // The platform's dark switch can disappear on a dark sheet.
-                val track = if (checked) pal.accent else if (pal.isLight) 0xff727785.toInt() else 0xff737d90.toInt()
-                trackTintList = android.content.res.ColorStateList.valueOf(track)
-                thumbTintList = android.content.res.ColorStateList.valueOf(if (checked) pal.accentOn else Color.WHITE)
+                // Explicit contrast on dark/OLED/light sheets.
+                styleSwitch(this, pal, checked)
                 minimumWidth = dp(48)
                 contentDescription = label
                 minimumHeight = dp(48)

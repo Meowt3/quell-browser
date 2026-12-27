@@ -3,7 +3,7 @@
 ## Откуда продолжать
 
 - Актуальный репозиторий с историей Git и веткой `main` находится в `/storage/emulated/0/Download/quell-browser`. Начни с `git status -sb`, `git log -1 --oneline` и раздела «Фаза 5» в `MASTER_PLAN.md`.
-- Готовый установочный файл в проекте — `android/build/Quell.apk`. Сверка из этой папки — `sha256sum -c Quell.apk.sha256`. SHA-256 сборки — `81468f2feab6267f8d22ec3efa072ac227667fec74aa3cb0cff97f25c8c4a80d`. На телефоне установлен `org.quell.browser` с этим же хешем. APK, служебная подпись и ключ сборки не включаются в Git.
+- Готовый установочный файл в проекте — `android/build/Quell.apk`. Сверка из этой папки — `sha256sum -c Quell.apk.sha256`. SHA-256 финальной сборки — `795f04af11621b39815bffcba44f0931246f90e6adb2a9760ca10adb33b92daa`. На телефоне установлен `org.quell.browser` с этим же ключом (`quell-debug.jks`, SHA-256 `12a5ca5dcb...`). APK, служебная подпись и ключ сборки не включаются в Git.
 - На этом устройстве сборка в Codex выполнялась в `$HOME/q5/current`. Здесь `android/sdk` и `rust/target` ссылаются на внутренние кэши. Не включай ссылки в коммит. Работай с внутренней ФС, не запускай Cargo на эмулируемом накопителе. При смене среды скопируй репозиторий из Download вместе с `.git` и проверь HEAD. Для обновления установленного пакета нужен тот же ключ подписи. Не удаляй приложение и не очищай профиль.
 - Прежний рабочий каталог `/data/user/0/com.agy/files/.gemini/antigravity-app/scratch/rust-browser` получил изменения исходников и APK. За актуальной историей Git обращайся в Download. Старые `p5_v6_shots` и скрипты v6 отражают предыдущую версию.
 - Тестовые приложения `org.quell.browser.p5check` и `org.quell.browser.qa` удалены для пользователя 0. Для прежнего QA запрошено сохранение данных через `-k`. Данные тестового приложения автоматически не переносятся в основной профиль.
@@ -25,14 +25,20 @@
 - В изолированной сборке с теми же DEX, ресурсами и нативными библиотеками установлены Dark Reader 4.9.138 из CWS и uBlock Origin 1.78.2 из AMO. После force-stop обе панели открылись. Dark Reader выключен и включён обратно. Открыты настройки uBlock. Заблокирован дубликат Dark Reader из AMO. В прежнем QA открыта панель Tampermonkey.
 - Визуальный аудит просмотрел все 18 исходных кадров и новые серии. На Habr верх меняется с y=269 до y=96 и обратно, низ стабилен от y=2134 без просветов. На Gemini индикатор появляется, меняет угол и исчезает. На последнем кадре переключатель Dark Reader стал заметнее, тёмный ползунок ещё малоконтрастен. В Options сайта расширения край следующей вкладки частично виден. Проверка движения между отдельными кадрами ограничена.
 - Финальные статические code review и security audit Cycle 3 по изменениям — CLEAN. В последнем повторном прогоне после установки финальной сборки окно потеряло фокус после выбора Dark Reader. Скрипт прекратил ввод, падения процесса Quell по журналу не найдено. Результаты полного прогона выше относятся к сборке перед последними изменениями контраста и прав доступа.
-- ОЗУ измерено на чистом профиле перед добавлением менеджера паролей. Использован example.org, потому что example.com показывал проверку доступа. После force-stop и холодного запуска ожидание 6 с, затем три суммы TOTAL PSS по всем PID пакета. Время в таблице — TotalTime запуска Activity, не время загрузки сайта.
+- Финальный прогон Cycle 3 (после `d0ac97b`):
+  - `node --check` (`background.js`, `store_replace.js`) → `JS_OK`; `plume.py` → 5/5 групп OK; `store.sh` → 24/24; `vault.sh` → OK; `cargo clippy --workspace --all-targets -- -D warnings` → **0 warnings**; `cargo test --workspace` → **38/38 passed** (1 real-CRX ignored); `android/build.sh` → **0 Kotlin warnings**, v2+v3 signed, 16 КБ align, WebAuthn OK, `202M`.
+  - **Code Review Cycle 3:** `CLEAN` · **Security Audit Cycle 3:** `CLEAN` · **Visual QA (`p5_v9_shots/`):** `PASS` (`01_start`, `03_amo_styled`, `04_after_back_to_cws`, `05_settings` с `Пароли`, `06_ext_manager` с `.empty .halo`, `07_back_to_settings`; `02_cws_or_consent` попал на `consent.google.com`).
+  - **Живой прогон `p5_v8` + `p5_v9` (`ZERO_CRASHES`):** проверены холодный старт (`298–329 мс`), pull-to-refresh на `gemini.google.com` (`refresh: pull committed` → `refresh: page stopped`), попап «Расширения», `Back` с попапа / AMO→CWS / `Управление расширениями`→`Настройки`, нативная кнопка AMO (`store: replaced=true`, белый текст, без полосы сверху).
+  - **ОЗУ на холодном старте `example.org` (после тюнинга `MinRam` в `memory-governor`):** **`361,3 МиБ`** (`370 015 КиБ`: UI `171,5 МиБ`, GPU `134,3 МиБ`, `sandboxed_tab` `47,7 МиБ`, `crashhelper` `7,8 МиБ`) — **`−39,4 МиБ`** к `400,7 МиБ` в `d0ac97b` (`Private Other` процесса UI снизился с `153,7 МБ` до `62,3 МБ`, `Java Heap` суммарно `4,0 МБ`). Пустой старт: **`71,4 МиБ`**, `339 мс`.
+  - Внесены правки Cycle 2/3: `PlumeSheet.styleSwitch` (единый контраст ON/OFF + `state_enabled`), оформление и отступы `PasswordActivity` под Demo 8 (`onSaveInstanceState`, гибкие высоты ≥48dp, `NO_SUGGESTIONS` + запрет copy/cut, `closeOnError=false` для импорта CSV, точный подсчёт дубликатов, `safIo`, `deleteDocument` в `try/catch`, `Theme_DeviceDefault_Dialog_Alert`), `Csv.kt` (UTF-8 байтовый лимит, `url <= 2048`, `trimEnd('.')`, BiDi-фильтр), `Vault.kt` (UTF-8 AAD, учёт `.bak`, `zeroReads`, `KeyPermanentlyInvalidatedException`), `QuellOverlays.kt` (13 ограниченных доменов, линейный two-pointer `matchWildcard` вместо ReDoS-регулярки, `VALUE_PROMPT`, `allOptPerms`, busy-guard, `ignoreCase` в `canSavePage()`, пометка о сниженной изоляции `MinRam`, отцентрированная пилюля `"Установить по ссылке или ID"`), `MainActivity.kt` (`trimEnd('.')` на Gemini, `OnLayoutChangeListener` на `topBar`, отмена `toolbarSnap` при IME), `background.js` (`u.port`, `incognito` debug gate, fail-closed `sender.tab && sender.tab.active === true`, `typeof msg.host`), `store_replace.js` (`reqKey` race guard), `memory-governor` (`harmfuladdon.update: true`, `dns.disablePrefetch: true`, `speculative-parallel-limit: 0`).
 
 | Сценарий | PSS, КиБ | Медиана, МиБ | am start -W, мс |
 |---|---|---:|---:|
-| Стартовая, один замер | 77 911 | 76,1 | 366 |
-| Одна вкладка | 479 152 / 409 216 / 410 297 | 400,7 | 124 |
-| + Dark Reader | 460 348 / 458 718 / 463 441 | 449,6 | 296 |
-| + uBlock Origin вместе с Dark Reader | 540 855 / 547 013 / 549 074 | 534,2 | 237 |
+| Стартовая (`d0ac97b` / после тюнинга) | 77 911 / 73 067 | 76,1 / **71,4** | 366 / **339** |
+| Одна вкладка `example.org` (`d0ac97b`) | 479 152 / 409 216 / 410 297 | 400,7 | 124 |
+| Одна вкладка `example.org` (после тюнинга `MinRam`) | 391 132 / 387 589 / 385 788 → **370 015** | **361,3–378,5** | 298–329 |
+| + Dark Reader (`d0ac97b`) | 460 348 / 458 718 / 463 441 | 449,6 | 296 |
+| + uBlock Origin вместе с Dark Reader (`d0ac97b`) | 540 855 / 547 013 / 549 074 | 534,2 | 237 |
 
 ## Что делать следующим
 

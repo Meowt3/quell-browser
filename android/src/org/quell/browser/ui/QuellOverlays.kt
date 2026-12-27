@@ -211,7 +211,7 @@ class QuellOverlays(
     private fun buildPanelOverlay() {
         val pal = ThemePalette.from(callbacks.currentTheme())
         val overlay = FrameLayout(context).apply {
-            setBackgroundColor(pal.sheetFill)
+            setBackgroundColor(pal.sheetBase)
             isClickable = true
             isFocusable = true
             visibility = View.GONE
@@ -303,6 +303,7 @@ class QuellOverlays(
                     PanelTab.EXTENSIONS -> addSources()
                     PanelTab.NOTES -> editNote(null)
                     PanelTab.READING -> {
+                        if (!callbacks.isCoreOpen()) return@setOnClickListener
                         val url = callbacks.currentUrl()
                         val existingId = if (url != null && canSavePage()) core.pageState(url).readingId else null
                         if (existingId != null) removeCurrentPageFromReading(existingId)
@@ -631,7 +632,8 @@ class QuellOverlays(
 
     private fun canSavePage(): Boolean {
         val url = callbacks.currentUrl() ?: return false
-        return !callbacks.isCurrentTabPrivate() && (url.startsWith("https://") || url.startsWith("http://"))
+        return !callbacks.isCurrentTabPrivate() &&
+            (url.startsWith("https://", ignoreCase = true) || url.startsWith("http://", ignoreCase = true))
     }
 
     fun saveCurrentPage() {
@@ -873,10 +875,20 @@ class QuellOverlays(
         quick.show(atTop = callbacks.currentTheme().barPosition != "bottom")
     }
 
+    private val restrictedHosts = setOf(
+        "accounts-static.cdn.mozilla.net", "accounts.firefox.com",
+        "addons.cdn.mozilla.net", "addons.mozilla.org",
+        "api.accounts.firefox.com", "content.cdn.mozilla.net",
+        "discovery.addons.mozilla.org", "oauth.accounts.firefox.com",
+        "profile.accounts.firefox.com", "support.mozilla.org",
+        "sync.services.mozilla.com", "chromewebstore.google.com",
+        "chrome.google.com"
+    )
+
     private fun isStoreHost(rawUrl: String?): Boolean {
         if (rawUrl.isNullOrBlank()) return false
         val host = try { java.net.URI(rawUrl).host?.trimEnd('.')?.lowercase() } catch (_: Exception) { null } ?: return false
-        return host == "addons.mozilla.org" || host == "chromewebstore.google.com" || host == "chrome.google.com"
+        return host in restrictedHosts
     }
 
     private fun extractOriginHost(pattern: String): String {
@@ -945,12 +957,41 @@ class QuellOverlays(
             val reqPort = if (parsed.port > 0) parsed.port else if (scheme == "https") 443 else 80
             if (patPortRaw.toIntOrNull() != reqPort) return false
         }
-        if (patPath != "/*" && patPath != "/") {
+        if (patPath != "/*") {
             val reqPath = parsed.rawPath.orEmpty().ifEmpty { "/" }.lowercase()
-            val prefix = patPath.substringBefore('*')
-            if (!reqPath.startsWith(prefix)) return false
+            if (patPath == "/") {
+                if (reqPath != "/") return false
+            } else if (!matchWildcard(patPath, reqPath)) {
+                return false
+            }
         }
         return true
+    }
+
+    private fun matchWildcard(pattern: String, text: String): Boolean {
+        var pi = 0
+        var ti = 0
+        var starIdx = -1
+        var matchIdx = 0
+        while (ti < text.length) {
+            if (pi < pattern.length && pattern[pi] == '*') {
+                while (pi < pattern.length && pattern[pi] == '*') pi++
+                if (pi == pattern.length) return true
+                starIdx = pi - 1
+                matchIdx = ti
+            } else if (pi < pattern.length && pattern[pi] == text[ti]) {
+                pi++
+                ti++
+            } else if (starIdx != -1) {
+                pi = starIdx + 1
+                matchIdx++
+                ti = matchIdx
+            } else {
+                return false
+            }
+        }
+        while (pi < pattern.length && pattern[pi] == '*') pi++
+        return pi == pattern.length
     }
 
     private fun addSources() {
@@ -984,7 +1025,7 @@ class QuellOverlays(
         for (id in ids.sortedByDescending { it in pins }) {
             list.addView(buildInstalledExtensionCard(pal, id, live[id], saved[id], id in pins))
         }
-        if (query.isBlank()) list.addView(buildMiniPill(pal, "Установить по ссылке или ID", false) {
+        if (query.isBlank()) list.addView(buildMiniPill(pal, "Установить по ссылке или ID", false, endMargin = 0) {
             val input = EditText(context).apply {
                 hint = "Ссылка, AMO slug или Chrome ID"
                 isSingleLine = true
@@ -993,12 +1034,22 @@ class QuellOverlays(
                 importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO
                 isSaveEnabled = false
             }
-            val dialog = AlertDialog.Builder(context).setTitle("Установка по ссылке").setView(input)
+            val dialog = AlertDialog.Builder(context, android.R.style.Theme_DeviceDefault_Dialog_Alert).setTitle("Установка по ссылке").setView(input)
                 .setPositiveButton("Проверить") { _, _ -> callbacks.onInstallExtensionInput(input.text.toString().trim()) }
                 .setNegativeButton("Отмена", null).create()
             if (callbacks.isCurrentTabPrivate()) dialog.window?.addFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE)
             callbacks.trackDialog(dialog)
             dialog.show()
+        }.apply {
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                gravity = if (ids.isEmpty()) Gravity.CENTER_HORIZONTAL else Gravity.START
+                topMargin = dp(4)
+            }
+            minimumHeight = dp(38)
+            setPadding(dp(16), dp(8), dp(16), dp(8))
         })
     }
 
@@ -1041,7 +1092,8 @@ class QuellOverlays(
             label = if (enabled) "Включено" else "Выключено",
             image = R.drawable.ic_modules,
             checked = enabled,
-            detail = "Для всех сайтов"
+            detail = "Для всех сайтов",
+            enabled = extBusyStatus == null
         ) { next -> callbacks.onToggleExtension(extId, next) }
         if (live != null) {
             val incognitoForbidden = live.incognitoMode.equals("not_allowed", ignoreCase = true)
@@ -1068,11 +1120,12 @@ class QuellOverlays(
                 }
             }
         }
-        if (live != null && live.optionalPermissions.isNotEmpty()) {
+        val allOptPerms = live?.let { (it.optionalPermissions + it.grantedOptionalPermissions).distinct() }.orEmpty()
+        if (allOptPerms.isNotEmpty()) {
             detail.divider()
             detail.caption("Дополнительные разрешения")
-            for (perm in live.optionalPermissions) {
-                val granted = perm in live.grantedOptionalPermissions
+            for (perm in allOptPerms) {
+                val granted = perm in live!!.grantedOptionalPermissions
                 detail.switchRow(
                     label = org.quell.browser.gecko.GeckoHost.stripControlsAndBidi(perm, 80),
                     image = R.drawable.ic_shield,
@@ -1099,7 +1152,11 @@ class QuellOverlays(
             }
         }
         detail.row("Удалить расширение", R.drawable.ic_trash, danger = true) {
-            val dlg = AlertDialog.Builder(context)
+            if (extBusyStatus != null) {
+                message(extBusyStatus!!)
+                return@row
+            }
+            val dlg = AlertDialog.Builder(context, android.R.style.Theme_DeviceDefault_Dialog_Alert)
                 .setTitle("Удалить расширение?")
                 .setMessage("«$name» будет удалено из Quell.")
                 .setPositiveButton("Удалить") { _, _ ->
@@ -1160,6 +1217,8 @@ class QuellOverlays(
             }, LinearLayout.LayoutParams(0, -2, 1f))
             addView(android.widget.Switch(context).apply {
                 isChecked = enabled
+                PlumeSheet.styleSwitch(this, pal, enabled)
+                minimumWidth = dp(48)
                 contentDescription = "Включить $name для всех сайтов"
                 isEnabled = extBusyStatus == null
                 minimumHeight = dp(48)
@@ -1215,7 +1274,7 @@ class QuellOverlays(
     private fun buildShieldOverlay() {
         val pal = ThemePalette.from(callbacks.currentTheme())
         val overlay = FrameLayout(context).apply {
-            setBackgroundColor(pal.sheetFill)
+            setBackgroundColor(pal.sheetBase)
             isClickable = true
             isFocusable = true
             visibility = View.GONE
@@ -1365,7 +1424,7 @@ class QuellOverlays(
             buildActionCard(
                 pal = pal,
                 title = "Разрешения сайтов",
-                subtitle = "Просмотр и отзыв сохранённых разрешений (камера, микрофон, геолокация и др.)",
+                subtitle = "Просмотр и отзыв сохранённых разрешений (геолокация, уведомления, автозвук, хранилище и др.)",
                 pillText = "Открыть",
                 onClick = { openSitePermissionsDialog() }
             )
@@ -1447,7 +1506,7 @@ class QuellOverlays(
                 pal = pal,
                 title = "Режим ОЗУ: ${if (isMinRam) "Минимум ОЗУ" else "Баланс"}",
                 subtitle = if (isMinRam) {
-                    "До 2 живых вкладок, Fission выкл. Нажмите для «Баланс»"
+                    "До 2 живых вкладок, Fission выкл (ниже изоляция). Нажмите для «Баланс»"
                 } else {
                     "До 3 живых вкладок, Fission вкл. Нажмите для «Минимум ОЗУ»"
                 },
@@ -1644,10 +1703,10 @@ class QuellOverlays(
                         org.mozilla.geckoview.GeckoSession.PermissionDelegate.PERMISSION_LOCAL_NETWORK_ACCESS -> "Локальная сеть"
                         else -> "Разрешение #${perm.permission}"
                     }
-                    val stateText = if (perm.value == org.mozilla.geckoview.GeckoSession.PermissionDelegate.ContentPermission.VALUE_ALLOW) {
-                        "Разрешено"
-                    } else {
-                        "Запрещено"
+                    val stateText = when (perm.value) {
+                        org.mozilla.geckoview.GeckoSession.PermissionDelegate.ContentPermission.VALUE_ALLOW -> "Разрешено"
+                        org.mozilla.geckoview.GeckoSession.PermissionDelegate.ContentPermission.VALUE_DENY -> "Запрещено"
+                        else -> "Запрашивать"
                     }
                     val cleanUri = org.quell.browser.gecko.GeckoHost.stripControlsAndBidi(perm.uri, 80)
                     permsSheet.row(cleanUri, R.drawable.ic_shield, "$label · $stateText") {

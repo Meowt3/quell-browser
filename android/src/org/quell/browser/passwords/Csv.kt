@@ -15,28 +15,41 @@ internal object Csv {
     private const val MAX_ROWS = 5000
 
     fun login(url: String, user: String, password: String): Login {
-        val uri = URI(url.trim())
-        val scheme = uri.scheme.lowercase(Locale.ROOT)
+        val rawUrl = url.trim()
+        require(rawUrl.length <= 2048)
+        val uri = URI(rawUrl)
+        val scheme = requireNotNull(uri.scheme).lowercase(Locale.ROOT)
         require(scheme == "https" || scheme == "http")
-        val host = requireNotNull(uri.host).lowercase(Locale.ROOT)
-        require(uri.rawUserInfo == null && (uri.port == -1 || uri.port in 1..65535))
+        val host = requireNotNull(uri.host).trimEnd('.').lowercase(Locale.ROOT)
+        require(host.isNotEmpty() && uri.rawUserInfo == null && (uri.port == -1 || uri.port in 1..65535))
         val port = if (uri.port == -1 || uri.port == (if (scheme == "https") 443 else 80)) "" else ":${uri.port}"
         require(password.isNotEmpty() && password.length <= 16384 && user.length <= 2048)
-        require('\u0000' !in password && user.none { it.isISOControl() || it in '\u202a'..'\u202e' || it in '\u2066'..'\u2069' })
+        require('\u0000' !in password && user.none { isUnsafeDisplayChar(it) })
         return Login("$scheme://$host$port", user, password)
     }
+
+    private fun isUnsafeDisplayChar(ch: Char): Boolean =
+        ch.isISOControl() || ch == '\u00AD' || ch == '\u061C' ||
+            ch in '\u200B'..'\u200F' || ch in '\u2028'..'\u202E' ||
+            ch == '\u2060' || ch in '\u2066'..'\u2069' || ch == '\uFEFF'
 
     fun merge(old: List<Login>, incoming: List<Login>): List<Login> =
         (old + incoming).distinctBy { it.origin to it.user }.also { require(it.size <= MAX_ROWS) }
 
     fun encode(rows: List<Login>): String = buildString {
         require(rows.size <= MAX_ROWS)
-        append("name,url,username,password\r\n")
+        var byteLen = 0
+        fun appendBounded(s: String) {
+            byteLen += s.toByteArray(Charsets.UTF_8).size
+            require(byteLen <= MAX_BYTES)
+            append(s)
+        }
+        appendBounded("name,url,username,password\r\n")
         for (row in rows) {
-            append(listOf(URI(row.origin).host, row.origin, row.user, row.password)
-                .joinToString(",") { "\"" + it.replace("\"", "\"\"") + "\"" })
-            append("\r\n")
-            require(length <= MAX_BYTES)
+            appendBounded(
+                listOf(URI(row.origin).host, row.origin, row.user, row.password)
+                    .joinToString(",") { "\"" + it.replace("\"", "\"\"") + "\"" } + "\r\n"
+            )
         }
     }
 
