@@ -59,6 +59,7 @@ class QuellOverlays(
         fun listLiveExtensions(): List<UserExtensionInfo> = emptyList()
         fun onInstallExtensionInput(rawInput: String) {}
         fun onPickExtensionFile() {}
+        fun onOpenUserScripts(fromQuickPanel: Boolean) {}
         fun onToggleExtension(extId: String, enabled: Boolean) {}
         fun onUninstallExtension(extId: String) {}
         fun onTriggerExtensionAction(extId: String) {}
@@ -821,6 +822,9 @@ class QuellOverlays(
             else -> "Сайт: $safeHost · Обязательный доступ задан манифестом"
         }
         quick.caption(captionText)
+        quick.row("Пользовательские скрипты", R.drawable.ic_script,
+            if (isPriv) "Только в обычных вкладках" else "Открыть панель"
+        ) { callbacks.onOpenUserScripts(true) }
         val pins = core.preferences().pinned
         for (id in (live.keys + saved.keys).sortedByDescending { it in pins }) {
             val info = live[id]
@@ -1025,6 +1029,10 @@ class QuellOverlays(
         for (id in ids.sortedByDescending { it in pins }) {
             list.addView(buildInstalledExtensionCard(pal, id, live[id], saved[id], id in pins))
         }
+        if (query.isBlank()) list.addView(buildMiniPill(pal, "Пользовательские скрипты", false, endMargin = 0) {
+            closeAll()
+            callbacks.onOpenUserScripts(false)
+        })
         if (query.isBlank()) list.addView(buildMiniPill(pal, "Установить по ссылке или ID", false, endMargin = 0) {
             val input = EditText(context).apply {
                 hint = "Ссылка, AMO slug или Chrome ID"

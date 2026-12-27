@@ -200,6 +200,24 @@ class BrowserCore(dbPath: String) {
         return env.optJSONObject("data") ?: JSONObject()
     }
 
+    fun inspectScript(code: String): JSONObject =
+        dispatch(JSONObject().put("cmd", "inspect_script").put("code", code)).getJSONObject("result")
+
+    fun listScripts(runtime: Boolean = false): JSONArray =
+        dispatch(JSONObject().put("cmd", "list_scripts").put("runtime", runtime)).getJSONArray("result")
+
+    fun installScript(code: String, source: String, replace: Long?) {
+        dispatch(JSONObject().put("cmd", "install_script").put("code", code)
+            .put("source", source).put("replace", replace ?: JSONObject.NULL))
+    }
+
+    fun changeScript(id: Long, enabled: Boolean?) {
+        val command = if (enabled == null) "delete_script" else "toggle_script"
+        dispatch(JSONObject().put("cmd", command).put("id", id).apply {
+            if (enabled != null) put("enabled", enabled)
+        })
+    }
+
     fun bootstrap(): BootstrapState {
         val data = dispatch(JSONObject().put("cmd", "bootstrap"))
         val theme = data.getJSONObject("theme")

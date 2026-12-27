@@ -39,6 +39,9 @@ import android.widget.ImageView
 import android.widget.LinearLayout
 import org.quell.browser.ui.PlumeSheet
 import org.quell.browser.net.StorePage
+import org.json.JSONArray
+import org.json.JSONObject
+import org.quell.browser.net.UserScriptSource
 import android.widget.ProgressBar
 import android.widget.ScrollView
 import android.widget.TextView
@@ -81,6 +84,7 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
         private const val REQ_ANDROID_PERMS = 3002
         private const val REQ_STORAGE_PERM = 3003
         private const val REQ_PICK_EXTENSION = 3004
+        private const val REQ_PICK_SCRIPT = 3009
         private const val REQ_AUTOFILL = 3005
     }
 
@@ -323,6 +327,10 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
             override fun listLiveExtensions(): List<UserExtensionInfo> = geckoHost.listUserExtensions()
             override fun onInstallExtensionInput(rawInput: String) = startExtensionInstallFromInput(rawInput)
             override fun onPickExtensionFile() = launchExtensionPicker()
+            override fun onOpenUserScripts(fromQuickPanel: Boolean) = showUserScripts {
+                if (fromQuickPanel) overlays.openExtensions()
+                else overlays.openPanel(QuellOverlays.PanelTab.EXTENSIONS)
+            }
             override fun onToggleExtension(extId: String, enabled: Boolean) = toggleUserExtension(extId, enabled)
             override fun onUninstallExtension(extId: String) = uninstallUserExtension(extId)
             override fun onTriggerExtensionAction(extId: String) {
@@ -421,6 +429,16 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
             if (isFullScreen) {
                 activeTab?.let { geckoHost.exitFullScreen(it.id) }
                 resetFullScreenIfNeeded()
+            }
+            if (UserScriptSource.isInstallLink(incoming)) {
+                if (isLaunch && boot != null && !boot.activeTab.url.isNullOrBlank()) {
+                    ensureGeckoViewAttached()
+                    geckoHost.applyEffects(listOf(EngineEffect.ActivateOrRestore(boot.activeTab.id))) {
+                        findTabById(it)
+                    }
+                }
+                onUserScriptLink(incoming)
+                return
             }
             val openNew = intent.getBooleanExtra("org.quell.browser.OPEN_NEW_TAB", false) ||
                 activeTab?.isPrivate == true
@@ -703,6 +721,14 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
                     }
                 }
             }
+        } else if (requestCode == REQ_PICK_SCRIPT && resultCode == RESULT_OK) {
+            val uri = data?.data ?: return
+            importUserScript {
+                require(uri.scheme == "content") { "Выберите файл через системный диалог" }
+                val code = contentResolver.openInputStream(uri)?.use(UserScriptSource::read)
+                    ?: error("Не удалось прочитать файл")
+                code to "file"
+            }
         } else if (requestCode == REQ_PICK_EXTENSION && resultCode == RESULT_OK) {
             val uri = data?.data ?: return
             startExtensionInstallFromUri(uri)
@@ -793,8 +819,194 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
         }
     }
 
-    private fun startExtensionInstallFromInput(rawInput: String) =
-        prepareExtension { ExtensionInstaller.prepareFromStoreInput(applicationContext, core, rawInput) }
+    private fun startExtensionInstallFromInput(rawInput: String) {
+        if (UserScriptSource.isInstallLink(rawInput)) onUserScriptLink(rawInput)
+        else prepareExtension { ExtensionInstaller.prepareFromStoreInput(applicationContext, core, rawInput) }
+    }
+
+    private var scriptImportRunning = false
+
+    override fun onUserScriptLink(uri: String): Boolean {
+        runOnUiThread { importUserScript { UserScriptSource.download(uri) } }
+        return true
+    }
+
+    override fun onUserScriptsReady() {
+        runOnUiThread { syncUserScripts() }
+    }
+
+    override fun onUserScriptStatus(failed: JSONArray) {
+        if (failed.length() == 0) return
+        runOnUiThread {
+            if (!isDestroyedFlag) scriptMessage("Gecko не смог применить некоторые скрипты. Проверьте правила адресов.")
+        }
+    }
+
+    private fun syncUserScripts() {
+        if (isDestroyedFlag || !::geckoHost.isInitialized || !core.isOpen()) return
+        bgExecutor.execute {
+            val result = runCatching { core.listScripts(runtime = true) }
+            runOnUiThread {
+                if (isDestroyedFlag || !core.isOpen()) return@runOnUiThread
+                result.onSuccess { geckoHost.pushUserScripts(it) }
+                    .onFailure { scriptMessage("Не удалось загрузить сохранённые скрипты") }
+            }
+        }
+    }
+
+    private fun scriptMessage(text: String) {
+        Toast.makeText(this, text, Toast.LENGTH_LONG).show()
+    }
+
+    private fun scriptError(error: Throwable) {
+        val text = error.message.orEmpty()
+        val safeMessage = text.removePrefix("Rust core error: ")
+        scriptMessage(GeckoHost.stripControlsAndBidi(safeMessage.ifBlank { "Не удалось открыть скрипт" }, 200))
+    }
+
+    private fun importUserScript(read: () -> Pair<String, String>) {
+        if (isDestroyedFlag || isFinishing) return
+        if (activeTab?.isPrivate == true) {
+            scriptMessage("Устанавливайте скрипты в обычной вкладке")
+            return
+        }
+        if (scriptImportRunning) return
+        scriptImportRunning = true
+        val originTab = activeTab?.id
+        scriptMessage("Проверяем скрипт…")
+        downloadExecutor.execute {
+            val result = runCatching {
+                val (sourceCode, source) = read()
+                Triple(sourceCode, source, core.inspectScript(sourceCode))
+            }
+            runOnUiThread {
+                scriptImportRunning = false
+                if (isDestroyedFlag || isFinishing || activeTab?.id != originTab || activeTab?.isPrivate == true) return@runOnUiThread
+                result.onSuccess { (code, source, preview) -> confirmUserScript(code, source, preview) }
+                    .onFailure(::scriptError)
+            }
+        }
+    }
+
+    private fun confirmUserScript(code: String, source: String, preview: JSONObject) {
+        val meta = preview.getJSONObject("meta")
+        val existing = preview.optJSONObject("existing")
+        val replace = existing?.getLong("id")
+        fun showConfirmation() {
+            val panel = sheet(if (replace == null) "Установить скрипт?" else "Заменить скрипт?")
+            panel.caption(meta.getString("name") + meta.optString("version").let { if (it.isBlank()) "" else " · $it" })
+            panel.caption(if (source == "file") "Источник — локальный файл" else "Источник — $source")
+            if (existing != null && existing.optString("source") != source) {
+                panel.caption("Прежний источник — " + existing.optString("source"))
+            }
+            fun permissions(title: String, key: String) {
+                val list = meta.optJSONArray(key) ?: return
+                if (list.length() == 0) return
+                panel.row("$title · ${list.length()}", R.drawable.ic_globe, list.getString(0)) {
+                    val details = sheet(title)
+                    details.backButton(::showConfirmation)
+                    details.caption((0 until list.length()).joinToString("\n") { list.getString(it) })
+                    details.show(full = true)
+                }
+            }
+            permissions("Доступ к страницам", "matches")
+            permissions("Сетевые запросы", "connect")
+            permissions("Функции скрипта", "grants")
+            panel.caption("Скрипт сможет читать и изменять страницы в обычных вкладках и отправлять данные на указанные серверы.")
+            panel.row("Посмотреть код", R.drawable.ic_file) {
+                val codePanel = sheet("Исходный код")
+                codePanel.backButton(::showConfirmation)
+                codePanel.caption(code.take(24_000) + if (code.length > 24_000) "\n… Показаны первые 24 000 символов" else "")
+                codePanel.show(full = true)
+            }
+            panel.row(if (replace == null) "Установить" else "Заменить", R.drawable.ic_plus) {
+                bgExecutor.execute {
+                    val result = runCatching { core.installScript(code, source, replace) }
+                    runOnUiThread {
+                        if (isDestroyedFlag || !core.isOpen()) return@runOnUiThread
+                        result.onSuccess {
+                            syncUserScripts()
+                            scriptMessage("Скрипт сохранён. Чтобы применить его, обновите страницу.")
+                        }.onFailure(::scriptError)
+                    }
+                }
+            }
+            panel.show()
+        }
+        showConfirmation()
+    }
+
+    private fun showUserScripts(onBack: () -> Unit) {
+        if (isDestroyedFlag) return
+        val entries = runCatching { core.listScripts() }.getOrElse { scriptError(it); return }
+        val panel = sheet("Скрипты")
+        panel.backButton(onBack)
+        panel.row("Добавить по ссылке", R.drawable.ic_globe, "Ссылка HTTPS на скрипт") { showUserScriptUrlInput(onBack) }
+        panel.row("Импорт из файла", R.drawable.ic_file, "Файл .user.js") {
+            try {
+                @Suppress("DEPRECATION")
+                startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                    addCategory(Intent.CATEGORY_OPENABLE)
+                    type = "*/*"
+                }, REQ_PICK_SCRIPT)
+            } catch (_: Exception) {
+                scriptMessage("Не найден файловый менеджер")
+            }
+        }
+        panel.divider()
+        if (entries.length() == 0) panel.caption("Установленных скриптов пока нет")
+        for (index in 0 until entries.length()) {
+            val script = entries.getJSONObject(index)
+            val id = script.getLong("id")
+            val name = script.getString("name")
+            val matches = script.getJSONArray("matches")
+            val detail = (0 until minOf(matches.length(), 2)).joinToString("\n") { matches.getString(it) } +
+                if (matches.length() > 2) "\nи ещё ${matches.length() - 2}" else ""
+            panel.switchRow(name, R.drawable.ic_file, script.getBoolean("enabled"), detail, onLabelClick = {
+                val options = sheet(name)
+                options.backButton { showUserScripts(onBack) }
+                options.caption("Источник — " + script.getString("source").let { if (it == "file") "локальный файл" else it })
+                options.row("Удалить скрипт", R.drawable.ic_trash, danger = true) {
+                    val dialog = AlertDialog.Builder(this).setTitle("Удалить скрипт?")
+                        .setMessage(name).setNegativeButton("Отмена") { _, _ -> showUserScripts(onBack) }
+                        .setPositiveButton("Удалить") { _, _ ->
+                            updateUserScript(id, null)
+                            showUserScripts(onBack)
+                        }.create()
+                    activeDialogs.add(dialog)
+                    dialog.show()
+                }
+                options.show()
+            }) {
+                updateUserScript(id, it)
+                showUserScripts(onBack)
+            }
+        }
+        panel.show(full = true)
+    }
+
+    private fun updateUserScript(id: Long, enabled: Boolean?) {
+        runCatching { core.changeScript(id, enabled) }.onSuccess { syncUserScripts() }.onFailure(::scriptError)
+    }
+
+    private fun showUserScriptUrlInput(onBack: () -> Unit) {
+        val field = EditText(this).apply {
+            hint = "https://…/script.user.js"
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
+            isSingleLine = true
+            importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO
+            isSaveEnabled = false
+        }
+        val dialog = AlertDialog.Builder(this).setTitle("Ссылка на скрипт").setView(field)
+            .setNegativeButton("Назад") { _, _ -> showUserScripts(onBack) }
+            .setPositiveButton("Проверить") { _, _ ->
+                val url = field.text.toString().trim()
+                importUserScript { UserScriptSource.download(url) }
+            }.create()
+        if (activeTab?.isPrivate == true) dialog.window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        activeDialogs.add(dialog)
+        dialog.show()
+    }
 
     private fun startExtensionInstallFromUri(uri: Uri) =
         prepareExtension { ExtensionInstaller.prepareFromLocalUri(applicationContext, core, uri) }
@@ -2154,6 +2366,9 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
                 PlumeSheet.GroupRow("Пароли", R.drawable.ic_key, "Логины, импорт и экспорт CSV") {
                     startActivity(Intent(this, org.quell.browser.passwords.PasswordActivity::class.java))
                 },
+                PlumeSheet.GroupRow("Пользовательские скрипты", R.drawable.ic_file, "Установка и управление") {
+                    showUserScripts(backToSettings)
+                },
                 PlumeSheet.GroupRow("Расширения", R.drawable.ic_modules) {
                     closeFindBar()
                     overlays.openPanel(QuellOverlays.PanelTab.EXTENSIONS, backToSettings)
@@ -2628,38 +2843,19 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
         val includeHistory = !(activeTab?.isPrivate == true && privacyConfig.privateHideHistorySuggestions)
         val items = core.querySuggestions(prefix, 8, includeHistory = includeHistory)
         suggestionsList.removeAllViews()
-        if (items.isEmpty()) return
-
-        val total = items.size
-        for (i in 0 until total) {
-            suggestionsList.addView(buildSuggestionBlock(items[i], i, total))
-        }
+        for (item in items) suggestionsList.addView(buildSuggestionRow(item))
     }
 
-    private fun buildSuggestionBlock(item: SuggestionItem, index: Int, total: Int): View {
+    private fun buildSuggestionRow(item: SuggestionItem): View {
         val pal = ThemePalette.from(themeConfig)
-        val rBig = dp(18).toFloat()
-        val rSmall = dp(4).toFloat()
-        val radii = when {
-            total == 1 -> floatArrayOf(rBig, rBig, rBig, rBig, rBig, rBig, rBig, rBig)
-            index == 0 -> floatArrayOf(rBig, rBig, rBig, rBig, rSmall, rSmall, rSmall, rSmall)
-            index == total - 1 -> floatArrayOf(rSmall, rSmall, rSmall, rSmall, rBig, rBig, rBig, rBig)
-            else -> floatArrayOf(rSmall, rSmall, rSmall, rSmall, rSmall, rSmall, rSmall, rSmall)
-        }
-        val bg = GradientDrawable().apply {
-            setColor(pal.cardFill)
-            cornerRadii = radii
-            setStroke(dp(1), pal.dividerStrong)
-        }
         val row = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            background = bg
             setPadding(dp(16), 0, dp(14), 0)
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 dp(52)
-            ).apply { if (index > 0) topMargin = dp(3) }
+            )
             setOnClickListener {
                 closeSearchOverlay()
                 navigateInput(item.url)
@@ -2700,6 +2896,10 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
 
     private fun navigateInput(rawInput: String) {
         val tab = activeTab ?: return
+        if (UserScriptSource.isInstallLink(rawInput.trim())) {
+            onUserScriptLink(rawInput.trim())
+            return
+        }
         val result = core.resolveAndNavigate(tab.id, rawInput)
         if (result.kind == "blocked" || result.url.isNullOrEmpty()) {
             Toast.makeText(
@@ -3664,7 +3864,8 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
             toolbarCrop.set(0, statusBarInsetPx + hidden, topBar.width, topBar.height)
             topBar.clipBounds = toolbarCrop
         }
-        topBar.alpha = if (max == 0) 1f else 1f - topBarOffsetPx / max
+        val shown = if (max == 0) 1f else 1f - topBarOffsetPx / max
+        topBar.alpha = 0.65f * shown + 0.35f * shown * shown * (3f - 2f * shown)
         pageProgress.translationY = -minOf(topBarOffsetPx, dp(60).toFloat())
         val gv = geckoView ?: return
         val visible = max - hidden
@@ -3692,9 +3893,10 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
         toolbarSnap?.cancel()
         if (topBarOffsetPx == target) return
         snapTarget = target
+        val remaining = kotlin.math.abs(target - topBarOffsetPx) / toolbarMaxPx.coerceAtLeast(1)
         toolbarSnap = ValueAnimator.ofFloat(topBarOffsetPx, target).apply {
-            duration = 140
-            interpolator = android.view.animation.DecelerateInterpolator()
+            duration = (120 + 100 * remaining).toLong()
+            interpolator = android.view.animation.PathInterpolator(0.2f, 0.05f, 0.25f, 1f)
             addUpdateListener { applyToolbarOffset(it.animatedValue as Float) }
             start()
         }
@@ -3824,6 +4026,9 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
                         pullTracking = false
                         draggingToolbar = themeConfig.autoHideToolbar && toolbarMaxPx > 0 &&
                             geckoView?.shouldPinOnScreen() != true
+                        if (draggingToolbar) {
+                            lastTouchY = pullStartY + if (dy > 0f) slop else -slop
+                        }
                     }
                 }
                 if (pullActive) {
@@ -4027,6 +4232,10 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
     ) {
         runOnUiThread {
             if (isDestroyedFlag || !core.isOpen()) return@runOnUiThread
+            if (!isPrivate && UserScriptSource.isInstallLink(url)) {
+                onUserScriptLink(url)
+                return@runOnUiThread
+            }
             val isHttp = url.startsWith("http://", ignoreCase = true)
             if (isHttp && privacyConfig.httpsOnly && !isLocalHttpUrl(url)) {
                 Toast.makeText(this, "HTTPS-Only: небезопасная HTTP-загрузка заблокирована", Toast.LENGTH_LONG).show()

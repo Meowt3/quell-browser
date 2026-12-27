@@ -2,7 +2,9 @@ package org.quell.browser.gecko
 
 import android.content.Context
 import android.net.Uri
+import org.json.JSONArray
 import org.json.JSONObject
+import org.quell.browser.net.UserScriptSource
 import org.mozilla.geckoview.AllowOrDeny
 import org.mozilla.geckoview.ContentBlocking
 import org.mozilla.geckoview.GeckoResult
@@ -59,6 +61,9 @@ class GeckoHost(
         fun onOpenNewTabRequest(url: String, isPrivate: Boolean): Long
         fun onFullScreen(tabId: Long, fullScreen: Boolean)
         fun onContentProcessKilled(tabId: Long)
+        fun onUserScriptLink(uri: String): Boolean
+        fun onUserScriptStatus(failed: JSONArray)
+        fun onUserScriptsReady()
         fun onExternalScheme(uri: String, isPrivate: Boolean): Boolean
         fun onAudioStateChanged(tabId: Long, isPlaying: Boolean)
         fun shouldBlockSubframe(tabId: Long, url: String, triggerUri: String?): Boolean
@@ -492,6 +497,14 @@ class GeckoHost(
         pushShieldConfigToPort(shieldPort, config)
     }
 
+    fun pushUserScripts(scripts: JSONArray) {
+        try {
+            shieldPort?.postMessage(JSONObject().put("type", "user_scripts").put("items", scripts))
+        } catch (_: Exception) {
+            android.util.Log.w("QuellDiag", "Could not sync user scripts")
+        }
+    }
+
     fun pushStoreState(state: JSONObject) {
         latestStoreState = if (state.optBoolean("isPrivate", true)) null else state
         pushStoreStateToPort(shieldPort, state)
@@ -826,6 +839,10 @@ class GeckoHost(
                 request: GeckoSession.NavigationDelegate.LoadRequest
             ): GeckoResult<AllowOrDeny> {
                 val uri = request.uri
+                if (attachedTabId == tabId && request.hasUserGesture && UserScriptSource.isInstallLink(uri) &&
+                    callbacks.onUserScriptLink(uri)) {
+                    return GeckoResult.fromValue(AllowOrDeny.DENY)
+                }
                 val lowerUri = uri.lowercase()
                 if (request.hasUserGesture && (lowerUri.startsWith("mailto:") || lowerUri.startsWith("tel:") || lowerUri.startsWith("sms:"))) {
                     if (callbacks.onExternalScheme(uri, s.settings.usePrivateMode)) {
@@ -1608,6 +1625,13 @@ class GeckoHost(
                                                         pushShieldConfigToPort(p, latestShieldConfig)
                                                     }
                                                     latestStoreState?.let { pushStoreStateToPort(p, it) }
+                                                    activeCallbacks?.onUserScriptsReady()
+                                                }
+                                                "script_status" -> {
+                                                    if (shieldPort === p) obj.optJSONArray("failed")?.let { failures ->
+                                                        android.util.Log.i("QuellDiag", "userscripts: registration errors=${failures.length()}")
+                                                        activeCallbacks?.onUserScriptStatus(failures)
+                                                    }
                                                 }
                                                 "store_page_ready" -> {
                                                     if (obj.opt("isPrivate") !is Boolean) return

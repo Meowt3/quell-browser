@@ -365,6 +365,7 @@ function buildCosmeticResponse(rawHost, isIncognito) {
 
 browser.runtime.onMessage.addListener((msg, sender) => {
   if (!msg || !sender || sender.id !== browser.runtime.id) return undefined;
+  if (msg.type === "script_call") return handleScriptCall(msg, sender);
   if (msg.type === "debug" && msg.msg) {
     if (sender.tab && sender.tab.incognito === false) sendDebug(`cs: ${String(msg.msg).slice(0, 240)}`);
     return undefined;
@@ -491,6 +492,10 @@ function connectToApp() {
       if (msg && msg.type === "config") {
         reconnectDelayMs = 500;
         applyConfig(msg.config);
+      } else if (msg?.type === "user_scripts" && Array.isArray(msg.items)) {
+        applyUserScripts(msg.items).then(failed => {
+          if (port === nativePort) port.postMessage({type:"script_status", failed});
+        }).catch(() => {});
       } else if (msg && msg.type === "store_state" && msg.state && typeof msg.state === "object") {
         broadcastStoreState(msg.state);
       } else if (msg?.type === "autofill_cancel" && Number.isInteger(msg.webTab)) {

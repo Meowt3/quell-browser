@@ -1,3 +1,4 @@
+pub mod userscripts;
 use anyhow::{Context, Result};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
@@ -173,6 +174,13 @@ impl Storage {
             PRAGMA temp_store = MEMORY;
             PRAGMA cache_size = -2000;
 
+            CREATE TABLE IF NOT EXISTS user_scripts (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL, namespace TEXT NOT NULL, meta TEXT NOT NULL,
+                source TEXT NOT NULL, code TEXT NOT NULL,
+                enabled INTEGER NOT NULL DEFAULT 1, revision INTEGER NOT NULL DEFAULT 1,
+                UNIQUE (name, namespace)
+            );
             CREATE TABLE IF NOT EXISTS tabs (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 url TEXT,

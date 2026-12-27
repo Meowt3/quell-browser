@@ -370,7 +370,7 @@ pub fn verify_and_convert_crx(
     store_id: Option<&str>,
 ) -> Result<CrxConversionReport> {
     let raw = read_bounded_file(crx_path, MAX_CRX_FILE_BYTES)?;
-    let verified = verify_crx3_bytes(&raw)?;
+    let verified = verify_crx3_bytes(&raw, store_id)?;
     if let Some(id) = store_id {
         if id != verified.chrome_id || !verified.publisher_verified {
             bail!("Не подтверждены ID и подпись издателя Chrome Web Store");
@@ -649,7 +649,7 @@ struct ParsedCrxHeader<'a> {
     signed_header_data: Option<&'a [u8]>,
 }
 
-fn verify_crx3_bytes(raw: &[u8]) -> Result<VerifiedCrx3<'_>> {
+fn verify_crx3_bytes<'a>(raw: &'a [u8], store_id: Option<&str>) -> Result<VerifiedCrx3<'a>> {
     if raw.len() < 12 {
         bail!("CRX3 file too short");
     }
@@ -690,23 +690,6 @@ fn verify_crx3_bytes(raw: &[u8]) -> Result<VerifiedCrx3<'_>> {
     let mut matched_author_key = false;
     let mut publisher_verified = false;
 
-    for (pub_der, sig_bytes) in &header.rsa_proofs {
-        if verify_rsa_crx3_proof(
-            pub_der,
-            sig_bytes,
-            &signed_len_le,
-            signed_header_data,
-            zip_bytes,
-        ) {
-            valid_proofs += 1;
-            let pk_hash = Sha256::digest(pub_der);
-            publisher_verified |= hex_lower(&pk_hash) == CWS_PUBLISHER_SHA256;
-            if &pk_hash[..16] == crx_id_bytes {
-                matched_author_key = true;
-            }
-        }
-    }
-
     for (pub_der, sig_bytes) in &header.ecdsa_proofs {
         if verify_ecdsa_crx3_proof(
             pub_der,
@@ -724,12 +707,35 @@ fn verify_crx3_bytes(raw: &[u8]) -> Result<VerifiedCrx3<'_>> {
         }
     }
 
+    // Legacy author IDs exist in the Web Store. Authenticate the full payload
+    // with the pinned publisher key and check the requested ID first. Local
+    // files and unrelated proofs still require a modern standalone key.
+    let chrome_id = encode_chrome_id(crx_id_bytes);
+    let authenticated_store = publisher_verified && store_id == Some(chrome_id.as_str());
+    for (pub_der, sig_bytes) in &header.rsa_proofs {
+        if verify_rsa_crx3_proof(
+            pub_der,
+            sig_bytes,
+            &signed_len_le,
+            signed_header_data,
+            zip_bytes,
+            authenticated_store && &Sha256::digest(pub_der)[..16] == crx_id_bytes,
+        ) {
+            valid_proofs += 1;
+            let pk_hash = Sha256::digest(pub_der);
+            publisher_verified |= hex_lower(&pk_hash) == CWS_PUBLISHER_SHA256;
+            if &pk_hash[..16] == crx_id_bytes {
+                matched_author_key = true;
+            }
+        }
+    }
+
     if valid_proofs == 0 || !matched_author_key {
         bail!("CRX3 cryptographic signature verification failed (invalid signature or crx_id mismatch)");
     }
 
     Ok(VerifiedCrx3 {
-        chrome_id: encode_chrome_id(crx_id_bytes),
+        chrome_id,
         valid_proofs,
         publisher_verified,
         zip_bytes,
@@ -742,11 +748,12 @@ fn verify_rsa_crx3_proof(
     signed_len_le: &[u8; 4],
     signed_header_data: &[u8],
     zip_bytes: &[u8],
+    authenticated_store_author: bool,
 ) -> bool {
     let Ok(pub_key) = RsaPublicKey::from_public_key_der(pub_der) else {
         return false;
     };
-    if pub_key.size() * 8 < 2048 {
+    if pub_key.n().bit_width() < 2048 && !(authenticated_store_author && pub_key.n().bit_width() == 1024) {
         return false;
     }
     let Ok(sig) = RsaSignature::try_from(sig_bytes) else {
@@ -1383,10 +1390,11 @@ mod tests {
         assert!(out_zip.by_name(QUELL_CHROME_SHIM_NAME).is_ok());
 
         // 2. RSA-2048 CRX3 (and reject weak RSA-1024)
-        let (crx_rsa_weak, _) = build_signed_crx3_rsa(&zip_bytes, 1024);
+        let (crx_rsa_weak, weak_id) = build_signed_crx3_rsa(&zip_bytes, 1024);
         let weak_path = dir.path().join("rsa_weak.crx");
         fs::write(&weak_path, &crx_rsa_weak).unwrap();
         assert!(verify_and_convert_crx(&weak_path, dir.path(), None).is_err());
+        assert!(verify_and_convert_crx(&weak_path, dir.path(), Some(&weak_id)).is_err());
 
         let (crx_rsa, expected_rsa_id) = build_signed_crx3_rsa(&zip_bytes, 2048);
         let rsa_path = dir.path().join("rsa.crx");

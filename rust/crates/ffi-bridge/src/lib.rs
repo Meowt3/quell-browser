@@ -144,6 +144,11 @@ pub enum Command {
         #[serde(default)]
         is_private: bool,
     },
+    InspectScript { code: String },
+    InstallScript { code: String, source: String, replace: Option<i64> },
+    ListScripts { runtime: bool },
+    ToggleScript { id: i64, enabled: bool },
+    DeleteScript { id: i64 },
     GetShieldState {
         host: Option<String>,
     },
@@ -215,6 +220,7 @@ pub enum Command {
 #[derive(Debug, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ResponseData {
+    UserScripts { result: serde_json::Value },
     Preferences { preferences: BrowserPreferences },
     Bootstrap {
         active_tab: TabRecord,
@@ -868,6 +874,23 @@ impl QuellCore {
                     outcome,
                     total_blocked: self.shield_total_blocked,
                 })
+            }
+            Command::InspectScript { code } => Ok(ResponseData::UserScripts {
+                result: self.storage.inspect_script(&code)?,
+            }),
+            Command::InstallScript { code, source, replace } => Ok(ResponseData::UserScripts {
+                result: self.storage.install_script(&code, &source, replace)?.into(),
+            }),
+            Command::ListScripts { runtime } => Ok(ResponseData::UserScripts {
+                result: serde_json::Value::Array(self.storage.scripts(runtime)?),
+            }),
+            Command::ToggleScript { id, enabled } => {
+                self.storage.change_script(id, Some(enabled))?;
+                Ok(ResponseData::UserScripts { result: id.into() })
+            }
+            Command::DeleteScript { id } => {
+                self.storage.change_script(id, None)?;
+                Ok(ResponseData::UserScripts { result: id.into() })
             }
             Command::GetShieldState { host } => Ok(self.build_shield_state(host.as_deref())),
             Command::ToggleShieldGlobal => {
