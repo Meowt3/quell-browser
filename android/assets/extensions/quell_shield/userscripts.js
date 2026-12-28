@@ -18,12 +18,16 @@ function isBlockedConnectHost(hostname) {
   return BLOCKED_CONNECT_SUFFIXES.some(sfx => h.endsWith(sfx));
 }
 
-function connectHostAllowed(hostname, connectList) {
+function connectHostAllowed(hostname, connectList, selfHost = null) {
   const h = hostname.toLowerCase().replace(/\.+$/, "");
   if (isBlockedConnectHost(h)) return false;
+  const selfNorm = typeof selfHost === "string" ? selfHost.toLowerCase().replace(/\.+$/, "") : "";
   return (connectList || []).some(raw => {
     const domain = String(raw || "").toLowerCase().replace(/\.+$/, "");
     if (!domain) return false;
+    if (domain === "self") {
+      return Boolean(selfNorm) && !isBlockedConnectHost(selfNorm) && h === selfNorm;
+    }
     if (domain.startsWith("*.")) {
       const base = domain.slice(2);
       if (!base || base.includes("*")) return false;
@@ -58,7 +62,7 @@ function encodeScriptBytes(bytes) {
   return btoa(chunks.join(""));
 }
 
-async function scriptRequest(script, request, callerKey = "0:0") {
+async function scriptRequest(script, request, callerKey = "0:0", selfHost = null) {
   const allowed = (...names) => names.some(name => script.grants.includes(name));
   if (request.op === "xhr_abort") {
     const key = script.id + ":" + callerKey + ":" + String(request.reqId || "");
@@ -73,7 +77,7 @@ async function scriptRequest(script, request, callerKey = "0:0") {
     if (!allowed("GM_xmlhttpRequest", "GM.xmlHttpRequest", "GM.xmlhttpRequest")) throw Error("grant");
     const url = new URL(request.url);
     if (url.protocol !== "https:" || url.port || url.username || url.password ||
-        !connectHostAllowed(url.hostname, script.connect)) throw Error("domain");
+        !connectHostAllowed(url.hostname, script.connect, selfHost)) throw Error("domain");
     const method = String(request.method || "GET").toUpperCase();
     if (!["GET", "HEAD", "POST", "PUT", "DELETE", "PATCH"].includes(method)) throw Error("method");
     script.activeXhr = script.activeXhr || 0;
@@ -134,16 +138,33 @@ async function scriptRequest(script, request, callerKey = "0:0") {
   const store = "quell.script." + script.id;
   const reading = request.op === "read";
   if (reading && !allowed("GM_getValue", "GM.getValue", "GM_getValues", "GM.getValues", "GM_listValues", "GM.listValues")) throw Error("grant");
-  if (request.op === "set" && !allowed("GM_setValue", "GM.setValue")) throw Error("grant");
-  if (request.op === "delete" && !allowed("GM_deleteValue", "GM.deleteValue")) throw Error("grant");
-  if (!["read", "set", "delete"].includes(request.op)) throw Error("operation");
+  if (request.op === "set" && !allowed("GM_setValue", "GM.setValue", "GM_setValues", "GM.setValues")) throw Error("grant");
+  if (request.op === "set_many" && !allowed("GM_setValues", "GM.setValues")) throw Error("grant");
+  if (request.op === "delete" && !allowed("GM_deleteValue", "GM.deleteValue", "GM_deleteValues", "GM.deleteValues")) throw Error("grant");
+  if (request.op === "delete_many" && !allowed("GM_deleteValues", "GM.deleteValues")) throw Error("grant");
+  if (!["read", "set", "set_many", "delete", "delete_many"].includes(request.op)) throw Error("operation");
   const values = Object.assign(Object.create(null), (await browser.storage.local.get(store))[store]);
   if (reading) return values;
-  if (typeof request.key !== "string" || request.key.length > 512 || FORBIDDEN_STORE_KEYS.has(request.key)) {
-    throw Error("key");
+  if (request.op === "set_many") {
+    if (!request.entries || typeof request.entries !== "object" || Array.isArray(request.entries)) throw Error("entries");
+    for (const [k, v] of Object.entries(request.entries)) {
+      if (typeof k !== "string" || k.length > 512 || FORBIDDEN_STORE_KEYS.has(k)) throw Error("key");
+      if (v === undefined) delete values[k];
+      else values[k] = v;
+    }
+  } else if (request.op === "delete_many") {
+    if (!Array.isArray(request.keys)) throw Error("keys");
+    for (const k of request.keys) {
+      if (typeof k !== "string" || k.length > 512 || FORBIDDEN_STORE_KEYS.has(k)) throw Error("key");
+      delete values[k];
+    }
+  } else {
+    if (typeof request.key !== "string" || request.key.length > 512 || FORBIDDEN_STORE_KEYS.has(request.key)) {
+      throw Error("key");
+    }
+    if (request.op === "delete" || request.value === undefined) delete values[request.key];
+    else values[request.key] = request.value;
   }
-  if (request.op === "delete" || request.value === undefined) delete values[request.key];
-  else values[request.key] = request.value;
   if (utf8ByteLength(JSON.stringify(values)) > 512 * 1024) throw Error("storage size");
   await browser.storage.local.set({ [store]: values });
   return true;
@@ -156,20 +177,28 @@ async function handleScriptCall(msg, sender) {
   const request = JSON.parse(msg.payload);
   if (!Number.isInteger(sender.tab.id) || typeof msg.instance !== "string" || !msg.instance) throw Error("caller");
   const callerKey = sender.tab.id + ":" + (sender.frameId ?? 0) + ":" + msg.instance;
+  let selfHost = null;
+  try {
+    const rawOrigin = sender.url || sender.tab?.url;
+    if (typeof rawOrigin === "string") {
+      const parsed = new URL(rawOrigin);
+      if (parsed.protocol === "https:") selfHost = parsed.hostname;
+    }
+  } catch (_) {}
   if (request.op === "xhr_abort") {
     if (msg.payload.length > MAX_NON_XHR_PAYLOAD_CHARS) throw Error("payload size");
-    return JSON.stringify(await scriptRequest(script, request, callerKey));
+    return JSON.stringify(await scriptRequest(script, request, callerKey, selfHost));
   }
   if (request.op !== "xhr") {
     if (msg.payload.length > MAX_NON_XHR_PAYLOAD_CHARS) throw Error("payload size");
     script.queueDepth = script.queueDepth || 0;
     if (script.queueDepth >= MAX_SCRIPT_QUEUE) throw Error("queue full");
     script.queueDepth += 1;
-    const job = script.queue.catch(() => {}).then(() => scriptRequest(script, request, callerKey));
+    const job = script.queue.catch(() => {}).then(() => scriptRequest(script, request, callerKey, selfHost));
     script.queue = job.then(() => {}, () => {}).finally(() => { script.queueDepth = Math.max(0, script.queueDepth - 1); });
     return JSON.stringify(await job);
   }
-  const result = await scriptRequest(script, request, callerKey);
+  const result = await scriptRequest(script, request, callerKey, selfHost);
   if (result.timedOut || result.aborted) return JSON.stringify(result);
   const bytes = new Uint8Array(await result.body.arrayBuffer());
   result.body = encodeScriptBytes(bytes);
@@ -264,7 +293,76 @@ function installScriptGlobals(info, encodeBytes, decodeBytes) {
     else document.addEventListener("DOMContentLoaded", () => (document.head || document.documentElement)?.appendChild(node), { once: true });
     return node;
   });
+  expose("addElement", "addElement", (parentOrTag, tagOrAttrs, maybeAttrs) => {
+    const hasParent = parentOrTag && typeof parentOrTag === "object" && typeof parentOrTag.appendChild === "function";
+    const parent = hasParent ? parentOrTag : (document.head || document.documentElement || document.body);
+    const tag = String(hasParent ? tagOrAttrs : parentOrTag);
+    const attrs = (hasParent ? maybeAttrs : tagOrAttrs) || {};
+    const node = document.createElement(tag);
+    if (attrs && typeof attrs === "object") {
+      for (const [k, v] of Object.entries(attrs)) {
+        if (v == null) continue;
+        if (k === "textContent") node.textContent = String(v);
+        else node.setAttribute(k, String(v));
+      }
+    }
+    if (parent) parent.appendChild(node);
+    else document.addEventListener("DOMContentLoaded", () => (document.head || document.documentElement)?.appendChild(node), { once: true });
+    return node;
+  });
   expose("log", "log", (...args) => console.log(...args));
+  const menuCommands = new Map();
+  let menuSeq = 0;
+  expose("registerMenuCommand", "registerMenuCommand", (caption, fn) => {
+    const id = ++menuSeq;
+    menuCommands.set(id, { caption: String(caption ?? ""), fn });
+    return id;
+  });
+  expose("unregisterMenuCommand", "unregisterMenuCommand", id => {
+    menuCommands.delete(id);
+  });
+  expose("setClipboard", "setClipboard", data => {
+    const text = String(data ?? "");
+    if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+      return navigator.clipboard.writeText(text).catch(() => {});
+    }
+    return undefined;
+  });
+  expose("openInTab", "openInTab", url => {
+    const resolved = new URL(String(url), typeof location !== "undefined" ? location.href : "https://invalid/");
+    if (resolved.protocol !== "https:" && resolved.protocol !== "http:") throw Error("url");
+    const win = typeof window !== "undefined" && typeof window.open === "function"
+      ? window.open(resolved.href, "_blank", "noopener,noreferrer")
+      : null;
+    return {
+      get closed() { return win ? Boolean(win.closed) : true; },
+      close() { try { win?.close?.(); } catch (_) {} }
+    };
+  });
+  if (grants.includes("window.onurlchange") && typeof window !== "undefined" && typeof location !== "undefined") {
+    try {
+      if (window.onurlchange === undefined) window.onurlchange = null;
+      let lastHref = location.href;
+      const emitUrlChange = () => {
+        const next = location.href;
+        if (next === lastHref) return;
+        lastHref = next;
+        const payload = { url: next };
+        try {
+          if (typeof window.onurlchange === "function") window.onurlchange(payload);
+        } catch (_) {}
+        try {
+          if (typeof window.dispatchEvent === "function" && typeof CustomEvent === "function") {
+            window.dispatchEvent(new CustomEvent("urlchange", { detail: payload }));
+          }
+        } catch (_) {}
+      };
+      if (typeof window.addEventListener === "function") {
+        window.addEventListener("popstate", emitUrlChange);
+        window.addEventListener("hashchange", emitUrlChange);
+      }
+    } catch (_) {}
+  }
   expose("notification", "notification", options => {
     const obj = options && typeof options === "object" ? options : null;
     const title = obj?.title ? String(obj.title).slice(0, 80) + ": " : "";
@@ -327,6 +425,25 @@ function installScriptGlobals(info, encodeBytes, decodeBytes) {
     await refreshValues();
     return Object.keys(values);
   };
+  const valueListeners = new Map();
+  let listenerSeq = 0;
+  function notifyValueListeners(key, oldVal, newVal) {
+    if (oldVal === newVal) return;
+    for (const entry of valueListeners.values()) {
+      if (entry.key === key) {
+        try { entry.fn(key, oldVal, newVal, false); } catch (_) {}
+      }
+    }
+  }
+  expose("addValueChangeListener", "addValueChangeListener", (key, fn) => {
+    if (typeof fn !== "function") return 0;
+    const id = ++listenerSeq;
+    valueListeners.set(id, { key: String(key), fn });
+    return id;
+  });
+  expose("removeValueChangeListener", "removeValueChangeListener", id => {
+    valueListeners.delete(id);
+  });
   expose("setValue", "setValue", (key, value) => {
     if (key === "__proto__" || key === "constructor" || key === "prototype") return Promise.reject(Error("key"));
     const hadPrev = Object.hasOwn(values, key);
@@ -335,10 +452,39 @@ function installScriptGlobals(info, encodeBytes, decodeBytes) {
     keySeq[key] = seq;
     if (value === undefined) delete values[key];
     else values[key] = value;
+    notifyValueListeners(key, prev, value);
     return call({ op: "set", key, value }).catch(err => {
       if (keySeq[key] === seq) {
         if (hadPrev) values[key] = prev;
         else delete values[key];
+      }
+      throw err;
+    });
+  });
+  expose("setValues", "setValues", map => {
+    if (!map || typeof map !== "object" || Array.isArray(map)) return Promise.reject(Error("entries"));
+    const entries = Object.create(null);
+    const rollback = [];
+    for (const [k, v] of Object.entries(map)) {
+      if (k === "__proto__" || k === "constructor" || k === "prototype") return Promise.reject(Error("key"));
+      entries[k] = v;
+    }
+    for (const [k, v] of Object.entries(entries)) {
+      const hadPrev = Object.hasOwn(values, k);
+      const prev = values[k];
+      const seq = (keySeq[k] || 0) + 1;
+      keySeq[k] = seq;
+      rollback.push([k, hadPrev, prev, seq]);
+      if (v === undefined) delete values[k];
+      else values[k] = v;
+      notifyValueListeners(k, prev, v);
+    }
+    return call({ op: "set_many", entries }).catch(err => {
+      for (const [k, hadPrev, prev, seq] of rollback) {
+        if (keySeq[k] === seq) {
+          if (hadPrev) values[k] = prev;
+          else delete values[k];
+        }
       }
       throw err;
     });
@@ -350,8 +496,33 @@ function installScriptGlobals(info, encodeBytes, decodeBytes) {
     const seq = (keySeq[key] || 0) + 1;
     keySeq[key] = seq;
     delete values[key];
+    if (hadPrev) notifyValueListeners(key, prev, undefined);
     return call({ op: "delete", key }).catch(err => {
       if (keySeq[key] === seq && hadPrev) values[key] = prev;
+      throw err;
+    });
+  });
+  expose("deleteValues", "deleteValues", keys => {
+    if (!Array.isArray(keys)) return Promise.reject(Error("keys"));
+    const clean = [];
+    for (const k of keys) {
+      if (typeof k !== "string" || k === "__proto__" || k === "constructor" || k === "prototype") return Promise.reject(Error("key"));
+      clean.push(k);
+    }
+    const rollback = [];
+    for (const k of clean) {
+      const hadPrev = Object.hasOwn(values, k);
+      const prev = values[k];
+      const seq = (keySeq[k] || 0) + 1;
+      keySeq[k] = seq;
+      rollback.push([k, hadPrev, prev, seq]);
+      delete values[k];
+      if (hadPrev) notifyValueListeners(k, prev, undefined);
+    }
+    return call({ op: "delete_many", keys: clean }).catch(err => {
+      for (const [k, hadPrev, prev, seq] of rollback) {
+        if (keySeq[k] === seq && hadPrev) values[k] = prev;
+      }
       throw err;
     });
   });
@@ -439,6 +610,10 @@ function installScriptGlobals(info, encodeBytes, decodeBytes) {
         res.responseText = new TextDecoder().decode(bytes);
         if (opts.responseType === "json") {
           try { res.response = JSON.parse(res.responseText); } catch (_) { res.response = null; }
+        } else if (opts.responseType === "document" && typeof DOMParser === "function") {
+          const mime = (opts.overrideMimeType || res.mime || "text/html").split(";")[0].trim();
+          const docType = ["text/html", "text/xml", "application/xml", "application/xhtml+xml", "image/svg+xml"].includes(mime) ? mime : "text/html";
+          try { res.response = new DOMParser().parseFromString(res.responseText, docType); } catch (_) { res.response = null; }
         } else {
           res.response = res.responseText;
         }
@@ -497,7 +672,7 @@ const applyUserScripts = (() => {
       encodeScriptBytes.toString() + "," + decodeScriptBytes.toString() + ")";
     const media = s.code.includes("Audio") ? "const Audio=(" + sandboxAudio.toString() + ")(globalThis.Audio);" : "";
     const code = "(function(){const ready=" + init + ";" + media + "const run=function(){\n" + s.code +
-      "\n}; if(ready) ready.then(()=>run.call(window)).catch(()=>{}); else run.call(window);})();";
+      "\n}; if(ready) ready.catch(()=>{}).then(()=>run.call(window)); else run.call(window);})();";
     return {
       matches: s.matches, excludeGlobs: s.excludeGlobs, scriptMetadata: { id: s.id, token },
       excludeMatches: [...s.excludeMatches, "https://addons.mozilla.org/*",

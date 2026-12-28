@@ -7,7 +7,7 @@ fn normalize_pattern(raw: &str) -> Result<String> {
     if matches!(raw, "*" | "<all_urls>") {
         return Ok("*://*/*".to_string());
     }
-    let normalized = if let Some(rest) = raw.strip_prefix("http*://") {
+    let mut normalized = if let Some(rest) = raw.strip_prefix("http*://") {
         format!("*://{rest}")
     } else if let Some(rest) = raw.strip_prefix("HTTP*://") {
         format!("*://{rest}")
@@ -16,6 +16,11 @@ fn normalize_pattern(raw: &str) -> Result<String> {
     } else {
         raw.to_string()
     };
+    if let Some((scheme, rest)) = normalized.split_once("://") {
+        if matches!(scheme, "*" | "http" | "https") && !rest.is_empty() && !rest.contains('/') {
+            normalized.push_str("/*");
+        }
+    }
     let valid = normalized.split_once("://").is_some_and(|(scheme, rest)| {
         matches!(scheme, "*" | "http" | "https")
             && rest.split_once('/').is_some_and(|(host, _)| {
@@ -206,14 +211,23 @@ fn parse(code: &str) -> Result<Value> {
                             | "GM.info"
                             | "GM_addStyle"
                             | "GM.addStyle"
+                            | "GM_addElement"
+                            | "GM.addElement"
                             | "GM_log"
                             | "GM.log"
                             | "GM_getValue" | "GM.getValue" | "GM_getValues" | "GM.getValues"
-                            | "GM_setValue" | "GM.setValue"
-                            | "GM_deleteValue" | "GM.deleteValue"
+                            | "GM_setValue" | "GM.setValue" | "GM_setValues" | "GM.setValues"
+                            | "GM_deleteValue" | "GM.deleteValue" | "GM_deleteValues" | "GM.deleteValues"
                             | "GM_listValues" | "GM.listValues"
+                            | "GM_addValueChangeListener" | "GM.addValueChangeListener"
+                            | "GM_removeValueChangeListener" | "GM.removeValueChangeListener"
+                            | "GM_registerMenuCommand" | "GM.registerMenuCommand"
+                            | "GM_unregisterMenuCommand" | "GM.unregisterMenuCommand"
+                            | "GM_setClipboard" | "GM.setClipboard"
+                            | "GM_openInTab" | "GM.openInTab"
                             | "GM_xmlhttpRequest" | "GM.xmlHttpRequest" | "GM.xmlhttpRequest"
-                            | "GM_notification" | "GM.notification" | "window.focus"
+                            | "GM_notification" | "GM.notification"
+                            | "window.focus" | "window.close" | "window.onurlchange"
                     ),
                     "Нет поддержки @grant {}",
                     v
@@ -223,34 +237,38 @@ fn parse(code: &str) -> Result<Value> {
             "run-at" => {
                 run_at = match v {
                     "document-start" => "document_start",
-                    "document-end" => "document_end",
+                    "document-body" | "document-end" => "document_end",
                     "document-idle" => "document_idle",
                     _ => bail!("Не поддерживается @run-at {}", v),
                 }
             }
             "noframes" => frames = false,
             "connect" => {
-                let (wildcard, host) = match v.strip_prefix("*.") {
-                    Some(rest) => (true, rest),
-                    None => (false, v),
-                };
-                ensure!(
-                    !host.contains('*')
-                        && host.len() <= 253
-                        && host.contains('.')
-                        && !is_disallowed_connect_host(host, wildcard)
-                        && host
-                            .rsplit('.')
-                            .next()
-                            .is_some_and(|tld| tld.len() >= 2 && tld.bytes().all(|c| c.is_ascii_alphabetic()))
-                        && host.split('.').all(|label| !label.is_empty()
-                            && label.len() <= 63
-                            && !label.starts_with('-')
-                            && !label.ends_with('-')
-                            && label.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')),
-                    "Недопустимый домен @connect"
-                );
-                connect.push(v.to_ascii_lowercase());
+                if v.eq_ignore_ascii_case("self") {
+                    connect.push("self".to_string());
+                } else {
+                    let (wildcard, host) = match v.strip_prefix("*.") {
+                        Some(rest) => (true, rest),
+                        None => (false, v),
+                    };
+                    ensure!(
+                        !host.contains('*')
+                            && host.len() <= 253
+                            && host.contains('.')
+                            && !is_disallowed_connect_host(host, wildcard)
+                            && host
+                                .rsplit('.')
+                                .next()
+                                .is_some_and(|tld| tld.len() >= 2 && tld.bytes().all(|c| c.is_ascii_alphabetic()))
+                            && host.split('.').all(|label| !label.is_empty()
+                                && label.len() <= 63
+                                && !label.starts_with('-')
+                                && !label.ends_with('-')
+                                && label.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')),
+                        "Недопустимый домен @connect"
+                    );
+                    connect.push(v.to_ascii_lowercase());
+                }
             }
             // This immutable helper only supplies GM_addStyle when absent.
             // Provide the built-in implementation instead of fetching code.
@@ -471,5 +489,15 @@ mod tests {
         ))
         .unwrap();
         assert_eq!(meta["matches"][0], "https://*.example.org/*");
+    }
+
+    #[test]
+    fn userscript_accepts_extended_safe_grants_document_body_and_connect_self() -> Result<()> {
+        let code = "// ==UserScript==\n// @name Extended\n// @namespace q\n// @match https://example.org\n// @run-at document-body\n// @grant GM_addElement\n// @grant GM_registerMenuCommand\n// @grant GM_unregisterMenuCommand\n// @grant GM_setClipboard\n// @grant GM_openInTab\n// @grant GM_setValues\n// @grant GM_deleteValues\n// @grant GM_addValueChangeListener\n// @grant GM_removeValueChangeListener\n// @grant GM_xmlhttpRequest\n// @grant window.onurlchange\n// @grant window.close\n// @connect self\n// ==/UserScript==\nconsole.log(1);";
+        let meta = parse(code)?;
+        assert_eq!(meta["matches"][0], "https://example.org/*");
+        assert_eq!(meta["runAt"], "document_end");
+        assert_eq!(meta["connect"][0], "self");
+        Ok(())
     }
 }

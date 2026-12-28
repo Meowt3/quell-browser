@@ -276,3 +276,88 @@ test('anonymous detached media retries a failed source with bounded CORS and pre
   assert.equal(requests[0].redirect,'error');
   assert.equal(requests[0].mode,'cors');
 });
+test('extended GM APIs, @connect self, value listeners, onurlchange, and resilient startup', async()=>{
+  const saved = Object.create(null);
+  const fetched = [];
+  const api = vm.runInNewContext(source+'\nscriptRequest', {
+    browser:{storage:{local:{get:async k=>({[k]:saved[k]}),set:async v=>Object.assign(saved,v)}}},
+    URL, Headers, AbortController, Blob, setTimeout, clearTimeout,
+    fetch:async (href)=>{fetched.push(href); return new Response('ok',{status:200});}
+  });
+  const s = {id:20,grants:['GM_setValues','GM_deleteValues','GM_getValues','GM_xmlhttpRequest'],connect:['self']};
+  await api(s,{op:'set_many',entries:{a:1,b:2}});
+  assert.deepEqual({...await api(s,{op:'read'})},{a:1,b:2});
+  await api(s,{op:'delete_many',keys:['a']});
+  assert.deepEqual({...await api(s,{op:'read'})},{b:2});
+  await assert.rejects(api(s,{op:'set_many',entries:JSON.parse('{"__proto__":1}')}),/key/);
+  await api(s,{op:'xhr',url:'https://video.example.org/api'},'1:0','video.example.org');
+  assert.equal(fetched[0],'https://video.example.org/api');
+  await assert.rejects(api(s,{op:'xhr',url:'https://other.example.org/api'},'1:0','video.example.org'),/domain/);
+  await assert.rejects(api(s,{op:'xhr',url:'https://localhost/api'},'1:0','localhost'),/domain/);
+
+  let result = null;
+  const opened = [];
+  const copied = [];
+  const apply = engine(async cfg => {
+    const listeners = {};
+    const appended = [];
+    const sandbox = {
+      document:{
+        createElement:tag=>({tag,attrs:{},setAttribute(k,v){this.attrs[k]=v;}}),
+        head:{appendChild:n=>{appended.push(n);return n;}}
+      },
+      window:{
+        open:(u,t,f)=>{opened.push([u,t,f]);return {closed:false,close(){}};},
+        addEventListener:(ev,fn)=>{(listeners[ev]=listeners[ev]||[]).push(fn);},
+        dispatchEvent:ev=>{for(const fn of listeners[ev.type]||[]) fn(ev);}
+      },
+      location:{href:'https://example.org/page1'},
+      navigator:{clipboard:{writeText:async t=>{copied.push(t);}}},
+      CustomEvent:class{constructor(type,init){this.type=type;this.detail=init?.detail;}},
+      URL, Headers, TextDecoder, Blob, setTimeout, clearTimeout,
+      quellScriptCall:async raw=>{
+        const req=JSON.parse(raw);
+        if(req.op==='read') throw Error('transient storage error');
+        return JSON.stringify(true);
+      },
+      __triggerHash:()=>{sandbox.location.href='https://example.org/page2'; for(const fn of listeners.hashchange||[]) fn();},
+      __done:v=>{result={...v,appended};}
+    };
+    vm.runInNewContext(cfg.js[0].code, sandbox);
+    await new Promise(r=>setTimeout(r,20));
+    return {unregister:async()=>{}};
+  });
+  await apply([{...item,id:21,grants:[
+    'GM_getValue','GM_setValue','GM_setValues','GM_deleteValues',
+    'GM_addValueChangeListener','GM_removeValueChangeListener',
+    'GM_addElement','GM_registerMenuCommand','GM_unregisterMenuCommand',
+    'GM_setClipboard','GM_openInTab','window.onurlchange'
+  ],code:`
+    const changes=[];
+    const lid=GM_addValueChangeListener('k',(k,o,n)=>changes.push([k,o,n]));
+    GM_setValue('k','v1').catch(()=>{});
+    GM_removeValueChangeListener(lid);
+    GM_setValue('k','v2').catch(()=>{});
+    const el=GM_addElement('meta',{name:'quell',textContent:'hi'});
+    const mid=GM_registerMenuCommand('Settings',()=>{});
+    GM_unregisterMenuCommand(mid);
+    GM_setClipboard('copied-text');
+    GM_openInTab('https://example.org/help');
+    let blockedJs=false;
+    try{GM_openInTab('javascript:alert(1)');}catch(_){blockedJs=true;}
+    const urls=[];
+    const initNull = window.onurlchange === null;
+    window.addEventListener('urlchange',e=>urls.push(e.detail.url));
+    __triggerHash();
+    __done({changes,elTag:el.tag,elName:el.attrs.name,mid,blockedJs,initNull,urls});
+  `}]);
+  assert.deepEqual([...result.changes].map(x=>[...x]),[['k',undefined,'v1']]);
+  assert.equal(result.elTag,'meta');
+  assert.equal(result.elName,'quell');
+  assert.equal(result.mid,1);
+  assert.equal(result.blockedJs,true);
+  assert.equal(result.initNull,true);
+  assert.deepEqual([...result.urls],['https://example.org/page2']);
+  assert.deepEqual(copied,['copied-text']);
+  assert.equal(opened[0][0],'https://example.org/help');
+});
