@@ -778,6 +778,60 @@ class BrowserCore(dbPath: String) {
         scrollY = o.optDouble("scroll_y", 0.0)
     )
 
+    fun getTranslateTarget(): Pair<String, List<Pair<String, String>>> {
+        val data = dispatch(JSONObject().put("cmd", "get_translate_target"))
+        return parseTranslateTarget(data)
+    }
+
+    fun setTranslateTarget(lang: String): Pair<String, List<Pair<String, String>>> {
+        val data = dispatch(
+            JSONObject()
+                .put("cmd", "set_translate_target")
+                .put("lang", lang)
+        )
+        return parseTranslateTarget(data)
+    }
+
+    fun planTranslation(targetLang: String, segments: JSONArray): JSONObject {
+        val data = dispatch(
+            JSONObject()
+                .put("cmd", "plan_translation")
+                .put("target_lang", targetLang)
+                .put("segments", segments)
+        )
+        return data.getJSONObject("plan")
+    }
+
+    fun applyTranslationResponse(
+        targetLang: String,
+        items: JSONArray,
+        rawJson: String,
+        isPrivate: Boolean
+    ): JSONObject {
+        val data = dispatch(
+            JSONObject()
+                .put("cmd", "apply_translation_response")
+                .put("target_lang", targetLang)
+                .put("items", items)
+                .put("raw_json", rawJson)
+                .put("is_private", isPrivate)
+        )
+        return data.getJSONObject("applied")
+    }
+
+    private fun parseTranslateTarget(data: JSONObject): Pair<String, List<Pair<String, String>>> {
+        val lang = data.optString("lang", "ru")
+        val arr = data.optJSONArray("languages")
+        val list = ArrayList<Pair<String, String>>()
+        if (arr != null) {
+            for (i in 0 until arr.length()) {
+                val o = arr.getJSONObject(i)
+                list.add(o.getString("code") to o.getString("label"))
+            }
+        }
+        return lang to list
+    }
+
     private fun parseEffects(arr: JSONArray?): List<EngineEffect> {
         if (arr == null) return emptyList()
         val out = ArrayList<EngineEffect>(arr.length())

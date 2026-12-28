@@ -13,6 +13,10 @@ use memory_governor::{
     TabRuntimeMeta,
 };
 use omnibox_sec::{rank_suggestions, resolve_input, ResolvedNavigation, Suggestion};
+use translator::{
+    apply_gtx_response, normalize_target_lang, plan_translation, AppliedTranslation,
+    PendingBatchItem, TranslateSegment, TranslationCache, TranslationPlan, SUPPORTED_LANGUAGES,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, CString};
@@ -216,6 +220,20 @@ pub enum Command {
     RemoveExtension {
         ext_id: String,
     },
+    GetTranslateTarget,
+    SetTranslateTarget {
+        lang: String,
+    },
+    PlanTranslation {
+        target_lang: String,
+        segments: Vec<TranslateSegment>,
+    },
+    ApplyTranslationResponse {
+        target_lang: String,
+        items: Vec<PendingBatchItem>,
+        raw_json: String,
+        is_private: bool,
+    },
 }
 
 #[derive(Debug, Serialize)]
@@ -309,6 +327,16 @@ pub enum ResponseData {
         items: Vec<ExtensionRecord>,
         gecko_config_yaml: String,
     },
+    TranslateTarget {
+        lang: String,
+        languages: Vec<translator::LanguageInfo>,
+    },
+    TranslationPlanned {
+        plan: TranslationPlan,
+    },
+    TranslationApplied {
+        applied: AppliedTranslation,
+    },
     Ok,
 }
 
@@ -349,6 +377,8 @@ pub struct QuellCore {
     last_recorded_url: HashMap<i64, String>,
     shield_total_blocked: u64,
     filters_updated_ms: i64,
+    translation_cache: TranslationCache,
+    translate_target_lang: String,
 }
 
 impl QuellCore {
@@ -380,6 +410,12 @@ impl QuellCore {
             .get_setting("filters_updated_ms")?
             .and_then(|s| serde_json::from_str::<i64>(&s).ok())
             .unwrap_or(0);
+        let translate_target_lang = storage
+            .get_setting("translate_target_lang")
+            .ok()
+            .flatten()
+            .map(|s| normalize_target_lang(&s))
+            .unwrap_or_else(|| "ru".to_string());
         let filter_dir = std::path::Path::new(db_path)
             .parent()
             .map(|p| p.join("filters"));
@@ -405,6 +441,8 @@ impl QuellCore {
             last_recorded_url: HashMap::new(),
             shield_total_blocked,
             filters_updated_ms,
+            translation_cache: TranslationCache::new(),
+            translate_target_lang,
         })
     }
 
@@ -428,6 +466,8 @@ impl QuellCore {
             last_recorded_url: HashMap::new(),
             shield_total_blocked: 0,
             filters_updated_ms: 0,
+            translation_cache: TranslationCache::new(),
+            translate_target_lang: "ru".to_string(),
         })
     }
 
@@ -778,6 +818,7 @@ impl QuellCore {
                 Ok(ResponseData::Ok)
             }
             Command::OnTrimMemory => {
+                self.translation_cache.clear();
                 let metas = self.runtime_metas()?;
                 let effects = plan_low_memory(&metas, self.active_tab_id);
                 self.apply_effects(&effects);
@@ -1086,6 +1127,7 @@ impl QuellCore {
                 self.shield_whitelist.clear();
                 self.private_shield_whitelist.clear();
                 self.last_recorded_url.clear();
+                self.translation_cache.clear();
                 self.storage.set_setting("shield_whitelist", "[]")?;
                 Ok(ResponseData::Ok)
             }
@@ -1176,6 +1218,42 @@ impl QuellCore {
                     self.update_preferences(|prefs| { prefs.pinned.remove(&ext_id); })?;
                 }
                 self.build_extensions_response()
+            }
+            Command::GetTranslateTarget => Ok(ResponseData::TranslateTarget {
+                lang: self.translate_target_lang.clone(),
+                languages: SUPPORTED_LANGUAGES.to_vec(),
+            }),
+            Command::SetTranslateTarget { lang } => {
+                let norm = normalize_target_lang(&lang);
+                self.translate_target_lang = norm.clone();
+                self.storage.set_setting("translate_target_lang", &norm)?;
+                Ok(ResponseData::TranslateTarget {
+                    lang: norm,
+                    languages: SUPPORTED_LANGUAGES.to_vec(),
+                })
+            }
+            Command::PlanTranslation {
+                target_lang,
+                segments,
+            } => {
+                let plan = plan_translation(&mut self.translation_cache, &target_lang, &segments);
+                Ok(ResponseData::TranslationPlanned { plan })
+            }
+            Command::ApplyTranslationResponse {
+                target_lang,
+                items,
+                raw_json,
+                is_private,
+            } => {
+                let applied = apply_gtx_response(
+                    &mut self.translation_cache,
+                    &target_lang,
+                    &items,
+                    &raw_json,
+                    is_private,
+                )
+                .map_err(|e| anyhow::anyhow!(e))?;
+                Ok(ResponseData::TranslationApplied { applied })
             }
         }
     }

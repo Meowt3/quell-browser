@@ -16,6 +16,7 @@ ext-converter = { path = "../ext-converter" }
 omnibox-sec = { path = "../omnibox-sec" }
 memory-governor = { path = "../memory-governor" }
 adblock-net = { path = "../adblock-net" }
+translator = { path = "../translator" }
 
 [dev-dependencies]
 tempfile = "3.13"

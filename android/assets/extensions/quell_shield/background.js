@@ -407,8 +407,40 @@ function buildCosmeticResponse(rawHost, isIncognito) {
   return { css };
 }
 
+let pendingTranslateReqs = new Map();
+let nextTranslateReqId = 1;
+
 browser.runtime.onMessage.addListener((msg, sender) => {
   if (!msg || !sender || sender.id !== browser.runtime.id) return undefined;
+  if (msg.type === "translate_batch" && Array.isArray(msg.segments) && typeof msg.targetLang === "string") {
+    if (!nativePort || sender.frameId !== 0 || !sender.tab) {
+      return Promise.resolve({ translations: [] });
+    }
+    const reqId = String(nextTranslateReqId++);
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        pendingTranslateReqs.delete(reqId);
+        resolve({ translations: [] });
+      }, 25000);
+      pendingTranslateReqs.set(reqId, (payload) => {
+        clearTimeout(timer);
+        resolve(payload || { translations: [] });
+      });
+      try {
+        nativePort.postMessage({
+          type: "translate_batch",
+          reqId,
+          targetLang: msg.targetLang,
+          isPrivate: sender.tab.incognito === true,
+          segments: msg.segments
+        });
+      } catch (_) {
+        clearTimeout(timer);
+        pendingTranslateReqs.delete(reqId);
+        resolve({ translations: [] });
+      }
+    });
+  }
   if (msg.type === "script_call") return handleScriptCall(msg, sender);
   if (msg.type === "debug" && msg.msg) {
     if (sender.tab && sender.tab.incognito === false) sendDebug(`cs: ${String(msg.msg).slice(0, 240)}`);
@@ -547,6 +579,40 @@ function connectToApp() {
       } else if (msg?.type === "autofill_cancel" && Number.isInteger(msg.webTab)) {
         if (pendingDelivery?.webTab === msg.webTab && pendingDelivery.request === msg.request) pendingDelivery = null;
         browser.tabs.sendMessage(msg.webTab, {type:"autofill_cancel",docKey:msg.docKey}, {frameId:0}).catch(() => {});
+      } else if (msg?.type === "translate_batch_result" && typeof msg.reqId === "string") {
+        const cb = pendingTranslateReqs.get(msg.reqId);
+        if (cb) {
+          pendingTranslateReqs.delete(msg.reqId);
+          cb({ translations: Array.isArray(msg.translations) ? msg.translations : [], detectedLang: msg.detectedLang || null });
+        }
+      } else if (msg?.type === "translate_start" && typeof msg.targetLang === "string") {
+        browser.tabs.query({ active: true }).then(tabs => {
+          const tab = tabs.find(t => t.active === true);
+          if (!tab) {
+            if (port === nativePort) port.postMessage({ type: "translate_done", ok: false, count: 0, targetLang: msg.targetLang });
+            return;
+          }
+          return browser.tabs.sendMessage(tab.id, { type: "quell_translate_start", targetLang: msg.targetLang }, { frameId: 0 })
+            .then(res => {
+              if (port === nativePort) {
+                port.postMessage({
+                  type: "translate_done",
+                  ok: Boolean(res && res.ok),
+                  count: (res && res.count) || 0,
+                  targetLang: msg.targetLang
+                });
+              }
+            });
+        }).catch(() => {
+          if (port === nativePort) {
+            try { port.postMessage({ type: "translate_done", ok: false, count: 0, targetLang: msg.targetLang }); } catch (_) {}
+          }
+        });
+      } else if (msg?.type === "translate_restore") {
+        browser.tabs.query({ active: true }).then(tabs => {
+          const tab = tabs.find(t => t.active === true);
+          if (tab) return browser.tabs.sendMessage(tab.id, { type: "quell_translate_restore" }, { frameId: 0 });
+        }).catch(() => {});
       } else if (msg?.type === "autofill_scan") {
         scanActiveLogins();
       } else if (msg?.type === "autofill_apply" && typeof msg.isPrivate === "boolean") {

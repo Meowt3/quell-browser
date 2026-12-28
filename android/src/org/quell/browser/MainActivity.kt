@@ -91,6 +91,7 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
 
     private val bgExecutor = Executors.newSingleThreadExecutor()
     private val downloadExecutor = Executors.newSingleThreadExecutor()
+    private val translateExecutor = Executors.newFixedThreadPool(2)
 
     private lateinit var core: BrowserCore
     private lateinit var geckoHost: GeckoHost
@@ -177,6 +178,7 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
     private val homeTabs = mutableSetOf<Long>()
     private val storePages = mutableMapOf<Long, StorePage>()
     private val replacedStoreKeys = mutableMapOf<Long, String>()
+    private val translatedTabs = mutableMapOf<Long, String>()
     private data class LoginForm(val origin: String, val webTab: Int, val docKey: String, val stage: String)
     private val autofillFormOrigins = mutableMapOf<Long, LoginForm>()
     private var selectedForm: LoginForm? = null
@@ -423,6 +425,26 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
                     }
                 }
             }
+            override fun onTranslatePageInline(targetLang: String) {
+                val tab = activeTab ?: return
+                if (tab.id in homeTabs || tab.url.isNullOrBlank()) {
+                    Toast.makeText(this@MainActivity, "Откройте веб-страницу для перевода", Toast.LENGTH_SHORT).show()
+                    return
+                }
+                if (geckoHost.startPageTranslation(targetLang)) {
+                    translatedTabs[tab.id] = targetLang
+                    Toast.makeText(this@MainActivity, "Переводим страницу…", Toast.LENGTH_SHORT).show()
+                } else {
+                    Toast.makeText(this@MainActivity, "Переводчик ещё запускается, попробуйте снова", Toast.LENGTH_SHORT).show()
+                }
+            }
+            override fun onRestorePageTranslation() {
+                val tab = activeTab ?: return
+                geckoHost.restorePageTranslation()
+                translatedTabs.remove(tab.id)
+                Toast.makeText(this@MainActivity, "Показан оригинал", Toast.LENGTH_SHORT).show()
+            }
+            override fun currentTabTranslatedLang(): String? = activeTab?.id?.let { translatedTabs[it] }
         })
 
         ExtensionInstaller.cleanAfterProcessRestart(applicationContext)
@@ -767,6 +789,8 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
         bgExecutor.shutdown()
         try { bgExecutor.awaitTermination(1500, java.util.concurrent.TimeUnit.MILLISECONDS) } catch (_: InterruptedException) {}
         downloadExecutor.shutdownNow()
+        translateExecutor.shutdownNow()
+        translatedTabs.clear()
         if (::core.isInitialized) core.close()
         cachedWallpaperBitmap = null
         tabThumbnails.evictAll()
@@ -3230,6 +3254,7 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
         homeTabs.remove(tabId)
         storePages.remove(tabId)
         replacedStoreKeys.remove(tabId)
+        translatedTabs.remove(tabId)
         autofillFormOrigins.remove(tabId)
         dismissedAutofill.remove(tabId)
         tabScrollY.remove(tabId)
@@ -3879,6 +3904,7 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
             if (!isWeb) {
                 val isExtPage = url.startsWith("moz-extension://", ignoreCase = true)
                 autofillFormOrigins.remove(tabId)
+                translatedTabs.remove(tabId)
                 if (isExtPage) {
                     tabUrls[tabId] = url
                 } else {
@@ -3912,6 +3938,7 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
                 tabTitles[tabId].orEmpty()
             } else {
                 tabTitles.remove(tabId)
+                translatedTabs.remove(tabId)
                 ""
             }
             tabUrls[tabId] = url
@@ -4937,6 +4964,53 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
                 return@runOnUiThread
             }
             handleStoreActionClick(tab.id, listing, action)
+        }
+    }
+
+    override fun onTranslateBatch(reqId: String, targetLang: String, segments: JSONArray, isPrivate: Boolean) {
+        if (isDestroyedFlag || !core.isOpen()) {
+            geckoHost.replyTranslateBatch(reqId, JSONArray(), null)
+            return
+        }
+        try {
+            translateExecutor.execute {
+                val res = try {
+                    if (isDestroyedFlag || !core.isOpen()) {
+                        org.quell.browser.net.PageTranslator.BatchResult(JSONArray(), null)
+                    } else {
+                        org.quell.browser.net.PageTranslator.translateSegments(core, targetLang, segments, isPrivate)
+                    }
+                } catch (_: Exception) {
+                    org.quell.browser.net.PageTranslator.BatchResult(JSONArray(), null)
+                }
+                runOnUiThread {
+                    if (!isDestroyedFlag) {
+                        geckoHost.replyTranslateBatch(reqId, res.translations, res.detectedLang)
+                    }
+                }
+            }
+        } catch (_: Exception) {
+            geckoHost.replyTranslateBatch(reqId, JSONArray(), null)
+        }
+    }
+
+    override fun onTranslateDone(ok: Boolean, count: Int, targetLang: String) {
+        runOnUiThread {
+            if (isDestroyedFlag) return@runOnUiThread
+            val tabId = activeTab?.id
+            if (ok && count > 0) {
+                if (tabId != null) translatedTabs[tabId] = targetLang
+                android.util.Log.i("QuellDiag", "translate: ok count=$count lang=$targetLang")
+                Toast.makeText(this, "Переведено фрагментов: $count", Toast.LENGTH_SHORT).show()
+            } else if (ok) {
+                if (tabId != null) translatedTabs.remove(tabId)
+                android.util.Log.i("QuellDiag", "translate: ok count=0 lang=$targetLang")
+                Toast.makeText(this, "Не найдено текста для перевода", Toast.LENGTH_SHORT).show()
+            } else {
+                if (tabId != null) translatedTabs.remove(tabId)
+                android.util.Log.i("QuellDiag", "translate: failed count=$count lang=$targetLang")
+                Toast.makeText(this, "Не удалось перевести страницу", Toast.LENGTH_SHORT).show()
+            }
         }
     }
 

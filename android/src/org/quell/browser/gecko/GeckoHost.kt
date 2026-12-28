@@ -104,6 +104,8 @@ class GeckoHost(
         fun onAutofillResult(request: String, status: String, isPrivate: Boolean) {}
         fun onScrollChanged(tabId: Long, scrollY: Int) {}
         fun onClosePopupTabRequest(tabId: Long) {}
+        fun onTranslateBatch(reqId: String, targetLang: String, segments: JSONArray, isPrivate: Boolean) {}
+        fun onTranslateDone(ok: Boolean, count: Int, targetLang: String) {}
     }
 
     private val appContext = context.applicationContext
@@ -554,6 +556,33 @@ class GeckoHost(
         } catch (_: Exception) {
             android.util.Log.w("QuellDiag", "Could not sync user scripts")
         }
+    }
+
+    fun startPageTranslation(targetLang: String): Boolean {
+        val port = shieldPort ?: return false
+        return try {
+            port.postMessage(JSONObject().put("type", "translate_start").put("targetLang", targetLang))
+            true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    fun restorePageTranslation() {
+        try {
+            shieldPort?.postMessage(JSONObject().put("type", "translate_restore"))
+        } catch (_: Exception) {}
+    }
+
+    fun replyTranslateBatch(reqId: String, translations: JSONArray, detectedLang: String?) {
+        try {
+            val payload = JSONObject()
+                .put("type", "translate_batch_result")
+                .put("reqId", reqId)
+                .put("translations", translations)
+            if (detectedLang != null) payload.put("detectedLang", detectedLang)
+            shieldPort?.postMessage(payload)
+        } catch (_: Exception) {}
     }
 
     fun deleteUserScriptStorage(id: Long) {
@@ -1792,6 +1821,26 @@ class GeckoHost(
                                                     if (shieldPort === p) obj.optJSONArray("failed")?.let { failures ->
                                                         android.util.Log.i("QuellDiag", "userscripts: registration errors=${failures.length()}")
                                                         activeCallbacks?.onUserScriptStatus(failures)
+                                                    }
+                                                }
+                                                "translate_batch" -> {
+                                                    if (shieldPort === p) {
+                                                        val reqId = obj.optString("reqId")
+                                                        val targetLang = obj.optString("targetLang", "ru")
+                                                        val segments = obj.optJSONArray("segments")
+                                                        val isPriv = obj.optBoolean("isPrivate", false)
+                                                        if (reqId.isNotEmpty() && segments != null) {
+                                                            activeCallbacks?.onTranslateBatch(reqId, targetLang, segments, isPriv)
+                                                        }
+                                                    }
+                                                }
+                                                "translate_done" -> {
+                                                    if (shieldPort === p) {
+                                                        activeCallbacks?.onTranslateDone(
+                                                            obj.optBoolean("ok", false),
+                                                            obj.optInt("count", 0),
+                                                            obj.optString("targetLang", "ru")
+                                                        )
                                                     }
                                                 }
                                                 "store_page_ready" -> {

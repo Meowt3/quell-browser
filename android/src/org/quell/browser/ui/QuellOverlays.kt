@@ -82,6 +82,9 @@ class QuellOverlays(
         ) {
             onDone(false)
         }
+        fun onTranslatePageInline(targetLang: String) {}
+        fun onRestorePageTranslation() {}
+        fun currentTabTranslatedLang(): String? = null
     }
 
     enum class PanelTab { BOOKMARKS, HISTORY, NOTES, READING, EXTENSIONS, TRANSLATE, DOWNLOADS }
@@ -562,14 +565,24 @@ class QuellOverlays(
             PanelTab.TRANSLATE -> {
                 val host = callbacks.currentHost()
                 val fullUrl = callbacks.currentUrl()
+                val (savedLang, allLangs) = if (callbacks.isCoreOpen()) {
+                    try { core.getTranslateTarget() } catch (_: Exception) { "ru" to listOf("ru" to "Русский", "en" to "English") }
+                } else {
+                    "ru" to listOf("ru" to "Русский", "en" to "English")
+                }
+                val currentLangLabel = allLangs.firstOrNull { it.first == savedLang }?.second ?: savedLang
+                val activeTranslated = callbacks.currentTabTranslatedLang()
                 list.addView(
                     buildInfoCard(
                         pal = pal,
-                        primary = "Переводчик страниц",
-                        secondary = if (host != null) {
-                            "Текущая страница: $host. Встроенный оффлайн-перевод Gecko отключён ради экономии ОЗУ (~45 МБ)."
-                        } else {
-                            "Откройте страницу для перевода. Локальный движок перевода выключен для экономии ОЗУ."
+                        primary = "Переводчик Quell (Rust)",
+                        secondary = when {
+                            activeTranslated != null && host != null ->
+                                "Страница $host переведена ($activeTranslated). Логины и сессии сохранены, 0 МБ ОЗУ в простое."
+                            host != null ->
+                                "Страница: $host • Язык перевода: $currentLangLabel. Инлайн-перевод прямо на странице с Rust-кэшем."
+                            else ->
+                                "Откройте веб-страницу для инлайн-перевода на любой язык мира."
                         }
                     )
                 )
@@ -578,38 +591,103 @@ class QuellOverlays(
                 }
                 if (translateUrl != null) {
                     val isPriv = callbacks.isCurrentTabPrivate()
+                    if (activeTranslated != null) {
+                        list.addView(
+                            buildActionCard(
+                                pal = pal,
+                                title = "Показать оригинал",
+                                subtitle = "Мгновенно вернуть исходный текст страницы",
+                                pillText = "Оригинал",
+                                onClick = {
+                                    hidePanel()
+                                    callbacks.onRestorePageTranslation()
+                                }
+                            )
+                        )
+                    }
                     list.addView(
                         buildActionCard(
                             pal = pal,
-                            title = "Открыть в Google Translate",
+                            title = "Перевести на $currentLangLabel",
                             subtitle = if (isPriv) {
-                                "Внимание: полный URL приватной вкладки будет отправлен в Google"
+                                "Текст видимой части приватной вкладки будет отправлен на перевод (кэш отключён)"
                             } else {
-                                "Перевод текущей страницы на русский"
+                                "Перевод прямо на странице без перезагрузки и потери входа"
                             },
                             pillText = "Перевести",
                             onClick = {
-                                val openTranslate = {
-                                    val target = "https://translate.google.com/translate?sl=auto&tl=ru&u=" +
-                                        android.net.Uri.encode(translateUrl)
-                                    panelOnBack = null
-                                    filter?.text?.clear()
-                                    panelOverlay?.visibility = View.GONE
-                                    callbacks.onVisibilityChanged(isAnyVisible())
-                                    callbacks.onOpenUrl(target)
+                                val startInline = {
+                                    hidePanel()
+                                    callbacks.onTranslatePageInline(savedLang)
                                 }
                                 if (isPriv) {
                                     val dlg = AlertDialog.Builder(context, android.R.style.Theme_DeviceDefault_Dialog_Alert)
                                         .setTitle("Перевести приватную вкладку?")
-                                        .setMessage("Полный адрес текущей приватной страницы (включая параметры) будет передан сервису translate.google.com.")
-                                        .setPositiveButton("Перевести") { _, _ -> openTranslate() }
+                                        .setMessage("Текст текущей приватной страницы будет отправлен на translate.googleapis.com (без cookies и без сохранения в кэше).")
+                                        .setPositiveButton("Перевести") { _, _ -> startInline() }
                                         .setNegativeButton("Отмена", null)
                                         .create()
                                     dlg.window?.addFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE)
                                     dlg.show()
                                     callbacks.trackDialog(dlg)
                                 } else {
-                                    openTranslate()
+                                    startInline()
+                                }
+                            }
+                        )
+                    )
+                    list.addView(
+                        buildActionCard(
+                            pal = pal,
+                            title = "Язык перевода: $currentLangLabel",
+                            subtitle = "Автоопределение с любого языка → выбор из ${allLangs.size} языков",
+                            pillText = "Выбрать",
+                            onClick = {
+                                val labels = allLangs.map { "${it.second} (${it.first})" }.toTypedArray()
+                                val checked = allLangs.indexOfFirst { it.first == savedLang }.coerceAtLeast(0)
+                                val dlg = AlertDialog.Builder(context, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+                                    .setTitle("Язык перевода")
+                                    .setSingleChoiceItems(labels, checked) { d, which ->
+                                        val chosen = allLangs[which].first
+                                        if (callbacks.isCoreOpen()) {
+                                            try { core.setTranslateTarget(chosen) } catch (_: Exception) {}
+                                        }
+                                        d.dismiss()
+                                        refreshPanel()
+                                    }
+                                    .setNegativeButton("Отмена", null)
+                                    .create()
+                                dlg.show()
+                                callbacks.trackDialog(dlg)
+                            }
+                        )
+                    )
+                    list.addView(
+                        buildActionCard(
+                            pal = pal,
+                            title = "Открыть через веб-прокси Google",
+                            subtitle = "Запасной режим, если сайт блокирует скрипты",
+                            pillText = "Открыть",
+                            onClick = {
+                                val openProxy = {
+                                    val target = "https://translate.google.com/translate?sl=auto&tl=" +
+                                        android.net.Uri.encode(savedLang) + "&u=" +
+                                        android.net.Uri.encode(translateUrl)
+                                    hidePanel()
+                                    callbacks.onOpenUrl(target)
+                                }
+                                if (isPriv) {
+                                    val dlg = AlertDialog.Builder(context, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+                                        .setTitle("Открыть приватную вкладку в Google Translate?")
+                                        .setMessage("Полный адрес страницы будет передан сервису translate.google.com.")
+                                        .setPositiveButton("Открыть") { _, _ -> openProxy() }
+                                        .setNegativeButton("Отмена", null)
+                                        .create()
+                                    dlg.window?.addFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE)
+                                    dlg.show()
+                                    callbacks.trackDialog(dlg)
+                                } else {
+                                    openProxy()
                                 }
                             }
                         )

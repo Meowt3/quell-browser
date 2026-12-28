@@ -11,7 +11,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 EXTRACTED="$SCRIPT_DIR/deps/extracted"
 TARGET="$EXTRACTED/org.mozilla.geckoview_geckoview-arm64-v8a"
-BACKUP="$EXTRACTED/.org.mozilla.geckoview_geckoview-arm64-v8a.stock.bak"
+BACKUP="$SCRIPT_DIR/deps/stock_geckoview_backup"
 
 if [ "${1:-}" = "--restore" ]; then
   if [ ! -d "$BACKUP" ]; then

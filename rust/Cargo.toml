@@ -6,6 +6,7 @@ members = [
     "crates/ext-converter",
     "crates/omnibox-sec",
     "crates/memory-governor",
+    "crates/translator",
     "crates/ffi-bridge",
 ]
 
