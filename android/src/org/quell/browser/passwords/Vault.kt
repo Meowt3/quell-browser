@@ -155,8 +155,9 @@ internal class Vault(context: Context) {
             return
         }
         val salt = ByteArray(32).also { SecureRandom().nextBytes(it) }
+        val md = MessageDigest.getInstance("SHA-256")
         val hashes = rows.asSequence()
-            .map { hashOrigin(salt, it.origin) }
+            .map { hashOrigin(salt, it.origin, md) }
             .distinct()
             .sorted()
             .toList()
@@ -201,8 +202,12 @@ internal class Vault(context: Context) {
 
         fun exactOrigin(url: String?): String? = Csv.normalizeOrigin(url)
 
-        private fun hashOrigin(salt: ByteArray, origin: String): String {
-            val md = MessageDigest.getInstance("SHA-256")
+        private fun hashOrigin(
+            salt: ByteArray,
+            origin: String,
+            md: MessageDigest = MessageDigest.getInstance("SHA-256")
+        ): String {
+            md.reset()
             md.update(salt)
             md.update(0)
             md.update(origin.toByteArray(Charsets.UTF_8))
@@ -231,22 +236,29 @@ internal class Vault(context: Context) {
         }
 
         fun bounded(input: InputStream, limit: Int = Csv.MAX_BYTES): ByteArray {
-            val bytes = ByteArray(limit + 1)
+            var buf = ByteArray(minOf(4096, limit + 1))
             var n = 0
             var zeroReads = 0
             try {
-                while (n <= limit) {
-                    val count = input.read(bytes, n, bytes.size - n)
-                    if (count < 0) return bytes.copyOf(n)
+                while (true) {
+                    if (n == buf.size) {
+                        if (n > limit) error("File too large")
+                        val nextSize = minOf(limit + 1, maxOf(buf.size * 2, 4096))
+                        val grown = buf.copyOf(nextSize)
+                        buf.fill(0)
+                        buf = grown
+                    }
+                    val count = input.read(buf, n, buf.size - n)
+                    if (count < 0) return buf.copyOf(n)
                     if (count == 0) {
                         require(++zeroReads < 64) { "Stalled stream" }
                         continue
                     }
                     zeroReads = 0
                     n += count
+                    if (n > limit) error("File too large")
                 }
-                error("File too large")
-            } finally { bytes.fill(0) }
+            } finally { buf.fill(0) }
         }
     }
 }

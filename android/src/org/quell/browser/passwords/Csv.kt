@@ -67,20 +67,56 @@ internal object Csv {
     fun merge(old: List<Login>, incoming: List<Login>): List<Login> =
         (old + incoming).distinctBy { it.origin to it.user }.also { require(it.size <= MAX_ROWS) }
 
+    private fun utf8ByteCount(s: String): Int {
+        var bytes = 0
+        var i = 0
+        while (i < s.length) {
+            val ch = s[i++]
+            when {
+                ch.code < 0x80 -> bytes += 1
+                ch.code < 0x800 -> bytes += 2
+                Character.isHighSurrogate(ch) && i < s.length && Character.isLowSurrogate(s[i]) -> {
+                    i++
+                    bytes += 4
+                }
+                else -> bytes += 3
+            }
+        }
+        return bytes
+    }
+
     fun encode(rows: List<Login>): String = buildString {
         require(rows.size <= MAX_ROWS)
         var byteLen = 0
         fun appendBounded(s: String) {
-            byteLen += s.toByteArray(Charsets.UTF_8).size
+            byteLen += utf8ByteCount(s)
             require(byteLen <= MAX_BYTES)
             append(s)
         }
+        fun appendQuoted(field: String) {
+            appendBounded("\"")
+            var start = 0
+            for (i in field.indices) {
+                if (field[i] == '"') {
+                    if (i > start) appendBounded(field.substring(start, i))
+                    appendBounded("\"\"")
+                    start = i + 1
+                }
+            }
+            if (start < field.length) appendBounded(field.substring(start))
+            appendBounded("\"")
+        }
         appendBounded("name,url,username,password\r\n")
         for (row in rows) {
-            appendBounded(
-                listOf(URI(row.origin).host, row.origin, row.user, row.password)
-                    .joinToString(",") { "\"" + it.replace("\"", "\"\"") + "\"" } + "\r\n"
-            )
+            val host = URI(row.origin).host.orEmpty()
+            appendQuoted(host)
+            appendBounded(",")
+            appendQuoted(row.origin)
+            appendBounded(",")
+            appendQuoted(row.user)
+            appendBounded(",")
+            appendQuoted(row.password)
+            appendBounded("\r\n")
         }
     }
 
@@ -123,12 +159,15 @@ internal object Csv {
     /** Strict decoder for encrypted vault contents — never silently drops corrupted entries. */
     fun decode(bytes: ByteArray): List<Login> {
         require(bytes.size <= MAX_BYTES)
-        val text = Charsets.UTF_8.newDecoder()
+        val charBuf = Charsets.UTF_8.newDecoder()
             .onMalformedInput(CodingErrorAction.REPORT)
             .onUnmappableCharacter(CodingErrorAction.REPORT)
             .decode(ByteBuffer.wrap(bytes))
-            .toString()
-        return parse(text)
+        return try {
+            parse(charBuf.toString())
+        } finally {
+            if (charBuf.hasArray()) charBuf.array().fill('\u0000')
+        }
     }
 
     /** Import decoder for Google / Chrome / Firefox / Bitwarden CSV exports. */

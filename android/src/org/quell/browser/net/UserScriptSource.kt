@@ -6,6 +6,7 @@ import java.net.InetAddress
 import java.net.URI
 import java.nio.ByteBuffer
 import java.nio.charset.CodingErrorAction
+import java.util.Locale
 import javax.net.ssl.HttpsURLConnection
 
 internal object UserScriptSource {
@@ -39,17 +40,26 @@ internal object UserScriptSource {
                 (b0 == 198 && (b1 == 18 || b1 == 19)) || // Benchmarking 198.18.0.0/15
                 b0 >= 240 // Reserved / future use 240.0.0.0/4
         }
-        val isIpv6UlaOrNat64 = b.size == 16 && (
-            (b[0].toInt() and 0xfe) == 0xfc ||
-                ((b[0].toInt() and 0xff) == 0x00 && (b[1].toInt() and 0xff) == 0x64 &&
-                    (b[2].toInt() and 0xff) == 0xff && (b[3].toInt() and 0xff) == 0x9b)
-            )
+        val isIpv6Reserved = b.size == 16 && run {
+            val b0 = b[0].toInt() and 0xff
+            val b1 = b[1].toInt() and 0xff
+            val b2 = b[2].toInt() and 0xff
+            val b3 = b[3].toInt() and 0xff
+            val isUla = (b0 and 0xfe) == 0xfc
+            val isNat64 = b0 == 0x00 && b1 == 0x64 && b2 == 0xff && b3 == 0x9b
+            val is6to4 = b0 == 0x20 && b1 == 0x02
+            val isTeredo = b0 == 0x20 && b1 == 0x01 && b2 == 0x00 && b3 == 0x00
+            val isIpv4Compat = (0 until 12).all { b[it].toInt() == 0 }
+            val isIpv4Mapped = (0 until 10).all { b[it].toInt() == 0 } &&
+                (b[10].toInt() and 0xff) == 0xff && (b[11].toInt() and 0xff) == 0xff
+            isUla || isNat64 || is6to4 || isTeredo || isIpv4Compat || isIpv4Mapped
+        }
         return addr.isAnyLocalAddress || addr.isLoopbackAddress || addr.isLinkLocalAddress ||
-            addr.isSiteLocalAddress || addr.isMulticastAddress || isIpv4Reserved || isIpv6UlaOrNat64
+            addr.isSiteLocalAddress || addr.isMulticastAddress || isIpv4Reserved || isIpv6Reserved
     }
 
     private fun httpsUrl(uri: URI): URI {
-        val host = uri.host?.trim()?.trimEnd('.')?.lowercase()
+        val host = uri.host?.trim()?.trimEnd('.')?.lowercase(Locale.ROOT)
         require(
             uri.scheme.equals("https", true) &&
                 !host.isNullOrEmpty() &&
@@ -126,12 +136,18 @@ internal object UserScriptSource {
     fun read(input: InputStream, deadlineNs: Long = 0L): String {
         val bytes = ByteArrayOutputStream()
         val buffer = ByteArray(8192)
+        var zeroReads = 0
         while (true) {
             if (deadlineNs != 0L && System.nanoTime() > deadlineNs) {
                 error("Истекло время загрузки скрипта")
             }
             val count = input.read(buffer)
             if (count < 0) break
+            if (count == 0) {
+                require(++zeroReads < 64) { "Поток загрузки завис" }
+                continue
+            }
+            zeroReads = 0
             require(bytes.size() + count <= MAX_BYTES) { "Скрипт больше 4 МБ" }
             bytes.write(buffer, 0, count)
         }

@@ -62,7 +62,32 @@ function encodeScriptBytes(bytes) {
   return btoa(chunks.join(""));
 }
 
-async function scriptRequest(script, request, callerKey = "0:0", selfHost = null) {
+function concatChunks(parts, totalSize) {
+  if (parts.length === 1) return parts[0];
+  const out = new Uint8Array(totalSize);
+  let offset = 0;
+  for (let i = 0; i < parts.length; i++) {
+    out.set(parts[i], offset);
+    offset += parts[i].byteLength;
+  }
+  return out;
+}
+
+function abortTabXhrs(tabId) {
+  const prefix = ":" + String(tabId) + ":";
+  for (const [key, state] of activeXhrControllers.entries()) {
+    if (key.includes(prefix)) {
+      state.abortedByUser = true;
+      try { state.controller.abort(); } catch (_) {}
+    }
+  }
+}
+
+if (typeof browser !== "undefined" && browser.tabs && browser.tabs.onRemoved) {
+  browser.tabs.onRemoved.addListener(tabId => abortTabXhrs(tabId));
+}
+
+async function scriptRequest(script, request, callerKey = "0:0", selfHost = null, rawBytes = false) {
   const allowed = (...names) => names.some(name => script.grants.includes(name));
   if (request.op === "xhr_abort") {
     const key = script.id + ":" + callerKey + ":" + String(request.reqId || "");
@@ -122,7 +147,8 @@ async function scriptRequest(script, request, callerKey = "0:0", selfHost = null
       return {
         status: response.status, statusText: response.statusText, finalUrl: response.url || url.href,
         responseHeaders: Array.from(response.headers, pair => pair.join(": ")).join("\r\n"),
-        mime: response.headers.get("content-type"), body: new Blob(parts)
+        mime: response.headers.get("content-type"),
+        body: rawBytes ? concatChunks(parts, size) : new Blob(parts)
       };
     } catch (err) {
       if (state.timedOut) return { timedOut: true, finalUrl: url.href };
@@ -198,9 +224,11 @@ async function handleScriptCall(msg, sender) {
     script.queue = job.then(() => {}, () => {}).finally(() => { script.queueDepth = Math.max(0, script.queueDepth - 1); });
     return JSON.stringify(await job);
   }
-  const result = await scriptRequest(script, request, callerKey, selfHost);
+  const result = await scriptRequest(script, request, callerKey, selfHost, true);
   if (result.timedOut || result.aborted) return JSON.stringify(result);
-  const bytes = new Uint8Array(await result.body.arrayBuffer());
+  const bytes = result.body instanceof Uint8Array
+    ? result.body
+    : new Uint8Array(await result.body.arrayBuffer());
   result.body = encodeScriptBytes(bytes);
   return JSON.stringify(result);
 }

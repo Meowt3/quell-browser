@@ -8,6 +8,7 @@ import java.io.File
 import java.io.FileOutputStream
 import java.net.HttpURLConnection
 import java.net.URL
+import java.util.Locale
 import java.util.UUID
 
 data class PreparedExtension(
@@ -58,8 +59,7 @@ object ExtensionInstaller {
         return try {
             prepare(dir)
         } catch (e: Exception) {
-            dir.listFiles()?.forEach { it.delete() }
-            dir.delete()
+            dir.deleteRecursively()
             throw e
         }
     }
@@ -74,8 +74,7 @@ object ExtensionInstaller {
         val stageName = Regex("stage-[a-f0-9-]{36}")
         root.listFiles()?.forEach { dir ->
             if (stageName.matches(dir.name) && dir.canonicalFile == dir.absoluteFile) {
-                dir.listFiles()?.forEach { it.delete() }
-                dir.delete()
+                dir.deleteRecursively()
             }
         }
     }
@@ -101,7 +100,7 @@ object ExtensionInstaller {
                 ) {
                     "Идентификатор AMO не совпадает с манифестом"
                 }
-                prepared.copy(extId = guid, storeKey = "amo:${parsed.value.lowercase()}")
+                prepared.copy(extId = guid, storeKey = "amo:${parsed.value.lowercase(Locale.ROOT)}")
             }
             "amo_direct_xpi" -> {
                 val xpi = File(dir, "addon.xpi")
@@ -120,6 +119,10 @@ object ExtensionInstaller {
 
     fun prepareFromLocalUri(context: Context, core: BrowserCore, uri: Uri) = stage(context) { dir ->
         require(uri.scheme == "content") { "Выберите файл через системный диалог" }
+        val auth = uri.authority.orEmpty().substringAfterLast('@')
+        require(auth != context.packageName && !auth.startsWith("${context.packageName}.")) {
+            "Внутренние файлы приложения недоступны"
+        }
         val tmp = File(dir, "addon.xpi")
         context.contentResolver.openInputStream(uri)?.use { copyBounded(it, tmp) }
             ?: error("Не удалось открыть выбранный файл")
@@ -169,7 +172,7 @@ object ExtensionInstaller {
         if (parsed.userInfo != null) {
             throw IllegalStateException("Запрещён URL с userinfo")
         }
-        val host = parsed.host.lowercase()
+        val host = parsed.host.lowercase(Locale.ROOT)
         val ok = host in allowedHosts && (parsed.port == -1 || parsed.port == 443)
         if (!ok) {
             throw IllegalStateException("Запрещённый хост загрузки: $host")
@@ -218,9 +221,15 @@ object ExtensionInstaller {
             conn.inputStream.use { input ->
                 val buf = ByteArray(8192)
                 var total = 0
+                var zeroReads = 0
                 while (true) {
                     val n = input.read(buf)
-                    if (n <= 0) break
+                    if (n < 0) break
+                    if (n == 0) {
+                        check(++zeroReads < 64) { "Поток ответа API завис" }
+                        continue
+                    }
+                    zeroReads = 0
                     total += n
                     if (total > MAX_JSON_BYTES) throw IllegalStateException("Ответ API слишком велик")
                     out.write(buf, 0, n)
@@ -243,11 +252,17 @@ object ExtensionInstaller {
 
     private fun copyBounded(input: java.io.InputStream, target: File) {
         var total = 0L
+        var zeroReads = 0
         FileOutputStream(target).use { out ->
             val buf = ByteArray(16 * 1024)
             while (true) {
                 val n = input.read(buf)
-                if (n <= 0) break
+                if (n < 0) break
+                if (n == 0) {
+                    check(++zeroReads < 64) { "Поток загрузки завис" }
+                    continue
+                }
+                zeroReads = 0
                 total += n
                 check(total <= MAX_EXT_BYTES) { "Файл превышает лимит 35 МБ" }
                 out.write(buf, 0, n)

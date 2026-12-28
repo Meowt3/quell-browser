@@ -160,10 +160,12 @@ for aar_dir in "$DEPS_DIR/extracted"/*; do
 done
 
 RES_APK="$BUILD_DIR/resources.apk"
+AAPT_PRO="$BUILD_DIR/aapt_rules.pro"
 AAPT_LINK_ARGS=(
   -I "$ANDROID_JAR"
   --manifest "$MERGED_MANIFEST"
   --java "$BUILD_DIR/gen"
+  --proguard "$AAPT_PRO"
   --auto-add-overlay
   --min-sdk-version 26
   --target-sdk-version 34
@@ -267,7 +269,18 @@ if [[ ! -f "$R8_JAR" ]]; then
   mv "$R8_JAR.tmp" "$R8_JAR"
 fi
 echo "$R8_SHA256  $R8_JAR" | sha256sum -c -
-java -cp "$R8_JAR" com.android.tools.r8.D8 --min-api 26 --release --lib "$ANDROID_JAR" --output "$BUILD_DIR/dex" "${D8_INPUTS[@]}"
+R8_PG_ARGS=(--pg-conf "$ANDROID_DIR/proguard-rules.pro" --pg-conf "$AAPT_PRO")
+while IFS= read -r -d '' pg; do
+  R8_PG_ARGS+=(--pg-conf "$pg")
+done < <(find "$DEPS_DIR/extracted" -name 'proguard.txt' -print0)
+
+echo "=== [6/7] Shrink & convert classes + deps to DEX with R8 ==="
+java -Xmx1024m -cp "$R8_JAR" com.android.tools.r8.R8 \
+  --min-api 26 --release \
+  --lib "$ANDROID_JAR" \
+  "${R8_PG_ARGS[@]}" \
+  --output "$BUILD_DIR/dex" \
+  "${D8_INPUTS[@]}"
 ls -lh "$BUILD_DIR/dex"
 
 echo "=== [7/7] Strip omni.ja bloat, package, 16KB zipalign, and sign Quell.apk ==="
