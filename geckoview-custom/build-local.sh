@@ -5,7 +5,7 @@ set -euo pipefail
 # Requirements: Linux x86_64, 16+ GB RAM, 50+ GB free disk space, Python 3, curl, tar, xz.
 #
 # Usage:
-#   FIREFOX_VERSION=140.0 ./geckoview-custom/build-local.sh
+#   FIREFOX_VERSION=162.0.2 ./geckoview-custom/build-local.sh
 #   # Or specify an existing checkout:
 #   MOZ_SRC_DIR=/path/to/firefox ./geckoview-custom/build-local.sh
 
@@ -13,7 +13,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 OUT_DIR="${OUT_DIR:-$ROOT_DIR/out-geckoview}"
 WORK_DIR="${WORK_DIR:-$ROOT_DIR/.gecko-work}"
-FIREFOX_VERSION="${FIREFOX_VERSION:-140.0}"
+FIREFOX_VERSION="${FIREFOX_VERSION:-162.0.2}"
 STRIP_OMNI="${STRIP_OMNI:-1}"
 
 mkdir -p "$OUT_DIR" "$WORK_DIR"

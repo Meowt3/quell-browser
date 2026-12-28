@@ -17,17 +17,17 @@
 ### Вариант 1: GitHub Actions (без ПК)
 1. Запушь репозиторий на GitHub.
 2. Открой вкладку **Actions → Build Custom Debloated GeckoView (arm64-v8a) → Run workflow**.
-3. Укажи версию Firefox (например, `140.0`) и дождись сборки.
+3. Укажи версию Firefox (по умолчанию `162.0.2`, точно совпадает с API текущего GeckoView 162 в Quell) и дождись сборки.
 4. Скачай артефакт `geckoview-quell-arm64-v8a-*.aar` на телефон.
 
 ### Вариант 2: Локально на ПК (Linux x86_64, 16+ ГБ RAM, 50+ ГБ SSD)
 ```bash
-FIREFOX_VERSION=140.0 ./geckoview-custom/build-local.sh
+FIREFOX_VERSION=162.0.2 ./geckoview-custom/build-local.sh
 ```
 
 ## Как подставить собранный AAR в Quell на телефоне
 ```bash
-./android/use_custom_geckoview.sh /storage/emulated/0/Download/geckoview-quell-arm64-v8a-140.0.aar
+./android/use_custom_geckoview.sh /storage/emulated/0/Download/geckoview-quell-arm64-v8a-162.0.2.aar
 ./android/build.sh
 ```
 

@@ -4,9 +4,9 @@ on:
   workflow_dispatch:
     inputs:
       firefox_version:
-        description: "Official Firefox release version on archive.mozilla.org (e.g. 140.0, 141.0)"
+        description: "Official Firefox release version on archive.mozilla.org (matches Quell GeckoView 162)"
         required: true
-        default: "140.0"
+        default: "162.0.2"
       strip_omni:
         description: "Strip devtools, remote/marionette, ML/translations, and unused locales from omni.ja"
         required: true
