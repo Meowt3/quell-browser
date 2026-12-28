@@ -7,7 +7,9 @@ let allowDomains = new Set();
 let whitelist = new Set();
 let privateWhitelist = new Set();
 let urlPatterns = [];
-let hostPathRules = [];
+let urlPatternsRegex = null;
+let hostPathIndex = new Map();
+let regDomainCache = new Map();
 let cosmeticCss = "";
 let domainCosmetic = new Map();
 let configLoaded = false;
@@ -156,23 +158,41 @@ function hostMatchesSuffix(host, ruleHost) {
   return h === ruleHost || h.endsWith("." + ruleHost);
 }
 
-function isIpv4(host) {
-  return /^\d{1,3}(\.\d{1,3}){3}$/.test(host);
+function isIpLiteral(host) {
+  return host.includes(":") || /^\d{1,3}(\.\d{1,3}){3}$/.test(host);
 }
+
+const TWO_LEVEL_TLDS = new Set([
+  "jp:or", "jp:ne", "jp:go", "jp:ad", "jp:gr",
+  "ua:in", "ua:kiev", "ua:dn", "ua:kh", "ua:od", "ua:lviv",
+  "ru:msk", "ru:spb", "uk:me", "uk:ltd", "uk:plc"
+]);
 
 function registrableDomain(host) {
   const clean = host.replace(/\.+$/, "");
-  if (isIpv4(clean)) return clean;
-  const parts = clean.split(".");
-  if (parts.length <= 2) return clean;
-  const last1 = parts[parts.length - 1];
-  const last2 = parts[parts.length - 2];
-  const take =
-    last1.length === 2 &&
-    (last2 === "co" || last2 === "com" || last2 === "org" || last2 === "net" || last2 === "gov" || last2 === "ac")
-      ? 3
-      : 2;
-  return parts.slice(parts.length - take).join(".");
+  const cached = regDomainCache.get(clean);
+  if (cached !== undefined) return cached;
+  let result = clean;
+  if (!isIpLiteral(clean)) {
+    const parts = clean.split(".");
+    if (parts.length > 2) {
+      const last1 = parts[parts.length - 1];
+      const last2 = parts[parts.length - 2];
+      const isTwoLevel =
+        last1.length === 2 &&
+        (last2 === "co" || last2 === "com" || last2 === "org" || last2 === "net" ||
+          last2 === "gov" || last2 === "ac" || last2 === "edu" || last2 === "mil" ||
+          TWO_LEVEL_TLDS.has(last1 + ":" + last2));
+      result = parts.slice(parts.length - (isTwoLevel ? 3 : 2)).join(".");
+    }
+  }
+  if (regDomainCache.size > 512) regDomainCache.clear();
+  regDomainCache.set(clean, result);
+  return result;
+}
+
+function escapeRegExpLiteral(str) {
+  return str.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
 function extractHost(urlStr) {
@@ -193,7 +213,10 @@ function applyConfig(cfg) {
     whitelist = new Set(Array.isArray(cfg.whitelist) ? cfg.whitelist.map(normalizeHost) : []);
     privateWhitelist = new Set(Array.isArray(cfg.private_whitelist) ? cfg.private_whitelist.map(normalizeHost) : []);
     urlPatterns = Array.isArray(cfg.url_patterns) ? cfg.url_patterns : [];
-    hostPathRules = [];
+    urlPatternsRegex = urlPatterns.length > 0
+      ? new RegExp(urlPatterns.map(escapeRegExpLiteral).join("|"))
+      : null;
+    hostPathIndex = new Map();
     if (Array.isArray(cfg.host_path_rules)) {
       for (const raw of cfg.host_path_rules) {
         if (typeof raw !== "string") continue;
@@ -201,14 +224,18 @@ function applyConfig(cfg) {
         const body = tpOnly ? raw.slice(3) : raw;
         const slash = body.indexOf("/");
         if (slash > 0) {
-          hostPathRules.push({
-            host: body.slice(0, slash).toLowerCase(),
-            path: body.slice(slash).toLowerCase(),
-            tpOnly
-          });
+          const host = body.slice(0, slash).toLowerCase();
+          const path = body.slice(slash).toLowerCase();
+          let bucket = hostPathIndex.get(host);
+          if (!bucket) {
+            bucket = [];
+            hostPathIndex.set(host, bucket);
+          }
+          bucket.push({ path, tpOnly });
         }
       }
     }
+    regDomainCache.clear();
     cosmeticCss = typeof cfg.cosmetic_css === "string" ? cfg.cosmetic_css : "";
     domainCosmetic = new Map();
     if (cfg.domain_cosmetic && typeof cfg.domain_cosmetic === "object" && !Array.isArray(cfg.domain_cosmetic)) {
@@ -266,20 +293,23 @@ function shouldBlockRequest(details) {
   const pageUrl = details.documentUrl || details.originUrl || details.initiator || "";
   const pageHost = extractHost(pageUrl).replace(/\.+$/, "");
   const normPageHost = normalizeHost(pageHost);
-  if (normPageHost === "accounts.firefox.com" || normPageHost === "oauth.accounts.firefox.com") {
+  let topFrameHost = "";
+  if (Array.isArray(details.frameAncestors) && details.frameAncestors.length > 0) {
+    const topFrame = details.frameAncestors[details.frameAncestors.length - 1];
+    topFrameHost = extractHost(topFrame && topFrame.url ? topFrame.url : "").replace(/\.+$/, "");
+  }
+  const normTopHost = normalizeHost(topFrameHost);
+  if (normPageHost === "accounts.firefox.com" || normPageHost === "oauth.accounts.firefox.com" ||
+      normPageHost === "accounts.google.com" || normTopHost === "accounts.google.com") {
     return false;
   }
   const isIncognito = details.incognito === true;
-  if (normPageHost && hostMatchesSet(normPageHost, isIncognito ? privateWhitelist : whitelist)) {
+  const activeWl = isIncognito ? privateWhitelist : whitelist;
+  if (normPageHost && hostMatchesSet(normPageHost, activeWl)) {
     return false;
   }
-  // Check top-level ancestor for subresources inside third-party iframes on whitelisted pages
-  if (Array.isArray(details.frameAncestors) && details.frameAncestors.length > 0) {
-    const topFrame = details.frameAncestors[details.frameAncestors.length - 1];
-    const topHost = normalizeHost(extractHost(topFrame && topFrame.url ? topFrame.url : "").replace(/\.+$/, ""));
-    if (topHost && hostMatchesSet(topHost, isIncognito ? privateWhitelist : whitelist)) {
-      return false;
-    }
+  if (normTopHost && hostMatchesSet(normTopHost, activeWl)) {
+    return false;
   }
   if (hostMatchesSet(reqHost, allowDomains)) {
     return false;
@@ -287,23 +317,28 @@ function shouldBlockRequest(details) {
   if (hostMatchesSet(reqHost, domains)) {
     return true;
   }
-  const isThirdParty = Boolean(pageHost && registrableDomain(reqHost) !== registrableDomain(pageHost));
+  const partyHost = topFrameHost || pageHost;
+  const isThirdParty = Boolean(partyHost && registrableDomain(reqHost) !== registrableDomain(partyHost));
   if (isThirdParty && hostMatchesSet(reqHost, thirdPartyDomains)) {
     return true;
   }
   const pathAndQuery = (parsedUrl.pathname + parsedUrl.search).toLowerCase();
-  for (let i = 0; i < hostPathRules.length; i++) {
-    const rule = hostPathRules[i];
-    if (rule.tpOnly && !isThirdParty) continue;
-    if (hostMatchesSuffix(reqHost, rule.host) && pathAndQuery.startsWith(rule.path)) {
-      return true;
+  let curHost = reqHost;
+  while (curHost) {
+    const rules = hostPathIndex.get(curHost);
+    if (rules) {
+      for (let i = 0; i < rules.length; i++) {
+        const rule = rules[i];
+        if (rule.tpOnly && !isThirdParty) continue;
+        if (pathAndQuery.startsWith(rule.path)) return true;
+      }
     }
+    const dot = curHost.indexOf(".");
+    if (dot === -1) break;
+    curHost = curHost.slice(dot + 1);
   }
-  const lower = details.url.toLowerCase();
-  for (let i = 0; i < urlPatterns.length; i++) {
-    if (lower.indexOf(urlPatterns[i]) !== -1) {
-      return true;
-    }
+  if (urlPatternsRegex && urlPatternsRegex.test(parsedUrl.pathname.toLowerCase())) {
+    return true;
   }
   return false;
 }
@@ -493,9 +528,11 @@ function connectToApp() {
         reconnectDelayMs = 500;
         applyConfig(msg.config);
       } else if (msg?.type === "user_scripts" && Array.isArray(msg.items)) {
-        applyUserScripts(msg.items).then(failed => {
+        applyUserScripts(msg.items, msg.changedId).then(failed => {
           if (port === nativePort) port.postMessage({type:"script_status", failed});
         }).catch(() => {});
+      } else if (msg?.type === "delete_script_storage" && Number.isInteger(msg.id) && msg.id > 0) {
+        applyUserScripts([], msg.id, true).catch(() => {});
       } else if (msg && msg.type === "store_state" && msg.state && typeof msg.state === "object") {
         broadcastStoreState(msg.state);
       } else if (msg?.type === "autofill_cancel" && Number.isInteger(msg.webTab)) {
@@ -536,6 +573,7 @@ function connectToApp() {
       }
     });
     port.postMessage({ type: "ready" });
+    if (pendingBlocked > 0) flushBlocked();
     scanActiveLogins();
   } catch (_) {
     scheduleReconnect();

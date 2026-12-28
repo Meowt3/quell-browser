@@ -33,17 +33,24 @@
   function sameTarget(el) {
     const form = el.form;
     if (el.hasAttribute("href") || el.closest("a[href]")) return false;
-    if (!form) return !el.hasAttribute("formaction") && !el.hasAttribute("formtarget");
+    const baseTarget = (document.querySelector("base[target]")?.getAttribute("target") || "").trim();
     const safe = (action, where) => {
-      const url = new URL(action || location.href, document.baseURI);
+      const cleanAction = typeof action === "string" ? action.trim() : "";
+      const url = new URL(cleanAction || location.href, document.baseURI);
+      const effTarget = (where == null || where === "" ? baseTarget : where).trim();
       return url.origin === location.origin && url.protocol === location.protocol &&
-        !url.username && !url.password && (!where || where === "_self");
+        !url.username && !url.password && (!effTarget || effTarget === "_self");
     };
+    if (!form) return !el.hasAttribute("formaction") && !el.hasAttribute("formtarget");
     try {
-      if (!safe(form.action, form.target)) return false;
-      return Array.from(form.elements).every(btn =>
+      const formAction = Element.prototype.getAttribute.call(form, "action");
+      const formTarget = Element.prototype.getAttribute.call(form, "target");
+      if (!safe(formAction, formTarget)) return false;
+      const elementsGetter = Object.getOwnPropertyDescriptor(HTMLFormElement.prototype, "elements")?.get;
+      const controls = elementsGetter ? elementsGetter.call(form) : form.querySelectorAll("button,input");
+      return Array.from(controls).every(btn =>
         (!btn.hasAttribute("formaction") && !btn.hasAttribute("formtarget")) ||
-        safe(btn.getAttribute("formaction") ?? form.action, btn.getAttribute("formtarget") ?? form.target));
+        safe(btn.getAttribute("formaction") ?? formAction, btn.getAttribute("formtarget") ?? formTarget));
     } catch (_) { return false; }
   }
 
@@ -106,6 +113,12 @@
     if (passwords.length && (!pw || ac(pw).includes("new-password") || ac(pw).includes("one-time-code") ||
         !sameTarget(pw) || passwords.some(other => other !== pw && scopeOf(other) === scopeOf(pw)))) {
       return {stage:"none"};
+    }
+    if (pw) {
+      const pwForm = pw.form;
+      const pwCtx = [location.pathname, pwForm?.id, pwForm?.name, pwForm?.getAttribute("action"),
+        (pw.closest("main,[role=dialog]") || document).querySelector("h1,h2,legend")?.textContent].join(" ");
+      if (blocked.test(pwCtx) && !signIn.test(pwCtx)) return {stage:"none"};
     }
     const scope = pw && scopeOf(pw);
     let user = null, best = 0;
@@ -214,7 +227,7 @@
 
   function isIdentity(field) {
     return field.type === "email" || ac(field).includes("username") ||
-      /^(?:user(?:name)?|email|identifier|login|account)$/i.test(field.name);
+      /^(?:user(?:name|[-_]?id)?|e-?mail|phone|identifier|login|account|логин|почт\w*|телефон)$/i.test(field.name || "");
   }
 
   function identityChanged(e) {
@@ -227,20 +240,30 @@
       stepSignal("cancel");
     }
   }
-  document.addEventListener("keydown", e => {
+  window.addEventListener("keydown", e => {
     const step = pendingStep;
     if (!step?.awaitingEnter || !e.isTrusted || e.key !== "Enter") return;
-    if (e.target !== step.user || step.user.value !== step.username ||
+    if (document.activeElement?.tagName === "IFRAME" ||
+        e.target !== step.user || step.user.value !== step.username ||
         detect().user !== step.user || !nextButton(step.user)) {
       e.preventDefault();
       e.stopImmediatePropagation();
       return endStep(true);
     }
     step.awaitingEnter = false;
+    step.enterConsumed = true;
     step.enterSubmitter = nextButton(step.user);
-    setTimeout(() => { step.enterSubmitter = null; }, 0);
+    setTimeout(() => { step.enterSubmitter = null; step.enterConsumed = false; }, 120);
     stepSignal("advance");
   }, true);
+  window.addEventListener("keyup", e => {
+    const step = pendingStep;
+    if (!step || e.key !== "Enter" || step.awaitingEnter || step.enterConsumed) return;
+    if (document.activeElement?.tagName === "IFRAME") endStep(true);
+  }, true);
+  window.addEventListener("blur", () => {
+    if (pendingStep?.awaitingEnter) endStep(true);
+  });
   document.addEventListener("input", identityChanged, true);
   document.addEventListener("change", identityChanged, true);
   // A separate manual action between steps may select an entirely different account.
@@ -317,9 +340,19 @@
   // Ignore unrelated animations and feed updates on pages without login fields.
   const observer = new MutationObserver(changes => {
     if (!window.document || scanTimer !== null) return;
-    if (changes.some(change => change.target.tagName === "INPUT" ||
-        (change.type === "childList" && (lastStage !== "none" || document.querySelector("input"))) ||
-        (change.type === "attributes" && change.target.querySelector?.("input")))) scheduleScan();
+    if (changes.some(change => {
+      if (change.target.tagName === "INPUT") return true;
+      if (change.type === "childList") return lastStage !== "none" || Boolean(document.querySelector("input"));
+      if (change.type === "attributes") {
+        if ((change.attributeName === "class" || change.attributeName === "style") &&
+            lastStage === "none" &&
+            !change.target.matches?.("form,[role='dialog'],[hidden],[inert],[aria-hidden]")) {
+          return false;
+        }
+        return Boolean(change.target.querySelector?.("input"));
+      }
+      return false;
+    })) scheduleScan();
   });
   observer.observe(document, { childList:true, subtree:true, attributes:true,
     attributeFilter:["type","autocomplete","hidden","disabled","readonly","aria-hidden","inert","style","class"] });

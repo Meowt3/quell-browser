@@ -32,7 +32,12 @@ internal class PlumeSheet(
                 0xFF737D90.toInt()
             }
             val disabledTrack = pal.withAlpha(enabledTrack, 0.40f)
-            val enabledThumb = if (checked) pal.accentOn else Color.WHITE
+            // The platform draws the track translucent and the thumb partly over the card.
+            val enabledThumb = when {
+                checked && !pal.isLight -> pal.accent
+                checked -> pal.accentOn
+                else -> Color.WHITE
+            }
             val disabledThumb = pal.withAlpha(enabledThumb, 0.55f)
             val states = arrayOf(
                 intArrayOf(android.R.attr.state_enabled),
@@ -142,7 +147,7 @@ internal class PlumeSheet(
                 contentDescription = "Закрыть"
                 gravity = Gravity.CENTER
                 action {}
-            }, dp(42), dp(42))
+            }, dp(48), dp(48))
         }, 1)
     }
 

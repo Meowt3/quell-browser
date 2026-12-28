@@ -1,0 +1,8 @@
+{
+  global:
+    Java_org_quell_browser_core_NativeCore_nativeOpen;
+    Java_org_quell_browser_core_NativeCore_nativeDispatch;
+    Java_org_quell_browser_core_NativeCore_nativeClose;
+  local:
+    *;
+};

@@ -110,6 +110,34 @@ const CHROME_UNSUPPORTED_PERMS: &[(&str, &str)] = &[
         "system.display",
         "chrome.system.* (не поддерживается в Firefox)",
     ),
+    (
+        "declarativeContent",
+        "chrome.declarativeContent (не поддерживается в Firefox)",
+    ),
+    (
+        "favicon",
+        "chrome.favicon (не поддерживается в Firefox)",
+    ),
+    (
+        "readingList",
+        "chrome.readingList (не поддерживается в Firefox)",
+    ),
+    (
+        "contentSettings",
+        "chrome.contentSettings (не поддерживается в Firefox)",
+    ),
+    (
+        "platformKeys",
+        "chrome.platformKeys (ChromeOS-only API)",
+    ),
+    (
+        "certificateProvider",
+        "chrome.certificateProvider (ChromeOS-only API)",
+    ),
+    (
+        "fileSystemProvider",
+        "chrome.fileSystemProvider (ChromeOS-only API)",
+    ),
 ];
 
 const CHROME_ONLY_MANIFEST_KEYS: &[&str] = &[
@@ -133,13 +161,21 @@ const CHROME_JS_API_PROBES: &[(&str, &str)] = &[
     ("chrome.debugger", "chrome.debugger"),
     ("chrome.tabCapture", "chrome.tabCapture"),
     ("chrome.desktopCapture", "chrome.desktopCapture"),
+    ("chrome.declarativeContent", "chrome.declarativeContent"),
+    ("chrome.readingList", "chrome.readingList"),
+    ("chrome.favicon", "chrome.favicon"),
+    ("chrome.contentSettings", "chrome.contentSettings"),
     (
         "chrome.identity.getAuthToken",
         "chrome.identity.getAuthToken",
     ),
+    ("chrome.runtime.onMessageExternal", "chrome.runtime.onMessageExternal"),
+    ("chrome.runtime.connectExternal", "chrome.runtime.connectExternal"),
+    ("importScripts(", "importScripts() в event page"),
 ];
 
 const QUELL_CHROME_SHIM_NAME: &str = "__quell_chrome_shim.js";
+const QUELL_CHROME_MODULE_BOOT_NAME: &str = "__quell_chrome_boot.mjs";
 const QUELL_CHROME_SHIM_JS: &str = r#"(function(){
   try {
     var g = typeof globalThis !== "undefined" ? globalThis : (typeof window !== "undefined" ? window : self);
@@ -148,11 +184,35 @@ const QUELL_CHROME_SHIM_JS: &str = r#"(function(){
       g.chrome = g.browser;
     }
     if (typeof g.chrome !== "undefined" && typeof g.browser !== "undefined") {
+      // Namespace aliases only. Gecko still checks every extension permission.
+      for (const name of ["runtime", "storage", "scripting", "i18n", "tabs", "commands"]) {
+        try {
+          if (!g.chrome[name] && g.browser[name]) g.chrome[name] = g.browser[name];
+        } catch (_) {}
+      }
       if (!g.chrome.action && g.browser.browserAction) {
         g.chrome.action = g.browser.browserAction;
       }
       if (!g.chrome.offscreen) {
+        var reasons = Object.freeze({
+          TESTING: "TESTING",
+          AUDIO_PLAYBACK: "AUDIO_PLAYBACK",
+          IFRAME_SCRIPTING: "IFRAME_SCRIPTING",
+          DOM_SCRAPING: "DOM_SCRAPING",
+          BLOBS: "BLOBS",
+          DOM_PARSER: "DOM_PARSER",
+          USER_MEDIA: "USER_MEDIA",
+          DISPLAY_MEDIA: "DISPLAY_MEDIA",
+          WEB_RTC: "WEB_RTC",
+          CLIPBOARD: "CLIPBOARD",
+          LOCAL_STORAGE: "LOCAL_STORAGE",
+          WORKERS: "WORKERS",
+          BATTERY_STATUS: "BATTERY_STATUS",
+          MATCH_MEDIA: "MATCH_MEDIA",
+          GEOLOCATION: "GEOLOCATION"
+        });
         g.chrome.offscreen = {
+          Reason: reasons,
           hasDocument: function(){ return Promise.resolve(false); },
           createDocument: function(){ return Promise.reject(new Error("Quell: chrome.offscreen unsupported")); },
           closeDocument: function(){ return Promise.resolve(); }
@@ -421,7 +481,12 @@ pub fn verify_and_convert_crx(
         );
     }
 
+    let worker_path = manifest.pointer("/background/service_worker")
+        .and_then(Value::as_str).map(|p| p.trim_start_matches("./").to_owned());
+    let classic = classic_boot(&mut archive, &mut manifest, &mut warnings);
+    let mut gecko_guard = false;
     // Light static scan of JS files in archive for Chrome-only APIs
+    const MAX_JS_SCAN_BYTES: u64 = 6 * 1024 * 1024;
     for i in 0..archive.len() {
         let entry = archive.by_index(i)?;
         if entry.is_dir() {
@@ -431,12 +496,20 @@ pub fn verify_and_convert_crx(
         if !ename.ends_with(".js") && !ename.ends_with(".mjs") {
             continue;
         }
-        if entry.size() > 2 * 1024 * 1024 {
+        if entry.size() > MAX_JS_SCAN_BYTES {
+            warnings.push(format!("Пропущена проверка API в крупном файле {ename}"));
             continue;
         }
         let mut buf = Vec::new();
-        if entry.take(2 * 1024 * 1024).read_to_end(&mut buf).is_ok() {
+        if entry.take(MAX_JS_SCAN_BYTES).read_to_end(&mut buf).is_ok() {
             if let Ok(src) = std::str::from_utf8(&buf) {
+                let src = if worker_path.as_deref() == Some(ename.as_str()) {
+                    classic.as_deref().unwrap_or(src)
+                } else {
+                    src
+                };
+                gecko_guard |= src.contains("window.wrappedJSObject||")
+                    || src.contains("window.wrappedJSObject ||");
                 for (needle, label) in CHROME_JS_API_PROBES {
                     if src.contains(needle) {
                         let key = needle.strip_prefix("chrome.").unwrap_or(needle);
@@ -449,8 +522,11 @@ pub fn verify_and_convert_crx(
         }
     }
 
+    if gecko_guard {
+        warnings.push("Проверка wrappedJSObject может отключать часть функций в Firefox и Quell".into());
+    }
     let gecko_id = format!("{}@crx.quell.browser", verified.chrome_id);
-    adapt_chrome_manifest(&mut manifest, &gecko_id, &mut warnings);
+    let module_sw_boot = adapt_chrome_manifest(&mut manifest, &gecko_id, &mut warnings);
 
     let unsupported_apis: Vec<String> = unsupported_map.into_values().collect();
 
@@ -468,7 +544,7 @@ pub fn verify_and_convert_crx(
     let out_path = out_dir.join(format!("{}.xpi", verified.chrome_id));
     let tmp_path = out_dir.join(format!("{}.xpi.tmp", verified.chrome_id));
 
-    let write_res = write_converted_xpi(&mut archive, &manifest, &tmp_path);
+    let write_res = write_converted_xpi(&mut archive, &manifest, module_sw_boot.as_deref(), classic.as_deref(), &tmp_path);
     if let Err(e) = write_res {
         let _ = fs::remove_file(&tmp_path);
         return Err(e);
@@ -494,17 +570,91 @@ pub fn verify_and_convert_crx(
     })
 }
 
-fn adapt_chrome_manifest(manifest: &mut Value, gecko_id: &str, warnings: &mut Vec<String>) {
-    let Some(root) = manifest.as_object_mut() else {
-        return;
-    };
+// Classic workers can synchronously load packaged scripts. Gecko event pages
+// need the same execution order, with no network fetch or dynamic evaluation.
+const CLASSIC_BOOT: &str = "__quell_classic_boot.js";
+
+fn classic_boot<R: Read + std::io::Seek>(
+    archive: &mut ZipArchive<R>,
+    manifest: &mut Value,
+    warnings: &mut Vec<String>,
+) -> Option<String> {
+    let bg = manifest.get_mut("background")?;
+    if bg.get("type").and_then(Value::as_str) == Some("module")
+        || bg.get("scripts").and_then(Value::as_array).is_some_and(|s| !s.is_empty())
+    {
+        return None;
+    }
+    let worker = bg.get("service_worker")?.as_str()?.trim_start_matches("./");
+    if !is_safe_rel_zip_path(worker) || archive.by_name(CLASSIC_BOOT).is_ok() {
+        return None;
+    }
+    let source = read_zip_text(archive, worker).ok()?;
+    let (deps, body) = parse_worker_imports(worker, &source)?;
+    if deps.iter().any(|name| archive.by_name(name).is_err()) {
+        warnings.push("Не найдена локальная зависимость importScripts".into());
+        return None;
+    }
+    let mut scripts = deps;
+    scripts.push(CLASSIC_BOOT.into());
+    bg["scripts"] = serde_json::json!(scripts);
+    warnings.push("Фоновый скрипт и его локальные зависимости адаптированы для Gecko".into());
+    Some(body)
+}
+
+fn parse_worker_imports(worker: &str, source: &str) -> Option<(Vec<String>, String)> {
+    let mut rest = source.trim_start();
+    loop {
+        if let Some(comment) = rest.strip_prefix("/*") {
+            rest = comment.split_once("*/")?.1.trim_start();
+        } else if let Some(comment) = rest.strip_prefix("//") {
+            rest = comment.split_once('\n')?.1.trim_start();
+        } else {
+            break;
+        }
+    }
+    let args = rest.strip_prefix("importScripts")?.trim_start().strip_prefix('(')?;
+    let (literals, tail) = args.split_once(')')?;
+    let tail = tail.trim_start().strip_prefix(';')?;
+    let mut deps = Vec::new();
+    for literal in literals.split(',') {
+        let quoted = literal.trim();
+        let quote = quoted.chars().next()?;
+        if !matches!(quote, '\'' | '"') || deps.len() >= 32 {
+            return None;
+        }
+        let raw = quoted.strip_prefix(quote)?.strip_suffix(quote)?;
+        let name = raw.strip_prefix("./").unwrap_or(raw);
+        if !is_safe_rel_zip_path(name) || !name.ends_with(".js")
+            || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_./".contains(&b)) {
+            return None;
+        }
+        let path = match worker.rsplit_once('/') {
+            Some((dir, _)) => format!("{dir}/{name}"),
+            None => name.to_owned(),
+        };
+        if path == worker || path == QUELL_CHROME_SHIM_NAME || path == CLASSIC_BOOT {
+            return None;
+        }
+        deps.push(path);
+    }
+    Some((deps, format!("{};{}", &source[..source.len() - rest.len()], tail)))
+}
+
+fn adapt_chrome_manifest(
+    manifest: &mut Value,
+    gecko_id: &str,
+    warnings: &mut Vec<String>,
+) -> Option<String> {
+    let root = manifest.as_object_mut()?;
+    let mv = root.get("manifest_version").and_then(Value::as_u64).unwrap_or(3);
 
     // Strip Chrome-only top-level keys that cause Gecko manifest rejection or noise
     for key in CHROME_ONLY_MANIFEST_KEYS {
         root.remove(*key);
     }
 
-    // Add browser_specific_settings.gecko & gecko_android
+    // Merge browser_specific_settings.gecko & gecko_android while keeping our isolated CRX ID
     let bss = root
         .entry("browser_specific_settings".to_string())
         .or_insert_with(|| Value::Object(Map::new()));
@@ -512,67 +662,181 @@ fn adapt_chrome_manifest(manifest: &mut Value, gecko_id: &str, warnings: &mut Ve
         *bss = Value::Object(Map::new());
     }
     if let Some(bss_obj) = bss.as_object_mut() {
-        let mut gecko = Map::new();
-        gecko.insert("id".to_string(), Value::String(gecko_id.to_string()));
-        gecko.insert(
-            "strict_min_version".to_string(),
-            Value::String("109.0".to_string()),
-        );
-        bss_obj.insert("gecko".to_string(), Value::Object(gecko));
+        let gecko = bss_obj
+            .entry("gecko".to_string())
+            .or_insert_with(|| Value::Object(Map::new()));
+        if !gecko.is_object() {
+            *gecko = Value::Object(Map::new());
+        }
+        if let Some(g) = gecko.as_object_mut() {
+            g.insert("id".to_string(), Value::String(gecko_id.to_string()));
+            if let Some(min_v) = g.get("strict_min_version").and_then(Value::as_str) {
+                if parse_major_version(min_v).is_some_and(|maj| maj > 162) {
+                    warnings.push(format!("Расширение требует Firefox {min_v}+ (в Quell Gecko 162)"));
+                }
+            } else {
+                g.insert("strict_min_version".to_string(), Value::String("109.0".to_string()));
+            }
+        }
 
-        let mut gecko_android = Map::new();
-        gecko_android.insert(
-            "strict_min_version".to_string(),
-            Value::String("113.0".to_string()),
-        );
-        bss_obj.insert("gecko_android".to_string(), Value::Object(gecko_android));
+        let gecko_android = bss_obj
+            .entry("gecko_android".to_string())
+            .or_insert_with(|| Value::Object(Map::new()));
+        if !gecko_android.is_object() {
+            *gecko_android = Value::Object(Map::new());
+        }
+        if let Some(ga) = gecko_android.as_object_mut() {
+            if let Some(min_v) = ga.get("strict_min_version").and_then(Value::as_str) {
+                if parse_major_version(min_v).is_some_and(|maj| maj > 162) {
+                    warnings.push(format!(
+                        "Расширение требует Firefox Android {min_v}+ (в Quell Gecko 162)"
+                    ));
+                }
+            } else {
+                ga.insert("strict_min_version".to_string(), Value::String("113.0".to_string()));
+            }
+        }
     }
 
-    // Filter Chrome-only permissions so Gecko accepts the manifest
+    // Filter Chrome-only permissions and unsupported chrome:// match patterns
     filter_unsupported_perm_array(root, "permissions");
     filter_unsupported_perm_array(root, "optional_permissions");
+    if filter_chrome_match_patterns(root.get_mut("host_permissions")) {
+        warnings.push("Удалены шаблоны chrome:// из host_permissions".to_string());
+    }
+    if filter_chrome_match_patterns(root.get_mut("optional_host_permissions")) {
+        warnings.push("Удалены шаблоны chrome:// из optional_host_permissions".to_string());
+    }
 
-    // Adapt MV3 background.service_worker -> background.scripts (more reliable in GeckoView Android)
+    // Strip MV3-incompatible web_accessible_resources[].use_dynamic_url noise
+    if mv == 3 {
+        if let Some(war) = root
+            .get_mut("web_accessible_resources")
+            .and_then(Value::as_array_mut)
+        {
+            for item in war {
+                if let Some(obj) = item.as_object_mut() {
+                    obj.remove("use_dynamic_url");
+                }
+            }
+        }
+    }
+
+    // Adapt MV3 background.service_worker -> background.scripts without clobbering existing scripts
+    let mut module_sw_boot: Option<String> = None;
     if let Some(bg) = root.get_mut("background").and_then(Value::as_object_mut) {
-        if let Some(sw) = bg
+        if mv == 3 {
+            bg.remove("persistent");
+        }
+        let has_scripts = bg
+            .get("scripts")
+            .and_then(Value::as_array)
+            .is_some_and(|arr| !arr.is_empty());
+        if has_scripts {
+            bg.remove("service_worker");
+            if let Some(scripts) = bg.get_mut("scripts").and_then(Value::as_array_mut) {
+                let has_shim = scripts
+                    .iter()
+                    .any(|v| v.as_str() == Some(QUELL_CHROME_SHIM_NAME));
+                if !has_shim {
+                    scripts.insert(0, Value::String(QUELL_CHROME_SHIM_NAME.to_string()));
+                }
+            }
+        } else if let Some(sw) = bg
             .remove("service_worker")
             .and_then(|v| v.as_str().map(ToString::to_string))
         {
-            let mut scripts = Vec::new();
             let is_module = bg
                 .get("type")
                 .and_then(Value::as_str)
                 .is_some_and(|t| t.eq_ignore_ascii_case("module"));
-            if !is_module {
+            let mut scripts = Vec::new();
+            let norm_sw = sw.trim_start_matches("./").trim_start_matches('/');
+            if is_module && is_safe_rel_zip_path(norm_sw) {
+                let escaped = serde_json::to_string(&format!("./{norm_sw}"))
+                    .unwrap_or_else(|_| "\"\"".to_string());
+                module_sw_boot = Some(format!(
+                    "import \"./{QUELL_CHROME_SHIM_NAME}\";\nimport {escaped};\n"
+                ));
+                scripts.push(Value::String(QUELL_CHROME_MODULE_BOOT_NAME.to_string()));
+            } else {
                 scripts.push(Value::String(QUELL_CHROME_SHIM_NAME.to_string()));
+                scripts.push(Value::String(sw));
             }
-            scripts.push(Value::String(sw));
             bg.insert("scripts".to_string(), Value::Array(scripts));
             warnings.push(
                 "MV3 service_worker адаптирован в background.scripts для GeckoView".to_string(),
             );
         } else if let Some(scripts) = bg.get_mut("scripts").and_then(Value::as_array_mut) {
-            scripts.insert(0, Value::String(QUELL_CHROME_SHIM_NAME.to_string()));
+            let has_shim = scripts
+                .iter()
+                .any(|v| v.as_str() == Some(QUELL_CHROME_SHIM_NAME));
+            if !has_shim {
+                scripts.insert(0, Value::String(QUELL_CHROME_SHIM_NAME.to_string()));
+            }
         }
     }
 
-    // Prepend chrome shim to content_scripts
+    // Prepend chrome shim to isolated content_scripts only (skip world: "MAIN")
+    let mut dropped_cs_pattern = false;
     if let Some(cs_list) = root
         .get_mut("content_scripts")
         .and_then(Value::as_array_mut)
     {
-        for cs in cs_list {
-            if let Some(js) = cs
-                .as_object_mut()
-                .and_then(|o| o.get_mut("js"))
-                .and_then(Value::as_array_mut)
-            {
-                if !js.is_empty() {
-                    js.insert(0, Value::String(QUELL_CHROME_SHIM_NAME.to_string()));
+        for cs in cs_list.iter_mut() {
+            let Some(obj) = cs.as_object_mut() else {
+                continue;
+            };
+            if filter_chrome_match_patterns(obj.get_mut("matches")) {
+                dropped_cs_pattern = true;
+            }
+            let is_main_world = obj
+                .get("world")
+                .and_then(Value::as_str)
+                .is_some_and(|w| w.eq_ignore_ascii_case("MAIN"));
+            if !is_main_world {
+                if let Some(js) = obj.get_mut("js").and_then(Value::as_array_mut) {
+                    if !js.is_empty()
+                        && !js.iter().any(|v| v.as_str() == Some(QUELL_CHROME_SHIM_NAME))
+                    {
+                        js.insert(0, Value::String(QUELL_CHROME_SHIM_NAME.to_string()));
+                    }
                 }
             }
         }
+        cs_list.retain(|cs| {
+            cs.get("matches")
+                .and_then(Value::as_array)
+                .is_some_and(|a| !a.is_empty())
+        });
     }
+    if dropped_cs_pattern {
+        warnings.push("Удалены шаблоны chrome:// из content_scripts.matches".to_string());
+    }
+    module_sw_boot
+}
+
+fn parse_major_version(ver: &str) -> Option<u32> {
+    ver.split('.').next()?.trim().parse::<u32>().ok()
+}
+
+fn filter_chrome_match_patterns(val: Option<&mut Value>) -> bool {
+    let Some(arr) = val.and_then(Value::as_array_mut) else {
+        return false;
+    };
+    let before = arr.len();
+    arr.retain(|v| {
+        v.as_str()
+            .map(|s| {
+                let lower = s.trim().to_ascii_lowercase();
+                !lower.starts_with("chrome://")
+                    && !lower.starts_with("chrome-extension://")
+                    && !lower.starts_with("chrome-search://")
+                    && !lower.starts_with("chrome-untrusted://")
+            })
+            .unwrap_or(true)
+    });
+    arr.len() != before
 }
 
 fn filter_unsupported_perm_array(root: &mut Map<String, Value>, key: &str) {
@@ -585,6 +849,8 @@ fn filter_unsupported_perm_array(root: &mut Map<String, Value>, key: &str) {
 fn write_converted_xpi<R: Read + std::io::Seek>(
     src: &mut ZipArchive<R>,
     adapted_manifest: &Value,
+    module_sw_boot: Option<&str>,
+    classic: Option<&str>,
     out_path: &Path,
 ) -> Result<()> {
     let out_file = File::create(out_path)?;
@@ -601,6 +867,7 @@ fn write_converted_xpi<R: Read + std::io::Seek>(
         // Skip original manifest (replaced), old signature dir, and existing shim
         if name == "manifest.json"
             || name == QUELL_CHROME_SHIM_NAME
+            || (module_sw_boot.is_some() && name == QUELL_CHROME_MODULE_BOOT_NAME)
             || name.starts_with("META-INF/")
             || name.starts_with("_metadata/")
         {
@@ -623,6 +890,16 @@ fn write_converted_xpi<R: Read + std::io::Seek>(
     // Write chrome compatibility shim
     writer.start_file(QUELL_CHROME_SHIM_NAME, opts)?;
     writer.write_all(QUELL_CHROME_SHIM_JS.as_bytes())?;
+
+    if let Some(boot_js) = module_sw_boot {
+        writer.start_file(QUELL_CHROME_MODULE_BOOT_NAME, opts)?;
+        writer.write_all(boot_js.as_bytes())?;
+    }
+
+    if let Some(body) = classic {
+        writer.start_file(CLASSIC_BOOT, opts)?;
+        writer.write_all(body.as_bytes())?;
+    }
 
     // Write adapted manifest.json
     let manifest_bytes = serde_json::to_vec_pretty(adapted_manifest)?;
@@ -683,21 +960,43 @@ fn verify_crx3_bytes<'a>(raw: &'a [u8], store_id: Option<&str>) -> Result<Verifi
         bail!("CRX3 crx_id must be 16 bytes, got {}", crx_id_bytes.len());
     }
 
-    // Build canonical CRX3 signed payload digest:
+    // Build canonical CRX3 signed payload once to avoid copying up to 35 MB per proof:
     // "CRX3 SignedData\0" || LE32(signed_header_data.len()) || signed_header_data || zip_bytes
     let signed_len_le = (signed_header_data.len() as u32).to_le_bytes();
+    let mut signed_msg = Vec::with_capacity(
+        CRX3_SIGNED_DATA_PREFIX.len() + 4 + signed_header_data.len() + zip_bytes.len(),
+    );
+    signed_msg.extend_from_slice(CRX3_SIGNED_DATA_PREFIX);
+    signed_msg.extend_from_slice(&signed_len_le);
+    signed_msg.extend_from_slice(signed_header_data);
+    signed_msg.extend_from_slice(zip_bytes);
+
     let mut valid_proofs = 0usize;
     let mut matched_author_key = false;
     let mut publisher_verified = false;
 
     for (pub_der, sig_bytes) in &header.ecdsa_proofs {
-        if verify_ecdsa_crx3_proof(
-            pub_der,
-            sig_bytes,
-            &signed_len_le,
-            signed_header_data,
-            zip_bytes,
-        ) {
+        if verify_ecdsa_crx3_proof(pub_der, sig_bytes, &signed_msg) {
+            valid_proofs += 1;
+            let pk_hash = Sha256::digest(pub_der);
+            publisher_verified |= hex_lower(&pk_hash) == CWS_PUBLISHER_SHA256;
+            if &pk_hash[..16] == crx_id_bytes {
+                matched_author_key = true;
+            }
+        }
+    }
+
+    // Check strong RSA-2048+ proofs first (incl. any RSA publisher key) before evaluating legacy RSA-1024.
+    let chrome_id = encode_chrome_id(crx_id_bytes);
+    let mut deferred_rsa_1024: Vec<(&[u8], &[u8])> = Vec::new();
+    for (pub_der, sig_bytes) in &header.rsa_proofs {
+        if let Ok(pk) = RsaPublicKey::from_public_key_der(pub_der) {
+            if pk.n().bit_width() == 1024 {
+                deferred_rsa_1024.push((*pub_der, *sig_bytes));
+                continue;
+            }
+        }
+        if verify_rsa_crx3_proof(pub_der, sig_bytes, &signed_msg, false) {
             valid_proofs += 1;
             let pk_hash = Sha256::digest(pub_der);
             publisher_verified |= hex_lower(&pk_hash) == CWS_PUBLISHER_SHA256;
@@ -710,23 +1009,14 @@ fn verify_crx3_bytes<'a>(raw: &'a [u8], store_id: Option<&str>) -> Result<Verifi
     // Legacy author IDs exist in the Web Store. Authenticate the full payload
     // with the pinned publisher key and check the requested ID first. Local
     // files and unrelated proofs still require a modern standalone key.
-    let chrome_id = encode_chrome_id(crx_id_bytes);
     let authenticated_store = publisher_verified && store_id == Some(chrome_id.as_str());
-    for (pub_der, sig_bytes) in &header.rsa_proofs {
-        if verify_rsa_crx3_proof(
-            pub_der,
-            sig_bytes,
-            &signed_len_le,
-            signed_header_data,
-            zip_bytes,
-            authenticated_store && &Sha256::digest(pub_der)[..16] == crx_id_bytes,
-        ) {
+    for (pub_der, sig_bytes) in deferred_rsa_1024 {
+        if authenticated_store
+            && &Sha256::digest(pub_der)[..16] == crx_id_bytes
+            && verify_rsa_crx3_proof(pub_der, sig_bytes, &signed_msg, true)
+        {
             valid_proofs += 1;
-            let pk_hash = Sha256::digest(pub_der);
-            publisher_verified |= hex_lower(&pk_hash) == CWS_PUBLISHER_SHA256;
-            if &pk_hash[..16] == crx_id_bytes {
-                matched_author_key = true;
-            }
+            matched_author_key = true;
         }
     }
 
@@ -745,52 +1035,32 @@ fn verify_crx3_bytes<'a>(raw: &'a [u8], store_id: Option<&str>) -> Result<Verifi
 fn verify_rsa_crx3_proof(
     pub_der: &[u8],
     sig_bytes: &[u8],
-    signed_len_le: &[u8; 4],
-    signed_header_data: &[u8],
-    zip_bytes: &[u8],
+    signed_msg: &[u8],
     authenticated_store_author: bool,
 ) -> bool {
     let Ok(pub_key) = RsaPublicKey::from_public_key_der(pub_der) else {
         return false;
     };
-    if pub_key.n().bit_width() < 2048 && !(authenticated_store_author && pub_key.n().bit_width() == 1024) {
+    if pub_key.n().bit_width() < 2048
+        && !(authenticated_store_author && pub_key.n().bit_width() == 1024)
+    {
         return false;
     }
     let Ok(sig) = RsaSignature::try_from(sig_bytes) else {
         return false;
     };
     let verifier = RsaVerifyingKey::<Sha256>::new(pub_key);
-    let mut msg = Vec::with_capacity(
-        CRX3_SIGNED_DATA_PREFIX.len() + 4 + signed_header_data.len() + zip_bytes.len(),
-    );
-    msg.extend_from_slice(CRX3_SIGNED_DATA_PREFIX);
-    msg.extend_from_slice(signed_len_le);
-    msg.extend_from_slice(signed_header_data);
-    msg.extend_from_slice(zip_bytes);
-    verifier.verify(&msg, &sig).is_ok()
+    verifier.verify(signed_msg, &sig).is_ok()
 }
 
-fn verify_ecdsa_crx3_proof(
-    pub_der: &[u8],
-    sig_bytes: &[u8],
-    signed_len_le: &[u8; 4],
-    signed_header_data: &[u8],
-    zip_bytes: &[u8],
-) -> bool {
+fn verify_ecdsa_crx3_proof(pub_der: &[u8], sig_bytes: &[u8], signed_msg: &[u8]) -> bool {
     let Ok(pub_key) = P256Key::from_public_key_der(pub_der) else {
         return false;
     };
     let Ok(sig) = P256Signature::from_der(sig_bytes) else {
         return false;
     };
-    let mut msg = Vec::with_capacity(
-        CRX3_SIGNED_DATA_PREFIX.len() + 4 + signed_header_data.len() + zip_bytes.len(),
-    );
-    msg.extend_from_slice(CRX3_SIGNED_DATA_PREFIX);
-    msg.extend_from_slice(signed_len_le);
-    msg.extend_from_slice(signed_header_data);
-    msg.extend_from_slice(zip_bytes);
-    pub_key.verify(&msg, &sig).is_ok()
+    pub_key.verify(signed_msg, &sig).is_ok()
 }
 
 /// Encodes 16 raw CRX ID bytes into the 32-character Chrome extension ID alphabet (`a`..=`p`).
@@ -1163,7 +1433,12 @@ fn collect_permissions(manifest: &Value) -> Vec<String> {
         .into_iter()
         .flatten()
         .map(|cs| &cs["matches"]);
-    [&manifest["permissions"], &manifest["host_permissions"]]
+    [
+        &manifest["permissions"],
+        &manifest["optional_permissions"],
+        &manifest["host_permissions"],
+        &manifest["optional_host_permissions"],
+    ]
         .into_iter()
         .chain(matches)
         .filter_map(Value::as_array)
@@ -1503,5 +1778,106 @@ mod tests {
         assert!(report.sha256_verified);
         assert_eq!(report.name, "Localized");
         assert!(inspect_xpi(&xpi, Some(&"0".repeat(64))).is_err());
+    }
+
+    #[test]
+    fn resolves_only_packaged_classic_worker_dependencies() {
+        for bad in ["../bad.js", "https://example.org/a.js", "a%2fb.js", "/a.js", "a.js?x"] {
+            assert!(parse_worker_imports("sw.js", &format!("importScripts('{bad}');")).is_none());
+        }
+        assert!(parse_worker_imports("sw.js", "importScripts(variable);").is_none());
+        let dir = tempdir().unwrap();
+        let crx = dir.path().join("worker.crx");
+        let archive = build_zip(&[
+            ("manifest.json", br#"{"manifest_version":3,"name":"Worker","version":"1","background":{"service_worker":"js/sw.js"}}"#),
+            ("js/sw.js", br#"/* license */ importScripts("config.js"); start(config);"#),
+            ("js/config.js", b"const config = 42;"),
+            ("isolated.js", b"window.wrappedJSObject||init()"),
+        ]);
+        fs::write(&crx, build_signed_crx3_ecdsa(&archive).0).unwrap();
+        let report = verify_and_convert_crx(&crx, dir.path(), None).unwrap();
+        assert!(!report.unsupported_apis.iter().any(|a| a.contains("importScripts")));
+        assert!(report.warnings.iter().any(|w| w.contains("wrappedJSObject")));
+        let mut zip = ZipArchive::new(File::open(report.output_xpi_path).unwrap()).unwrap();
+        let m: Value = serde_json::from_str(&read_zip_text(&mut zip, "manifest.json").unwrap()).unwrap();
+        assert_eq!(m["background"]["scripts"][1], "js/config.js");
+        let entry = m["background"]["scripts"][2].as_str().unwrap();
+        let body = read_zip_text(&mut zip, entry).unwrap();
+        assert!(body.contains("/* license */") && body.contains("start(config)"));
+        assert!(!body.contains("importScripts("));
+        assert!(read_zip_text(&mut zip, "js/sw.js").unwrap().contains("importScripts("));
+    }
+
+    #[test]
+    fn adapts_dual_background_module_sw_main_world_and_bss_safely() {
+        let mut dual = serde_json::json!({
+            "manifest_version": 3,
+            "name": "Dual",
+            "version": "1.0",
+            "background": { "scripts": ["ff.js"], "service_worker": "sw.js", "persistent": true },
+            "browser_specific_settings": { "gecko": { "id": "orig@example.org", "strict_min_version": "120.0" } },
+            "host_permissions": ["https://example.org/*", "chrome://settings/*"],
+            "optional_permissions": ["tabs", "sidePanel"],
+            "web_accessible_resources": [{ "resources": ["a.js"], "matches": ["<all_urls>"], "use_dynamic_url": true }],
+            "content_scripts": [
+                { "matches": ["https://example.org/*", "chrome://newtab/*"], "js": ["main.js"], "world": "MAIN" },
+                { "matches": ["chrome://settings/*"], "js": ["drop.js"] },
+                { "matches": ["https://example.org/*"], "js": ["iso.js"] }
+            ]
+        });
+        let mut warnings = Vec::new();
+        assert!(adapt_chrome_manifest(&mut dual, "abc@crx.quell.browser", &mut warnings).is_none());
+        assert!(dual.pointer("/background/service_worker").is_none());
+        assert!(dual.pointer("/background/persistent").is_none());
+        assert_eq!(
+            dual.pointer("/background/scripts").unwrap(),
+            &serde_json::json!([QUELL_CHROME_SHIM_NAME, "ff.js"])
+        );
+        assert_eq!(
+            dual.pointer("/browser_specific_settings/gecko/id").and_then(Value::as_str),
+            Some("abc@crx.quell.browser")
+        );
+        assert_eq!(
+            dual.pointer("/browser_specific_settings/gecko/strict_min_version").and_then(Value::as_str),
+            Some("120.0")
+        );
+        assert_eq!(dual.pointer("/host_permissions").unwrap(), &serde_json::json!(["https://example.org/*"]));
+        assert_eq!(dual.pointer("/optional_permissions").unwrap(), &serde_json::json!(["tabs"]));
+        assert!(dual.pointer("/web_accessible_resources/0/use_dynamic_url").is_none());
+        assert_eq!(dual.pointer("/content_scripts").and_then(Value::as_array).unwrap().len(), 2);
+        assert_eq!(dual.pointer("/content_scripts/0/js").unwrap(), &serde_json::json!(["main.js"]));
+        assert_eq!(dual.pointer("/content_scripts/1/js").unwrap(), &serde_json::json!([QUELL_CHROME_SHIM_NAME, "iso.js"]));
+        assert!(QUELL_CHROME_SHIM_JS.contains("DOM_PARSER"));
+        assert!(QUELL_CHROME_SHIM_JS.contains("DOM_SCRAPING"));
+        assert!(collect_permissions(&serde_json::json!({
+            "optional_permissions": ["bookmarks"],
+            "optional_host_permissions": ["https://opt.example/*"]
+        }))
+        .iter()
+        .any(|p| p == "https://opt.example/*"));
+
+        let mut mod_sw = serde_json::json!({
+            "manifest_version": 3,
+            "name": "Mod",
+            "version": "1.0",
+            "background": { "service_worker": "bg/index.js", "type": "module" }
+        });
+        let boot = adapt_chrome_manifest(&mut mod_sw, "mod@crx.quell.browser", &mut warnings).unwrap();
+        assert!(boot.contains(QUELL_CHROME_SHIM_NAME));
+        assert!(boot.contains("./bg/index.js"));
+        assert_eq!(
+            mod_sw.pointer("/background/scripts").unwrap(),
+            &serde_json::json!([QUELL_CHROME_MODULE_BOOT_NAME])
+        );
+    }
+
+    #[test]
+    fn rsa_1024_only_allowed_for_authenticated_store_author() {
+        let priv_key = RsaPrivateKey::new(&mut rand::rng(), 1024).unwrap();
+        let pub_der = priv_key.to_public_key().to_public_key_der().unwrap();
+        let msg = b"CRX3 SignedData\x00test";
+        let sig = RsaSigningKey::<Sha256>::new(priv_key).sign(msg).to_bytes();
+        assert!(!verify_rsa_crx3_proof(pub_der.as_bytes(), sig.as_ref(), msg, false));
+        assert!(verify_rsa_crx3_proof(pub_der.as_bytes(), sig.as_ref(), msg, true));
     }
 }

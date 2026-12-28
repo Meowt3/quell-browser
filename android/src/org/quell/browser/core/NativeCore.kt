@@ -203,12 +203,12 @@ class BrowserCore(dbPath: String) {
     fun inspectScript(code: String): JSONObject =
         dispatch(JSONObject().put("cmd", "inspect_script").put("code", code)).getJSONObject("result")
 
-    fun listScripts(runtime: Boolean = false): JSONArray =
-        dispatch(JSONObject().put("cmd", "list_scripts").put("runtime", runtime)).getJSONArray("result")
+    fun listScripts(runtime: Boolean = false, id: Long? = null): JSONArray =
+        dispatch(JSONObject().put("cmd", "list_scripts").put("runtime", runtime).put("id", id)).getJSONArray("result")
 
-    fun installScript(code: String, source: String, replace: Long?) {
-        dispatch(JSONObject().put("cmd", "install_script").put("code", code)
-            .put("source", source).put("replace", replace ?: JSONObject.NULL))
+    fun installScript(code: String, source: String, replace: Long?): Long {
+        return dispatch(JSONObject().put("cmd", "install_script").put("code", code)
+            .put("source", source).put("replace", replace ?: JSONObject.NULL)).getLong("result")
     }
 
     fun changeScript(id: Long, enabled: Boolean?) {
@@ -319,6 +319,8 @@ class BrowserCore(dbPath: String) {
         val tab = if (data.isNull("active_tab")) null else parseTab(data.getJSONObject("active_tab"))
         return tab to parseEffects(data.optJSONArray("effects"))
     }
+
+    fun siteTabCount(): Int = dispatch(JSONObject().put("cmd", "site_tab_count")).getInt("count")
 
     fun listTabs(includePrivate: Boolean = false, sitesOnly: Boolean = false): List<TabRecord> {
         val data = dispatch(JSONObject().put("cmd", "list_tabs").put("include_private", includePrivate)

@@ -134,7 +134,7 @@ class AppearanceSheet(
             contentDescription = "Закрыть настройки"
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 24f)
             gravity = Gravity.CENTER
-            layoutParams = LinearLayout.LayoutParams(dp(44), dp(44))
+            layoutParams = LinearLayout.LayoutParams(dp(48), dp(48))
             setOnClickListener { close() }
         }
         header.addView(backBtn)

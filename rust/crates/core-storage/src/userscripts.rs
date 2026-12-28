@@ -3,28 +3,119 @@ use crate::{params, OptionalExtension, Result, Storage};
 use anyhow::{bail, ensure};
 use serde_json::{json, Value};
 
-fn pattern(raw: &str) -> Result<&str> {
+fn normalize_pattern(raw: &str) -> Result<String> {
     if matches!(raw, "*" | "<all_urls>") {
-        return Ok("*://*/*");
+        return Ok("*://*/*".to_string());
     }
-    let valid = raw.split_once("://").is_some_and(|(scheme, rest)| {
+    let normalized = if let Some(rest) = raw.strip_prefix("http*://") {
+        format!("*://{rest}")
+    } else if let Some(rest) = raw.strip_prefix("HTTP*://") {
+        format!("*://{rest}")
+    } else if let Some((scheme, rest)) = raw.split_once("://") {
+        format!("{}://{rest}", scheme.to_ascii_lowercase())
+    } else {
+        raw.to_string()
+    };
+    let valid = normalized.split_once("://").is_some_and(|(scheme, rest)| {
         matches!(scheme, "*" | "http" | "https")
             && rest.split_once('/').is_some_and(|(host, _)| {
                 let domain = host.strip_prefix("*.").unwrap_or(host);
                 host == "*"
-                    || domain.split('.').all(|label| {
-                        !label.is_empty()
-                            && label
-                                .bytes()
-                                .all(|c| c.is_ascii_alphanumeric() || c == b'-')
-                    })
+                    || (!domain.is_empty()
+                        && domain.split('.').all(|label| {
+                            !label.is_empty()
+                                && label.len() <= 63
+                                && !label.starts_with('-')
+                                && !label.ends_with('-')
+                                && label
+                                    .bytes()
+                                    .all(|c| c.is_ascii_alphanumeric() || c == b'-')
+                        }))
             })
     });
     ensure!(
-        valid && !raw.contains(['\\', ' ', '#']),
+        valid && !normalized.contains(['\\', ' ', '#']),
         "Поддерживаются только шаблоны HTTP(S) с путём"
     );
-    Ok(raw)
+    Ok(normalized)
+}
+
+fn is_disallowed_connect_host(host: &str, wildcard: bool) -> bool {
+    let lower = host.trim_end_matches('.').to_ascii_lowercase();
+    if lower == "localhost"
+        || [
+            ".localhost",
+            ".local",
+            ".lan",
+            ".internal",
+            ".home.arpa",
+            ".test",
+            ".invalid",
+        ]
+        .iter()
+        .any(|sfx| lower.ends_with(sfx))
+    {
+        return true;
+    }
+    if !wildcard {
+        return false;
+    }
+    // Reject overly broad wildcards on multi-label public suffixes / shared hosting roots.
+    matches!(
+        lower.as_str(),
+        "co.uk"
+            | "uk"
+            | "me.uk"
+            | "org.uk"
+            | "gov.uk"
+            | "ac.uk"
+            | "com.ru"
+            | "net.ru"
+            | "org.ru"
+            | "msk.ru"
+            | "spb.ru"
+            | "com.br"
+            | "org.br"
+            | "net.br"
+            | "com.au"
+            | "net.au"
+            | "org.au"
+            | "co.jp"
+            | "or.jp"
+            | "ne.jp"
+            | "co.kr"
+            | "co.in"
+            | "com.cn"
+            | "net.cn"
+            | "org.cn"
+            | "com.ua"
+            | "org.ua"
+            | "in.ua"
+            | "kiev.ua"
+            | "com.tr"
+            | "com.mx"
+            | "co.nz"
+            | "com.tw"
+            | "github.io"
+            | "gitlab.io"
+            | "pages.dev"
+            | "workers.dev"
+            | "vercel.app"
+            | "netlify.app"
+            | "cloudfront.net"
+            | "amazonaws.com"
+            | "s3.amazonaws.com"
+            | "azurewebsites.net"
+            | "appspot.com"
+            | "firebaseapp.com"
+            | "web.app"
+            | "onrender.com"
+            | "herokuapp.com"
+            | "fly.dev"
+            | "duckdns.org"
+            | "ngrok.io"
+            | "ngrok-free.app"
+    )
 }
 
 fn parse(code: &str) -> Result<Value> {
@@ -69,7 +160,16 @@ fn parse(code: &str) -> Result<Value> {
         ensure!(
             v.len() <= 2048
                 && !v.chars().any(|c| c.is_control()
-                    || matches!(c,'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}')),
+                    || matches!(
+                        c,
+                        '\u{00AD}'
+                            | '\u{061C}'
+                            | '\u{200B}'..='\u{200F}'
+                            | '\u{2028}'..='\u{202E}'
+                            | '\u{2060}'
+                            | '\u{2066}'..='\u{2069}'
+                            | '\u{FEFF}'
+                    )),
             "Недопустимые метаданные"
         );
         match key {
@@ -81,12 +181,15 @@ fn parse(code: &str) -> Result<Value> {
                 name = v;
             }
             "version" => {
-                ensure!(v.len() <= 80, "Слишком длинная версия");
+                ensure!(version.is_empty() && v.len() <= 80, "Некорректная или повторяющаяся версия");
                 version = v;
             }
-            "namespace" => namespace = v,
-            "match" | "include" => matches.push(pattern(v)?),
-            "exclude-match" => excludes.push(pattern(v)?),
+            "namespace" => {
+                ensure!(namespace.is_empty(), "Повторяющийся @namespace");
+                namespace = v;
+            }
+            "match" | "include" => matches.push(normalize_pattern(v)?),
+            "exclude-match" => excludes.push(normalize_pattern(v)?),
             "exclude" => {
                 ensure!(
                     !v.starts_with('/') && !v.is_empty(),
@@ -105,7 +208,7 @@ fn parse(code: &str) -> Result<Value> {
                             | "GM.addStyle"
                             | "GM_log"
                             | "GM.log"
-                            | "GM_getValue" | "GM.getValue" | "GM.getValues"
+                            | "GM_getValue" | "GM.getValue" | "GM_getValues" | "GM.getValues"
                             | "GM_setValue" | "GM.setValue"
                             | "GM_deleteValue" | "GM.deleteValue"
                             | "GM_listValues" | "GM.listValues"
@@ -127,12 +230,23 @@ fn parse(code: &str) -> Result<Value> {
             }
             "noframes" => frames = false,
             "connect" => {
-                let host = v.trim_start_matches("*.");
+                let (wildcard, host) = match v.strip_prefix("*.") {
+                    Some(rest) => (true, rest),
+                    None => (false, v),
+                };
                 ensure!(
-                    host.len() <= 253 && host.contains('.') && host.rsplit('.').next()
-                        .is_some_and(|tld| tld.len() >= 2 && tld.bytes().all(|c| c.is_ascii_alphabetic()))
-                        && host.split('.').all(|label| !label.is_empty() && label.len() <= 63
-                            && !label.starts_with('-') && !label.ends_with('-')
+                    !host.contains('*')
+                        && host.len() <= 253
+                        && host.contains('.')
+                        && !is_disallowed_connect_host(host, wildcard)
+                        && host
+                            .rsplit('.')
+                            .next()
+                            .is_some_and(|tld| tld.len() >= 2 && tld.bytes().all(|c| c.is_ascii_alphabetic()))
+                        && host.split('.').all(|label| !label.is_empty()
+                            && label.len() <= 63
+                            && !label.starts_with('-')
+                            && !label.ends_with('-')
                             && label.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')),
                     "Недопустимый домен @connect"
                 );
@@ -201,19 +315,36 @@ impl Storage {
     pub fn install_script(&self, code: &str, source: &str, replace: Option<i64>) -> Result<i64> {
         ensure!(source.len() <= 1024, "Слишком длинный адрес источника");
         let preview = self.inspect_script(code)?;
+        let m = &preview["meta"];
+        let tx = self.conn.unchecked_transaction()?;
+        let existing_id: Option<i64> = tx
+            .query_row(
+                "SELECT id FROM user_scripts WHERE name=?1 AND namespace=?2",
+                params![m["name"].as_str(), m["namespace"].as_str()],
+                |r| r.get(0),
+            )
+            .optional()?;
         ensure!(
-            preview["existing"]["id"].as_i64() == replace,
+            existing_id == replace,
             "Проверьте замену скрипта ещё раз"
         );
-        let m = &preview["meta"];
-        let (n,bytes):(i64,i64)=self.conn.query_row("SELECT count(*),coalesce(sum(length(cast(code as blob))),0) FROM user_scripts WHERE id != ?1",[replace.unwrap_or(0)],|r|Ok((r.get(0)?,r.get(1)?)))?;
+        let (n, bytes): (i64, i64) = tx.query_row(
+            "SELECT count(*),coalesce(sum(length(cast(code as blob))),0) FROM user_scripts WHERE id != ?1",
+            [replace.unwrap_or(0)],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
         ensure!(
             n < 64 && bytes + code.len() as i64 <= 16 * 1024 * 1024,
             "Лимит скриптов — 64 файла и 16 МБ"
         );
-        Ok(self.conn.query_row("INSERT INTO user_scripts(name,namespace,meta,source,code) VALUES(?1,?2,?3,?4,?5)
+        let id: i64 = tx.query_row(
+            "INSERT INTO user_scripts(name,namespace,meta,source,code) VALUES(?1,?2,?3,?4,?5)
             ON CONFLICT(name,namespace) DO UPDATE SET meta=excluded.meta,source=excluded.source,code=excluded.code,revision=revision+1 RETURNING id",
-            params![m["name"].as_str(),m["namespace"].as_str(),m.to_string(),source,code],|r|r.get(0))?)
+            params![m["name"].as_str(), m["namespace"].as_str(), m.to_string(), source, code],
+            |r| r.get(0),
+        )?;
+        tx.commit()?;
+        Ok(id)
     }
 
     pub fn change_script(&self, id: i64, enabled: Option<bool>) -> Result<()> {
@@ -231,12 +362,16 @@ impl Storage {
     }
 
     pub fn scripts(&self, runtime: bool) -> Result<Vec<Value>> {
-        let mut stmt=self.conn.prepare(if runtime {
-            "SELECT id,meta,enabled,source,revision,code FROM user_scripts WHERE enabled=1 ORDER BY id"
+        self.scripts_for(runtime, None)
+    }
+
+    pub fn scripts_for(&self, runtime: bool, id: Option<i64>) -> Result<Vec<Value>> {
+        let mut stmt = self.conn.prepare(if runtime {
+            "SELECT id,meta,enabled,source,revision,code FROM user_scripts WHERE enabled=1 AND (?1 IS NULL OR id=?1) ORDER BY id"
         } else {
-            "SELECT id,meta,enabled,source,revision FROM user_scripts ORDER BY name COLLATE NOCASE"
+            "SELECT id,meta,enabled,source,revision FROM user_scripts WHERE (?1 IS NULL OR id=?1) ORDER BY name COLLATE NOCASE"
         })?;
-        let mut rows = stmt.query([])?;
+        let mut rows = stmt.query([id])?;
         let mut items = Vec::new();
         while let Some(r) = rows.next()? {
             let mut item: Value = serde_json::from_str(&r.get::<_, String>(1)?)?;
@@ -309,9 +444,23 @@ mod tests {
             "@run-at context-menu",
             "@name Fake",
             "@connect *",
+            "@connect *.*.example.org",
+            "@connect *.co.uk",
+            "@connect *.github.io",
+            "@connect app.internal",
+            "@connect box.local",
         ] {
             assert!(parse(&CODE.replace("@namespace q", bad)).is_err(), "{bad}");
         }
+        assert!(parse(&CODE.replace("@run-at document-start", "@namespace dup")).is_err());
+        assert!(parse(&CODE.replace("@run-at document-start", "@version 1\n// @version 2")).is_err());
+        assert!(parse(&CODE.replace("Test", "X\u{200b}name")).is_err());
+        assert_eq!(
+            parse(&CODE.replace("@match https://*.example.org/*", "@match http*://example.org/*"))
+                .unwrap()["matches"][0],
+            "*://example.org/*"
+        );
+        assert!(parse(&CODE.replace("@match https://*.example.org/*", "@match https://-bad.org/*")).is_err());
         assert!(parse(&CODE.replace("@match", "@description")).is_err());
         assert!(parse(&CODE.replace("Test", "X\u{202e}name")).is_err());
         assert!(parse(&CODE.replace("==/UserScript==", "")).is_err());

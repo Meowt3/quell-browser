@@ -86,6 +86,7 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
         private const val REQ_PICK_EXTENSION = 3004
         private const val REQ_PICK_SCRIPT = 3009
         private const val REQ_AUTOFILL = 3005
+        private const val REQ_PICK_SITE_FILE = 3010
     }
 
     private val bgExecutor = Executors.newSingleThreadExecutor()
@@ -137,6 +138,18 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
     private var cachedWallpaperPath: String? = null
     private var cachedWallpaperMtime: Long = -1L
     private var cachedWallpaperBitmap: android.graphics.Bitmap? = null
+    private var cachedPaletteConfig: ThemeConfig? = null
+    private var cachedPalette: ThemePalette? = null
+    private fun palette(): ThemePalette {
+        val cur = cachedPalette
+        if (cur != null && cachedPaletteConfig == themeConfig) return cur
+        val next = ThemePalette.from(themeConfig)
+        cachedPaletteConfig = themeConfig
+        cachedPalette = next
+        return next
+    }
+    private var pendingSiteFileCallback: ((Array<Uri>?) -> Unit)? = null
+    private var scriptInstalling = false
     private val activeDialogs = ArrayList<AlertDialog>()
     private var pendingDownloadAction: (() -> Unit)? = null
 
@@ -196,6 +209,25 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
     private var shieldDirty: Boolean = false
     private val tabTitles = HashMap<Long, String>()
     private val tabUrls = HashMap<Long, String>()
+    // Only the UI thread accesses the map. Jobs retain their own cancellation flag.
+    private val tabWrites = HashMap<Long, java.util.concurrent.atomic.AtomicBoolean>()
+
+    private fun enqueueTabWrite(id: Long, write: () -> Unit) {
+        val valid = tabWrites.getOrPut(id) { java.util.concurrent.atomic.AtomicBoolean(true) }
+        bgExecutor.execute {
+            synchronized(core) {
+                if (valid.get() && !isDestroyedFlag && core.isOpen()) {
+                    runCatching(write).onFailure {
+                        android.util.Log.w("QuellDiag", "Could not persist tab state")
+                    }
+                }
+            }
+        }
+    }
+
+    private fun invalidateTabWrites(id: Long) {
+        tabWrites.remove(id)?.set(false)
+    }
     private val tabScrollY = HashMap<Long, Int>()
     private var toolbarMaxPx = 0
     private var topBarOffsetPx = 0f
@@ -311,8 +343,7 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
             override fun onOpenAppearance() = openAppearanceSheet()
             override fun onBookmarksChanged() = refreshSpeedDial()
             override fun trackDialog(dlg: AlertDialog) {
-                activeDialogs.removeAll { !it.isShowing }
-                activeDialogs.add(dlg)
+                trackUiDialog(dlg)
             }
             override fun currentHost(): String? = currentUrl()?.let { extractCleanHost(it) }
             override fun currentUrl(): String? = activeTab?.takeUnless { it.id in homeTabs }?.url?.takeIf { it.isNotBlank() }
@@ -392,6 +423,38 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
         })
 
         ExtensionInstaller.cleanAfterProcessRestart(applicationContext)
+        geckoHost.attachPromptDelegate(
+            org.quell.browser.gecko.QuellPromptDelegate(
+                activity = this,
+                isPrivateTab = { s -> s.settings.usePrivateMode },
+                isAttached = { s -> geckoHost.isSessionAttached(s) },
+                trackDialog = ::trackUiDialog,
+                onPickFiles = { mimeTypes, multiple, isPrivate, cb ->
+                    runOnUiThread {
+                        if (isDestroyedFlag || isFinishing) return@runOnUiThread cb(null)
+                        if (pendingSiteFileCallback != null) return@runOnUiThread cb(null)
+                        pendingSiteFileCallback = cb
+                        try {
+                            val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                                addCategory(Intent.CATEGORY_OPENABLE)
+                                type = if (mimeTypes.size == 1 && mimeTypes[0].contains('/')) mimeTypes[0] else "*/*"
+                                if (mimeTypes.size > 1) {
+                                    putExtra(Intent.EXTRA_MIME_TYPES, mimeTypes)
+                                }
+                                if (multiple) putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+                                if (isPrivate) putExtra(Intent.EXTRA_LOCAL_ONLY, true)
+                            }
+                            @Suppress("DEPRECATION")
+                            startActivityForResult(intent, REQ_PICK_SITE_FILE)
+                        } catch (_: Exception) {
+                            pendingSiteFileCallback = null
+                            cb(null)
+                            Toast.makeText(this, "Не найден файловый менеджер", Toast.LENGTH_SHORT).show()
+                        }
+                    }
+                }
+            )
+        )
         if (core.listExtensions().first.isNotEmpty()) geckoHost.loadExtensionRegistry()
         wireControls()
         registerBackNavigation()
@@ -437,7 +500,17 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
                         findTabById(it)
                     }
                 }
-                onUserScriptLink(incoming)
+                val safeLink = GeckoHost.stripControlsAndBidi(incoming.trim(), 200)
+                val dlg = AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+                    .setTitle("Проверить скрипт по ссылке?")
+                    .setMessage(safeLink)
+                    .setPositiveButton("Проверить") { _, _ -> onUserScriptLink(incoming.trim()) }
+                    .setNegativeButton("Отмена", null)
+                    .create()
+                dlg.window?.decorView?.filterTouchesWhenObscured = true
+                if (activeTab?.isPrivate == true) dlg.window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+                trackUiDialog(dlg)
+                dlg.show()
                 return
             }
             val openNew = intent.getBooleanExtra("org.quell.browser.OPEN_NEW_TAB", false) ||
@@ -664,7 +737,7 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
         resetPageGestures()
         flushShieldCounter()
         closeExtensionPopup()
-        for (dlg in activeDialogs) {
+        for (dlg in activeDialogs.toList()) {
             if (dlg.isShowing) dlg.dismiss()
         }
         activeDialogs.clear()
@@ -680,15 +753,18 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
         pendingAutofillGrant?.wipe()
         pendingAutofillGrant = null
         pendingAutofillExpiresAt = 0L
+        pendingSiteFileCallback?.invoke(null)
+        pendingSiteFileCallback = null
         if (::geckoHost.isInitialized) {
             geckoHost.detachCallbacks()
             geckoHost.detachView()
             geckoHost.closeAllSessions()
         }
+        bgExecutor.shutdown()
+        try { bgExecutor.awaitTermination(1500, java.util.concurrent.TimeUnit.MILLISECONDS) } catch (_: InterruptedException) {}
+        downloadExecutor.shutdownNow()
         if (::core.isInitialized) core.close()
         cachedWallpaperBitmap = null
-        bgExecutor.shutdownNow()
-        downloadExecutor.shutdownNow()
         super.onDestroy()
     }
 
@@ -699,6 +775,12 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
             level == android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW ||
             level == android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL
         if (shouldTrim && !isDestroyedFlag && ::core.isInitialized && core.isOpen() && ::geckoHost.isInitialized) {
+            if (level >= android.content.ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN &&
+                ::wallpaperImage.isInitialized && wallpaperImage.visibility != View.VISIBLE
+            ) {
+                wallpaperImage.setImageDrawable(null)
+                cachedWallpaperBitmap = null
+            }
             val effects = core.onTrimMemory()
             geckoHost.applyEffects(effects) { id -> findTabById(id) }
         }
@@ -725,9 +807,33 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
             val uri = data?.data ?: return
             importUserScript {
                 require(uri.scheme == "content") { "Выберите файл через системный диалог" }
+                val auth = uri.authority.orEmpty()
+                require(auth != packageName && !auth.startsWith("$packageName.")) {
+                    "Внутренние файлы приложения недоступны"
+                }
                 val code = contentResolver.openInputStream(uri)?.use(UserScriptSource::read)
                     ?: error("Не удалось прочитать файл")
                 code to "file"
+            }
+        } else if (requestCode == REQ_PICK_SITE_FILE) {
+            val cb = pendingSiteFileCallback
+            pendingSiteFileCallback = null
+            if (cb != null) {
+                if (resultCode != RESULT_OK || data == null) {
+                    cb(null)
+                } else {
+                    val clip = data.clipData
+                    val uris = if (clip != null && clip.itemCount > 0) {
+                        Array(clip.itemCount) { i -> clip.getItemAt(i).uri }.filterNotNull().toTypedArray()
+                    } else {
+                        data.data?.let { arrayOf(it) }
+                    }
+                    val safe = uris?.filter { u ->
+                        val auth = u.authority.orEmpty().substringAfterLast('@')
+                        u.scheme == "content" && auth != packageName && !auth.startsWith("$packageName.")
+                    }?.toTypedArray()
+                    cb(safe?.takeIf { it.isNotEmpty() })
+                }
             }
         } else if (requestCode == REQ_PICK_EXTENSION && resultCode == RESULT_OK) {
             val uri = data?.data ?: return
@@ -820,8 +926,9 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
     }
 
     private fun startExtensionInstallFromInput(rawInput: String) {
-        if (UserScriptSource.isInstallLink(rawInput)) onUserScriptLink(rawInput)
-        else prepareExtension { ExtensionInstaller.prepareFromStoreInput(applicationContext, core, rawInput) }
+        val clean = rawInput.trim()
+        if (UserScriptSource.isInstallLink(clean)) onUserScriptLink(clean)
+        else prepareExtension { ExtensionInstaller.prepareFromStoreInput(applicationContext, core, clean) }
     }
 
     private var scriptImportRunning = false
@@ -837,18 +944,20 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
 
     override fun onUserScriptStatus(failed: JSONArray) {
         if (failed.length() == 0) return
+        val ids = (0 until minOf(failed.length(), 8)).joinToString(",") { failed.optString(it) }
+        android.util.Log.w("QuellDiag", "userscripts: failed ids=[$ids]")
         runOnUiThread {
-            if (!isDestroyedFlag) scriptMessage("Gecko не смог применить некоторые скрипты. Проверьте правила адресов.")
+            if (!isDestroyedFlag) scriptMessage("Gecko не смог применить скрипты ($ids). Проверьте правила адресов.")
         }
     }
 
-    private fun syncUserScripts() {
+    private fun syncUserScripts(changedId: Long? = null) {
         if (isDestroyedFlag || !::geckoHost.isInitialized || !core.isOpen()) return
         bgExecutor.execute {
-            val result = runCatching { core.listScripts(runtime = true) }
+            val result = runCatching { core.listScripts(runtime = true, id = changedId) }
             runOnUiThread {
                 if (isDestroyedFlag || !core.isOpen()) return@runOnUiThread
-                result.onSuccess { geckoHost.pushUserScripts(it) }
+                result.onSuccess { geckoHost.pushUserScripts(it, changedId) }
                     .onFailure { scriptMessage("Не удалось загрузить сохранённые скрипты") }
             }
         }
@@ -881,7 +990,12 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
             }
             runOnUiThread {
                 scriptImportRunning = false
-                if (isDestroyedFlag || isFinishing || activeTab?.id != originTab || activeTab?.isPrivate == true) return@runOnUiThread
+                if (isDestroyedFlag || isFinishing || activeTab?.id != originTab || activeTab?.isPrivate == true) {
+                    if (!isDestroyedFlag && !isFinishing && result.isSuccess) {
+                        scriptMessage("Вкладка изменена — откройте скрипт ещё раз")
+                    }
+                    return@runOnUiThread
+                }
                 result.onSuccess { (code, source, preview) -> confirmUserScript(code, source, preview) }
                     .onFailure(::scriptError)
             }
@@ -913,6 +1027,15 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
             permissions("Сетевые запросы", "connect")
             permissions("Функции скрипта", "grants")
             panel.caption("Скрипт сможет читать и изменять страницы в обычных вкладках и отправлять данные на указанные серверы.")
+            if (code.length > 24_000) {
+                val sha = try {
+                    java.security.MessageDigest.getInstance("SHA-256")
+                        .digest(code.toByteArray(Charsets.UTF_8))
+                        .joinToString("") { "%02x".format(it) }
+                        .take(16)
+                } catch (_: Exception) { "?" }
+                panel.caption("Крупный скрипт (${code.length} симв.), SHA-256: $sha… — проверен только фрагмент.")
+            }
             panel.row("Посмотреть код", R.drawable.ic_file) {
                 val codePanel = sheet("Исходный код")
                 codePanel.backButton(::showConfirmation)
@@ -920,12 +1043,15 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
                 codePanel.show(full = true)
             }
             panel.row(if (replace == null) "Установить" else "Заменить", R.drawable.ic_plus) {
+                if (scriptInstalling) return@row
+                scriptInstalling = true
                 bgExecutor.execute {
                     val result = runCatching { core.installScript(code, source, replace) }
                     runOnUiThread {
+                        scriptInstalling = false
                         if (isDestroyedFlag || !core.isOpen()) return@runOnUiThread
                         result.onSuccess {
-                            syncUserScripts()
+                            syncUserScripts(it)
                             scriptMessage("Скрипт сохранён. Чтобы применить его, обновите страницу.")
                         }.onFailure(::scriptError)
                     }
@@ -937,8 +1063,18 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
     }
 
     private fun showUserScripts(onBack: () -> Unit) {
-        if (isDestroyedFlag) return
-        val entries = runCatching { core.listScripts() }.getOrElse { scriptError(it); return }
+        if (isDestroyedFlag || !core.isOpen()) return
+        bgExecutor.execute {
+            val loaded = runCatching { core.listScripts() }
+            runOnUiThread {
+                if (isDestroyedFlag || !core.isOpen()) return@runOnUiThread
+                val entries = loaded.getOrElse { scriptError(it); return@runOnUiThread }
+                renderUserScriptsSheet(entries, onBack)
+            }
+        }
+    }
+
+    private fun renderUserScriptsSheet(entries: JSONArray, onBack: () -> Unit) {
         val panel = sheet("Скрипты")
         panel.backButton(onBack)
         panel.row("Добавить по ссылке", R.drawable.ic_globe, "Ссылка HTTPS на скрипт") { showUserScriptUrlInput(onBack) }
@@ -970,23 +1106,31 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
                     val dialog = AlertDialog.Builder(this).setTitle("Удалить скрипт?")
                         .setMessage(name).setNegativeButton("Отмена") { _, _ -> showUserScripts(onBack) }
                         .setPositiveButton("Удалить") { _, _ ->
-                            updateUserScript(id, null)
-                            showUserScripts(onBack)
+                            updateUserScript(id, null) { showUserScripts(onBack) }
                         }.create()
-                    activeDialogs.add(dialog)
+                    trackUiDialog(dialog)
                     dialog.show()
                 }
                 options.show()
             }) {
-                updateUserScript(id, it)
-                showUserScripts(onBack)
+                updateUserScript(id, it) { showUserScripts(onBack) }
             }
         }
         panel.show(full = true)
     }
 
-    private fun updateUserScript(id: Long, enabled: Boolean?) {
-        runCatching { core.changeScript(id, enabled) }.onSuccess { syncUserScripts() }.onFailure(::scriptError)
+    private fun updateUserScript(id: Long, enabled: Boolean?, onDone: (() -> Unit)? = null) {
+        bgExecutor.execute {
+            val res = runCatching { core.changeScript(id, enabled) }
+            runOnUiThread {
+                if (isDestroyedFlag || !core.isOpen()) return@runOnUiThread
+                res.onSuccess {
+                    if (enabled == null) geckoHost.deleteUserScriptStorage(id)
+                    syncUserScripts(id)
+                    onDone?.invoke()
+                }.onFailure(::scriptError)
+            }
+        }
     }
 
     private fun showUserScriptUrlInput(onBack: () -> Unit) {
@@ -1004,7 +1148,7 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
                 importUserScript { UserScriptSource.download(url) }
             }.create()
         if (activeTab?.isPrivate == true) dialog.window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
-        activeDialogs.add(dialog)
+        trackUiDialog(dialog)
         dialog.show()
     }
 
@@ -1134,14 +1278,12 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
                 installPreparedExtension(prepared)
             }
             .setNegativeButton("Отмена", null)
-            .setOnDismissListener { if (!accepted) prepared.discard() }
             .create()
         if (activeTab?.isPrivate == true) {
             dlg.window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
         }
         dlg.show()
-        activeDialogs.removeAll { !it.isShowing }
-        activeDialogs.add(dlg)
+        trackUiDialog(dlg) { if (!accepted) prepared.discard() }
     }
 
     private fun installPreparedExtension(prepared: PreparedExtension) {
@@ -1227,7 +1369,7 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
 
     private fun showExtensionPopup(title: String, session: GeckoSession) {
         closeExtensionPopup()
-        val pal = ThemePalette.from(themeConfig)
+        val pal = palette()
         if (extPopupOverlay == null) {
             val backdrop = FrameLayout(this).apply {
                 setBackgroundColor(Color.parseColor("#88000000"))
@@ -1276,7 +1418,7 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
                 setTextColor(pal.textMuted)
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 24f)
                 gravity = Gravity.CENTER
-                layoutParams = LinearLayout.LayoutParams(dp(44), dp(44))
+                layoutParams = LinearLayout.LayoutParams(dp(48), dp(48))
                 setOnClickListener { closeExtensionPopup() }
             }
             hdr.addView(titleView)
@@ -1371,6 +1513,7 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
         val tab = activeTab ?: return false
         val id = openers.remove(tab.id) ?: return false
         if (findTabById(id)?.isPrivate != tab.isPrivate) return false
+        geckoHost.pauseMedia(tab.id)
         selectTabById(id)
         return true
     }
@@ -1616,7 +1759,7 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
     }
 
     private fun applyThemeVisuals() {
-        val pal = ThemePalette.from(themeConfig)
+        val pal = palette()
         applySystemBarIcons(pal.isLight)
 
         rootContainer.background = GradientDrawable(
@@ -1643,7 +1786,10 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
         } else if (wpFile != null) {
             val mtime = wpFile.lastModified()
             if (cachedWallpaperPath != wpFile.path || cachedWallpaperMtime != mtime || cachedWallpaperBitmap == null) {
-                cachedWallpaperBitmap = BitmapFactory.decodeFile(wpFile.path)
+                val wpOpts = BitmapFactory.Options().apply {
+                    inPreferredConfig = android.graphics.Bitmap.Config.RGB_565
+                }
+                cachedWallpaperBitmap = BitmapFactory.decodeFile(wpFile.path, wpOpts)
                 cachedWallpaperPath = wpFile.path
                 cachedWallpaperMtime = mtime
             }
@@ -1772,7 +1918,7 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
             defaultLogoGroup.translationY = 0f
             return
         }
-        val pal = ThemePalette.from(themeConfig)
+        val pal = palette()
         val perRow = 4
         defaultLogoGroup.translationY = -dp(92).toFloat()
         speedDialContainer.translationY = dp(56).toFloat()
@@ -1889,7 +2035,7 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
             return
         }
         val installed = installedExtIdForListing(listing) != null
-        val pal = ThemePalette.from(themeConfig)
+        val pal = palette()
         val status = when {
             preparing -> "preparing"
             installing -> "installing"
@@ -1965,7 +2111,7 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
         if (!show) return
         val installed = installedExtIdForListing(listing) != null
         val busy = preparing || installing || uninstalling
-        val pal = ThemePalette.from(themeConfig)
+        val pal = palette()
         installButton.text = when {
             preparing -> "Проверка…"
             installing -> "Установка…"
@@ -2162,14 +2308,22 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
         appearance.open(section, onBack)
     }
 
+    // A dismissed sheet can retain a full script through its confirmation callbacks.
+    private fun trackUiDialog(dialog: AlertDialog, onDismiss: () -> Unit = {}) {
+        activeDialogs.add(dialog)
+        dialog.setOnDismissListener {
+            activeDialogs.remove(dialog)
+            onDismiss()
+        }
+    }
+
     private fun sheet(title: String) = PlumeSheet(
         this,
         ThemePalette.from(themeConfig),
         title,
         activeTab?.isPrivate == true
     ) {
-        activeDialogs.removeAll { dialog -> !dialog.isShowing }
-        activeDialogs.add(it)
+        trackUiDialog(it)
     }.apply {
         insets(statusBarInsetPx, maxOf(navBarInsetPx, imeInsetPx), leftInsetPx, rightInsetPx)
     }
@@ -2318,7 +2472,7 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
     private fun showSettingsMenu() {
         val menu = sheet("Настройки")
         val prefs = core.preferences()
-        val pal = ThemePalette.from(themeConfig)
+        val pal = palette()
         val privTint = if (pal.isLight) Color.parseColor("#FF7954C5") else Color.parseColor("#FFC9B3FF")
         val mode = when (themeConfig.theme) {
             "light" -> "Светлая"
@@ -2439,7 +2593,7 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
         val changed = show != (autofillBar.visibility == View.VISIBLE)
         autofillBar.visibility = if (show) View.VISIBLE else View.GONE
         if (show) {
-            val pal = ThemePalette.from(themeConfig)
+            val pal = palette()
             val surface = GradientDrawable().apply {
                 cornerRadius = dp(12).toFloat()
                 setColor(pal.sheetBase)
@@ -2473,12 +2627,17 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
         val webUrl = currentWebUrl()
         val origin = org.quell.browser.passwords.Vault.exactOrigin(webUrl)
         if (origin != null && vault.canOfferLogin(origin)) {
+            val fillLabel = if (activeTab?.let { autofillFormOrigins[it.id]?.stage } == "username") {
+                "Логин и пароль"
+            } else {
+                "Заполнить пароль"
+            }
             if (origin.startsWith("https://") || isLocalHttpUrl(origin)) {
-                menu.row("Заполнить пароль", R.drawable.ic_key, showChevron = false) {
+                menu.row(fillLabel, R.drawable.ic_key, showChevron = false) {
                     launchAutofillForCurrentTab()
                 }
             } else {
-                menu.row("Заполнить пароль (HTTP)", R.drawable.ic_key, showChevron = false) {
+                menu.row("$fillLabel (HTTP)", R.drawable.ic_key, showChevron = false) {
                     val dlg = AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
                         .setTitle("Незащищённое соединение")
                         .setMessage("Сайт $origin использует HTTP без шифрования. Всё равно заполнить пароль?")
@@ -2491,8 +2650,7 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
                     dlg.window?.decorView?.filterTouchesWhenObscured = true
                     if (activeTab?.isPrivate == true) dlg.window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
                     dlg.show()
-                    activeDialogs.removeAll { !it.isShowing }
-                    activeDialogs.add(dlg)
+                    trackUiDialog(dlg)
                 }
             }
         } else if (origin != null && activeTab?.let { autofillFormOrigins[it.id]?.origin == origin } == true) {
@@ -2592,7 +2750,7 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
             return
         }
         if (findBar == null) {
-            val pal = ThemePalette.from(themeConfig)
+            val pal = palette()
             val opaqueFindBg = Color.rgb(
                 Color.red(pal.chromeBase),
                 Color.green(pal.chromeBase),
@@ -2708,7 +2866,8 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
                 contentDescription = "Закрыть поиск на странице"
                 setTextColor(pal.textMuted)
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 22f)
-                setPadding(dp(10), dp(4), dp(8), dp(4))
+                gravity = Gravity.CENTER
+                layoutParams = LinearLayout.LayoutParams(dp(48), dp(48))
                 setOnClickListener { closeFindBar() }
             }
             bar.addView(inp)
@@ -2847,7 +3006,7 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
     }
 
     private fun buildSuggestionRow(item: SuggestionItem): View {
-        val pal = ThemePalette.from(themeConfig)
+        val pal = palette()
         val row = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -2900,7 +3059,11 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
             onUserScriptLink(rawInput.trim())
             return
         }
-        val result = core.resolveAndNavigate(tab.id, rawInput)
+        val result = synchronized(core) {
+            core.resolveAndNavigate(tab.id, rawInput).also {
+                if (it.kind != "blocked" && !it.url.isNullOrEmpty()) invalidateTabWrites(tab.id)
+            }
+        }
         if (result.kind == "blocked" || result.url.isNullOrEmpty()) {
             Toast.makeText(
                 this,
@@ -2955,7 +3118,7 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
         }
     }
 
-    private fun siteTabCount(): Int = core.listTabs(includePrivate = true, sitesOnly = true).size
+    private fun siteTabCount(): Int = core.siteTabCount()
 
     private fun createAndSwitchNewTab(isPrivate: Boolean = false) {
         closeFindBar()
@@ -3007,6 +3170,7 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
             closeFindBar()
             resetFullScreenIfNeeded()
         }
+        invalidateTabWrites(tabId)
         tabTitles.remove(tabId)
         tabUrls.remove(tabId)
         tabAudioPlaying.remove(tabId)
@@ -3047,7 +3211,7 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
     }
 
     private fun renderActiveTab(tab: TabRecord, tabCount: Int) {
-        val pal = ThemePalette.from(themeConfig)
+        val pal = palette()
         if (renderedTab != tab.id || tab.id in homeTabs) cancelFill()
         if (renderedTab != tab.id) resetPageGestures()
         renderedTab = tab.id
@@ -3184,7 +3348,7 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
             contentDescription = "Закрыть вкладки"
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 24f)
             gravity = Gravity.CENTER
-            layoutParams = LinearLayout.LayoutParams(dp(44), dp(44))
+            layoutParams = LinearLayout.LayoutParams(dp(48), dp(48))
             setOnClickListener { closeTabsOverlay() }
         }
         header.addView(title)
@@ -3256,7 +3420,7 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
 
     private fun refreshTabsOverlayList() {
         val list = tabsListContainer ?: return
-        val pal = ThemePalette.from(themeConfig)
+        val pal = palette()
         tabsOverlay?.setBackgroundColor(pal.sheetFill)
         tabsTitleView?.setTextColor(pal.textPrimary)
         tabsLayoutButton?.apply {
@@ -3328,6 +3492,7 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
                         ).apply { bottomMargin = dp(10) }
                         setOnClickListener {
                             val (next, effects) = core.closeAllPrivateTabs()
+                            tabWrites.keys.filter { it < 0L }.forEach(::invalidateTabWrites)
                             tabUrls.keys.removeAll { it < 0L }
                             tabTitles.keys.removeAll { it < 0L }
                             tabAudioPlaying.keys.removeAll { it < 0L }
@@ -3563,7 +3728,7 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
                 setTextColor(pal.textMuted)
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 20f)
                 gravity = Gravity.CENTER
-                layoutParams = LinearLayout.LayoutParams(dp(40), dp(40))
+                layoutParams = LinearLayout.LayoutParams(dp(48), dp(48))
                 setOnClickListener { closeTabById(tab.id) }
             }
             topRow.addView(textCol)
@@ -3628,10 +3793,13 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
                 ""
             }
             tabUrls[tabId] = url
-            core.recordNavigation(tabId, url, titleForUrl)
-            if (prevUrl != url) {
-                tabCountBadge.text = siteTabCount().toString()
-                if (tabsOverlay?.visibility == View.VISIBLE) refreshTabsOverlayList()
+            enqueueTabWrite(tabId) {
+                core.recordNavigation(tabId, url, titleForUrl)
+                if (prevUrl != url) runOnUiThread refresh@{
+                    if (isDestroyedFlag || !core.isOpen() || tabUrls[tabId] != url) return@refresh
+                    tabCountBadge.text = siteTabCount().toString()
+                    if (tabsOverlay?.visibility == View.VISIBLE) refreshTabsOverlayList()
+                }
             }
             if (activeTab?.id == tabId) {
                 activeTab = activeTab?.copy(url = url, title = titleForUrl)
@@ -3639,7 +3807,7 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
                 if (tabId in homeTabs) return@runOnUiThread
                 syncCenterAction(false)
                 urlDisplay.text = displayHost(url)
-                urlDisplay.setTextColor(ThemePalette.from(themeConfig).textPrimary)
+                urlDisplay.setTextColor(palette().textPrimary)
                 geckoContainer.visibility = View.VISIBLE
                 defaultLogoGroup.visibility = View.GONE
             }
@@ -3652,7 +3820,7 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
             tabTitles[tabId] = title
             val knownUrl = tabUrls[tabId] ?: if (activeTab?.id == tabId) activeTab?.url else null
             if (!knownUrl.isNullOrEmpty() && !knownUrl.startsWith("moz-extension:", true)) {
-                core.recordNavigation(tabId, knownUrl, title)
+                enqueueTabWrite(tabId) { core.recordNavigation(tabId, knownUrl, title) }
             }
             if (activeTab?.id == tabId) {
                 activeTab = activeTab?.copy(title = title)
@@ -3688,8 +3856,7 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
 
     override fun onSessionStateChange(tabId: Long, serializedState: String, scrollY: Double) {
         runOnUiThread {
-            if (isDestroyedFlag || !core.isOpen()) return@runOnUiThread
-            core.saveTabState(tabId, serializedState, scrollY)
+            if (!isDestroyedFlag) enqueueTabWrite(tabId) { core.saveTabState(tabId, serializedState, scrollY) }
         }
     }
 
@@ -3761,38 +3928,89 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
         }
     }
 
+    override fun onClosePopupTabRequest(tabId: Long) {
+        runOnUiThread {
+            if (isDestroyedFlag || !core.isOpen()) return@runOnUiThread
+            // A login popup must return to the tab that opened it, even when
+            // another, more recently created tab is next in SQLite order.
+            if (activeTab?.id == tabId) returnToOpener()
+            closeTabById(tabId)
+        }
+    }
+
     override fun onExternalScheme(uri: String, isPrivate: Boolean): Boolean {
         val parsed = try { Uri.parse(uri) } catch (_: Exception) { return false }
         val scheme = parsed.scheme?.lowercase() ?: return false
-        if (scheme !in setOf("mailto", "tel", "sms", "market", "geo")) return false
+        if (scheme !in setOf("mailto", "tel", "sms", "market", "geo", "intent")) return false
+        var intentFallbackUrl: String? = null
+        val targetIntent = if (scheme == "intent") {
+            try {
+                val rawIntent = Intent.parseUri(uri, Intent.URI_INTENT_SCHEME)
+                val act = rawIntent.action
+                if (act != null && act != Intent.ACTION_VIEW) return false
+                intentFallbackUrl = rawIntent.getStringExtra("browser_fallback_url")
+                val pkg = rawIntent.`package`
+                val s = rawIntent.scheme?.lowercase()
+                val blockedSchemes = setOf(
+                    "file", "content", "javascript", "data", "blob", "about", "intent",
+                    "android-app", "moz-extension", "view-source", "filesystem", "resource", "chrome"
+                )
+                if (s.isNullOrEmpty() || s in blockedSchemes || pkg == packageName) return false
+                if ((s == "http" || s == "https") && pkg.isNullOrBlank()) return false
+                Intent(Intent.ACTION_VIEW, rawIntent.data).apply {
+                    addCategory(Intent.CATEGORY_BROWSABLE)
+                    if (!pkg.isNullOrBlank()) setPackage(pkg)
+                    flags = Intent.FLAG_ACTIVITY_NEW_TASK
+                }
+            } catch (_: Exception) {
+                return false
+            }
+        } else {
+            Intent(Intent.ACTION_VIEW, parsed).apply {
+                addCategory(Intent.CATEGORY_BROWSABLE)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+        }
         val launch = {
             try {
-                val intent = Intent(Intent.ACTION_VIEW, parsed).apply {
-                    addCategory(Intent.CATEGORY_BROWSABLE)
-                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                }
-                startActivity(intent)
+                startActivity(targetIntent)
             } catch (_: Exception) {
-                runOnUiThread {
-                    if (!isDestroyedFlag) {
-                        Toast.makeText(this, "Нет приложения для $scheme:", Toast.LENGTH_SHORT).show()
+                val fallbackUri = intentFallbackUrl?.trim()?.let { runCatching { Uri.parse(it) }.getOrNull() }
+                val fbScheme = fallbackUri?.scheme?.lowercase()
+                if (fallbackUri != null &&
+                    (fbScheme == "https" || fbScheme == "http") &&
+                    !fallbackUri.host.isNullOrBlank() &&
+                    fallbackUri.userInfo == null
+                ) {
+                    runOnUiThread {
+                        if (!isDestroyedFlag && core.isOpen()) {
+                            activeTab?.let { tab ->
+                                ensureGeckoViewAttached()
+                                geckoHost.loadUrl(tab.id, tab.isPrivate, fallbackUri.toString())
+                            }
+                        }
+                    }
+                } else {
+                    runOnUiThread {
+                        if (!isDestroyedFlag) {
+                            Toast.makeText(this, "Нет приложения для $scheme:", Toast.LENGTH_SHORT).show()
+                        }
                     }
                 }
             }
         }
-        if (isPrivate || activeTab?.isPrivate == true) {
+        if (isPrivate || activeTab?.isPrivate == true || scheme == "intent") {
             runOnUiThread {
                 if (isDestroyedFlag) return@runOnUiThread
                 val dlg = AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
                     .setTitle("Открыть внешнее приложение?")
-                    .setMessage("Приватная вкладка хочет открыть ссылку ($scheme:).")
+                    .setMessage("Страница хочет открыть ссылку ($scheme:).")
                     .setPositiveButton("Открыть") { _, _ -> launch() }
                     .setNegativeButton("Отмена", null)
                     .create()
                 dlg.window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
                 dlg.show()
-                activeDialogs.removeAll { !it.isShowing }
-                activeDialogs.add(dlg)
+                trackUiDialog(dlg)
             }
             return true
         }
@@ -3810,6 +4028,8 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
 
     override fun shouldBlockSubframe(tabId: Long, url: String, triggerUri: String?): Boolean {
         if (isDestroyedFlag || !core.isOpen()) return false
+        // Once quell_shield webRequest is connected, it already blocks sub_frame requests without JNI churn.
+        if (::geckoHost.isInitialized && geckoHost.isShieldConfigLoaded()) return false
         val pageUrl = triggerUri?.takeIf { it.isNotBlank() } ?: tabUrls[tabId]
         val (blocked, total) = core.checkAdblock(url, pageUrl, isPrivate = tabId < 0L)
         if (blocked && tabId > 0L) {
@@ -3821,11 +4041,15 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
     }
 
     override fun onShieldBlocked(count: Long, source: String) {
-        runOnUiThread {
-            if (isDestroyedFlag || !core.isOpen()) return@runOnUiThread
-            shieldTotalBlocked = core.recordShieldBlocked(count)
-            shieldDirty = false
-            android.util.Log.i("QuellDiag", "shield +$count ($source) total=$shieldTotalBlocked")
+        bgExecutor.execute {
+            if (isDestroyedFlag || !core.isOpen()) return@execute
+            val total = runCatching { core.recordShieldBlocked(count) }.getOrNull() ?: return@execute
+            runOnUiThread {
+                if (isDestroyedFlag) return@runOnUiThread
+                shieldTotalBlocked = total
+                shieldDirty = false
+                android.util.Log.i("QuellDiag", "shield +$count ($source) total=$shieldTotalBlocked")
+            }
         }
     }
 
@@ -3909,9 +4133,12 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
             if (activeTab?.id != tabId || tabId in homeTabs || isFullScreen) return@runOnUiThread
             if (scrollY > 2) pullTracking = false
             if (!themeConfig.autoHideToolbar || toolbarMaxPx == 0 || isOverlayBlockingGestures()) return@runOnUiThread
+            // APZ may deliver the end of a fling after the next DOWN. Keep
+            // the viewport stable until Gecko receives UP or CANCEL.
+            if (gestureTab != null) return@runOnUiThread
             if (scrollY <= 0 || imeInsetPx > 0) {
                 settleToolbar(false)
-            } else if (gestureTab == null && previous != scrollY &&
+            } else if (previous != scrollY &&
                 topBarOffsetPx > 0f && topBarOffsetPx < toolbarMaxPx && toolbarSnap?.isRunning != true) {
                 settleToolbar(scrollY > previous)
             }
@@ -4038,7 +4265,7 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
                     val armed = distance >= trigger
                     if (armed && !pullArmed) spinner.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
                     if (armed != pullArmed || icon.tag != armed) {
-                        val pal = ThemePalette.from(themeConfig)
+                        val pal = palette()
                         icon.setColorFilter(if (armed) pal.accent else pal.textPrimary)
                         icon.tag = armed
                     }
@@ -4068,7 +4295,11 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
                     if (reload && tab != null) startRefresh(tab, spinner, icon) else finishRefresh()
                     return true
                 }
-                settleToolbar(sameTab && (tabScrollY[tab?.id] ?: 0) > 0 && topBarOffsetPx > toolbarMaxPx / 2f)
+                val handled = super.dispatchTouchEvent(ev)
+                if (sameTab && activeTab?.id == tab?.id && !isDestroyedFlag) {
+                    settleToolbar((tabScrollY[tab?.id] ?: 0) > 0 && topBarOffsetPx > toolbarMaxPx / 2f)
+                }
+                return handled
             }
         }
         return super.dispatchTouchEvent(ev)
@@ -4282,8 +4513,7 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
                 dlg.window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
             }
             dlg.show()
-            activeDialogs.removeAll { !it.isShowing }
-            activeDialogs.add(dlg)
+            trackUiDialog(dlg)
         }
     }
 
@@ -4307,19 +4537,18 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
                 onDecision(false)
                 return@runOnUiThread
             }
+            var allowed = false
             val dlg = AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
                 .setTitle("Запрос разрешения")
                 .setMessage("Сайт $origin запрашивает доступ к: $permissionLabel.")
-                .setPositiveButton("Разрешить") { _, _ -> onDecision(true) }
-                .setNegativeButton("Запретить") { _, _ -> onDecision(false) }
-                .setOnDismissListener { onDecision(false) }
+                .setPositiveButton("Разрешить") { _, _ -> allowed = true }
+                .setNegativeButton("Запретить", null)
                 .create()
             if (isPrivate || activeTab?.isPrivate == true) {
                 dlg.window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
             }
             dlg.show()
-            activeDialogs.removeAll { !it.isShowing }
-            activeDialogs.add(dlg)
+            trackUiDialog(dlg) { onDecision(allowed) }
         }
     }
 
@@ -4425,19 +4654,18 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
             if (dataCollection.isNotEmpty() && dataCollection.any { it != "none" }) parts.add("Сбор данных: ${dataCollection.joinToString(", ") { GeckoHost.stripControlsAndBidi(it, 60) }}")
             val safeName = GeckoHost.stripControlsAndBidi(name, 80)
             val msg = if (parts.isEmpty()) "Разрешить установку расширения «$safeName»?" else parts.joinToString("\n\n")
+            var allowed = false
             val dlg = AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
                 .setTitle("Установить «$safeName»?")
                 .setMessage(msg)
-                .setPositiveButton("Разрешить") { _, _ -> onDecision(true) }
-                .setNegativeButton("Запретить") { _, _ -> onDecision(false) }
-                .setOnDismissListener { onDecision(false) }
+                .setPositiveButton("Разрешить") { _, _ -> allowed = true }
+                .setNegativeButton("Запретить", null)
                 .create()
             if (activeTab?.isPrivate == true) {
                 dlg.window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
             }
             dlg.show()
-            activeDialogs.removeAll { !it.isShowing }
-            activeDialogs.add(dlg)
+            trackUiDialog(dlg) { onDecision(allowed) }
         }
     }
 
@@ -4494,11 +4722,28 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
                     grant.origin != origin || grant.isPrivate != isPrivate || prior != selectedForm ||
                     prior != LoginForm(origin, webTab, docKey, "username") || !view.hasWindowFocus() ||
                     !view.hasFocus() || !view.isShown || isStoreActionBlocked() ||
-                    android.os.SystemClock.elapsedRealtime() >= pendingAutofillExpiresAt) return@runOnUiThread
+                    android.os.SystemClock.elapsedRealtime() >= pendingAutofillExpiresAt) {
+                    cancelFill()
+                    syncAutofillBar()
+                    return@runOnUiThread
+                }
                 // Only the foreground GeckoView receives Enter. Never send a system-wide key.
                 enterRequested = true
-                view.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_ENTER))
-                view.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_ENTER))
+                val now = android.os.SystemClock.uptimeMillis()
+                view.dispatchKeyEvent(
+                    KeyEvent(
+                        now, now, KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_ENTER, 0, 0,
+                        android.view.KeyCharacterMap.VIRTUAL_KEYBOARD, 0, 0,
+                        android.view.InputDevice.SOURCE_KEYBOARD
+                    )
+                )
+                view.dispatchKeyEvent(
+                    KeyEvent(
+                        now, now, KeyEvent.ACTION_UP, KeyEvent.KEYCODE_ENTER, 0, 0,
+                        android.view.KeyCharacterMap.VIRTUAL_KEYBOARD, 0, 0,
+                        android.view.InputDevice.SOURCE_KEYBOARD
+                    )
+                )
                 return@runOnUiThread
             }
             if (stage == "cancel" || stage == "advance") {

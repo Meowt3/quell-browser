@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::OnceLock;
 use url::Url;
 
 const DEFAULT_RULES: &str = include_str!("default_rules.txt");
@@ -40,8 +41,9 @@ pub struct AdblockEngine {
     allow_domains: HashSet<String>,
     url_patterns: Vec<String>,
     host_path_rules: Vec<(String, String, bool)>,
+    host_path_index: HashMap<String, Vec<(String, bool)>>,
     cosmetic_selectors: Vec<String>,
-    domain_cosmetic: std::collections::HashMap<String, Vec<String>>,
+    domain_cosmetic: HashMap<String, Vec<String>>,
 }
 
 impl Default for AdblockEngine {
@@ -181,12 +183,21 @@ impl AdblockEngine {
             }
         }
 
+        let mut host_path_index: HashMap<String, Vec<(String, bool)>> = HashMap::new();
+        for (host, path, tp) in &host_path_rules {
+            host_path_index
+                .entry(host.clone())
+                .or_default()
+                .push((path.clone(), *tp));
+        }
+
         Self {
             domains,
             third_party_domains,
             allow_domains,
             url_patterns,
             host_path_rules,
+            host_path_index,
             cosmetic_selectors,
             domain_cosmetic,
         }
@@ -280,23 +291,31 @@ impl AdblockEngine {
             Some(q) => format!("{}?{q}", req.path()).to_ascii_lowercase(),
             None => req.path().to_ascii_lowercase(),
         };
-        for (host, path, tp_only) in &self.host_path_rules {
-            if *tp_only && !is_third_party {
-                continue;
+        let mut cur_host = req_host.as_str();
+        loop {
+            if let Some(rules) = self.host_path_index.get(cur_host) {
+                for (path, tp_only) in rules {
+                    if *tp_only && !is_third_party {
+                        continue;
+                    }
+                    if req_path_and_query.starts_with(path.as_str()) {
+                        return MatchOutcome {
+                            blocked: true,
+                            rule: Some(format!("||{cur_host}{path}")),
+                        };
+                    }
+                }
             }
-            if host_matches_suffix(&req_host, host) && req_path_and_query.starts_with(path.as_str())
-            {
-                return MatchOutcome {
-                    blocked: true,
-                    rule: Some(format!("||{host}{path}")),
-                };
+            match cur_host.split_once('.') {
+                Some((_, rest)) => cur_host = rest,
+                None => break,
             }
         }
 
-        // High-confidence URL path tokens
-        let lower_url = request_url.to_ascii_lowercase();
+        // High-confidence URL path tokens (match against pathname, not query string)
+        let lower_path = req.path().to_ascii_lowercase();
         for pat in &self.url_patterns {
-            if lower_url.contains(pat.as_str()) {
+            if lower_path.contains(pat.as_str()) {
                 return MatchOutcome {
                     blocked: true,
                     rule: Some(pat.clone()),
@@ -330,6 +349,7 @@ impl AdblockEngine {
         whitelist.sort();
 
         // Always keep built-in default rules intact first when capping subscription exports
+        static DEFAULT_ENGINE: OnceLock<AdblockEngine> = OnceLock::new();
         let base = if domains.len() > MAX_EXPORT_DOMAINS
             || third_party_domains.len() > MAX_EXPORT_TP_DOMAINS
             || allow_domains.len() > MAX_EXPORT_ALLOW_DOMAINS
@@ -338,12 +358,12 @@ impl AdblockEngine {
             || self.cosmetic_selectors.len() > MAX_EXPORT_COSMETIC
             || self.domain_cosmetic.len() > MAX_EXPORT_DOMAIN_COSMETIC
         {
-            Some(Self::new_default())
+            Some(DEFAULT_ENGINE.get_or_init(Self::new_default))
         } else {
             None
         };
 
-        if let Some(ref b) = base {
+        if let Some(b) = base {
             domains = cap_preserving_base(domains, &b.domains, MAX_EXPORT_DOMAINS);
             third_party_domains =
                 cap_preserving_base(third_party_domains, &b.third_party_domains, MAX_EXPORT_TP_DOMAINS);
@@ -352,7 +372,7 @@ impl AdblockEngine {
         }
 
         let mut domain_cosmetic: BTreeMap<String, String> = BTreeMap::new();
-        if let Some(ref b) = base {
+        if let Some(b) = base {
             let mut keys: Vec<&String> = b.domain_cosmetic.keys().collect();
             keys.sort();
             for k in keys {
@@ -562,13 +582,6 @@ fn parse_abp_domain(rest: &str) -> Option<String> {
     Some(domain)
 }
 
-fn host_matches_suffix(host: &str, rule_host: &str) -> bool {
-    host == rule_host
-        || host
-            .strip_suffix(rule_host)
-            .is_some_and(|prefix| prefix.ends_with('.'))
-}
-
 fn host_in_set(host: &str, set: &HashSet<String>) -> bool {
     find_matching_domain(host, set).is_some()
 }
@@ -584,14 +597,15 @@ fn find_matching_domain<'a>(host: &'a str, set: &HashSet<String>) -> Option<&'a 
     }
 }
 
-fn is_ipv4(host: &str) -> bool {
-    host.parse::<std::net::Ipv4Addr>().is_ok()
+fn is_ip_literal(host: &str) -> bool {
+    let clean = host.trim_start_matches('[').trim_end_matches(']');
+    clean.parse::<std::net::IpAddr>().is_ok()
 }
 
-/// Zero-allocation eTLD+1 approximation (handles common two-part public suffixes like .co.uk, .com.ru).
+/// Zero-allocation eTLD+1 approximation (handles common two-part public suffixes like .co.uk, .com.ru, .or.jp).
 fn registrable_domain(host: &str) -> &str {
     let trimmed = host.trim_end_matches('.');
-    if is_ipv4(trimmed) {
+    if is_ip_literal(trimmed) {
         return trimmed;
     }
     let mut parts = trimmed.rsplit('.');
@@ -604,7 +618,16 @@ fn registrable_domain(host: &str) -> &str {
     let Some(last3) = parts.next() else {
         return trimmed;
     };
-    let keep_len = if last1.len() == 2 && matches!(last2, "co" | "com" | "org" | "net" | "gov" | "ac") {
+    let is_two_level = last1.len() == 2
+        && matches!(
+            (last1, last2),
+            (_, "co" | "com" | "org" | "net" | "gov" | "ac" | "edu" | "mil")
+                | ("jp", "or" | "ne" | "go" | "ad" | "gr")
+                | ("ua", "in" | "kiev" | "dn" | "kh" | "od" | "lviv")
+                | ("ru", "msk" | "spb")
+                | ("uk", "me" | "ltd" | "plc")
+        );
+    let keep_len = if is_two_level {
         last3.len() + 1 + last2.len() + 1 + last1.len()
     } else {
         last2.len() + 1 + last1.len()

@@ -92,6 +92,7 @@ pub enum Command {
     CloseTab {
         tab_id: i64,
     },
+    SiteTabCount,
     ListTabs {
         include_private: bool,
         #[serde(default)]
@@ -146,7 +147,7 @@ pub enum Command {
     },
     InspectScript { code: String },
     InstallScript { code: String, source: String, replace: Option<i64> },
-    ListScripts { runtime: bool },
+    ListScripts { runtime: bool, id: Option<i64> },
     ToggleScript { id: i64, enabled: bool },
     DeleteScript { id: i64 },
     GetShieldState {
@@ -220,6 +221,7 @@ pub enum Command {
 #[derive(Debug, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ResponseData {
+    SiteTabCount { count: usize },
     UserScripts { result: serde_json::Value },
     Preferences { preferences: BrowserPreferences },
     Bootstrap {
@@ -742,6 +744,12 @@ impl QuellCore {
                     effects,
                 })
             }
+            Command::SiteTabCount => Ok(ResponseData::SiteTabCount {
+                count: self.storage.count_sites(omnibox_sec::is_site_page)?
+                    + self.private_tabs.values().filter(|tab| {
+                        tab.url.as_deref().is_some_and(omnibox_sec::is_site_page)
+                    }).count(),
+            }),
             Command::ListTabs { include_private, sites_only } => Ok(ResponseData::Tabs {
                 items: if sites_only { self.site_cards(include_private)? } else { self.all_tabs(include_private)? },
             }),
@@ -881,8 +889,8 @@ impl QuellCore {
             Command::InstallScript { code, source, replace } => Ok(ResponseData::UserScripts {
                 result: self.storage.install_script(&code, &source, replace)?.into(),
             }),
-            Command::ListScripts { runtime } => Ok(ResponseData::UserScripts {
-                result: serde_json::Value::Array(self.storage.scripts(runtime)?),
+            Command::ListScripts { runtime, id } => Ok(ResponseData::UserScripts {
+                result: serde_json::Value::Array(self.storage.scripts_for(runtime, id)?),
             }),
             Command::ToggleScript { id, enabled } => {
                 self.storage.change_script(id, Some(enabled))?;
@@ -1467,6 +1475,7 @@ mod tests {
         ] {
             dispatch(serde_json::json!({"cmd":"record_navigation","tab_id":id,"url":url,"title":""}))?;
             assert_eq!(dispatch(cards.clone())?["items"].as_array().unwrap().len(), count, "{url}");
+            assert_eq!(dispatch(serde_json::json!({"cmd":"site_tab_count"}))?["count"], count, "{url}");
         }
         let private = dispatch(serde_json::json!({"cmd":"create_tab","is_private":true}))?["active_tab"]["id"].as_i64().unwrap();
         dispatch(serde_json::json!({"cmd":"resolve_and_navigate","tab_id":private,"raw_input":"some query"}))?;

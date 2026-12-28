@@ -5,7 +5,7 @@ set -euo pipefail
 export JAVA_HOME="${JAVA_HOME:-$PREFIX/lib/jvm/java-21-openjdk}"
 export PATH="$JAVA_HOME/bin:$PREFIX/bin:$PATH"
 export CC=clang
-export CFLAGS_aarch64_linux_android="--target=aarch64-linux-android26 -march=armv8.1-a"
+export CFLAGS_aarch64_linux_android="--target=aarch64-linux-android26 -march=armv8.1-a -Os -fno-asynchronous-unwind-tables -ffunction-sections -fdata-sections"
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
@@ -34,6 +34,8 @@ clang \
   -I"$JNI_INC" -I"$JNI_INC/linux" \
   -Wl,-z,max-page-size=16384 \
   -Wl,--gc-sections -Wl,--as-needed \
+  -Wl,--exclude-libs,ALL \
+  -Wl,--version-script,"$ANDROID_DIR/native/jni_exports.map" \
   "$ANDROID_DIR/native/jni_bridge.c" \
   "$STATIC_LIB" \
   -llog -ldl -lm \

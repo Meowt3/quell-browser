@@ -84,3 +84,49 @@ assert 'stepAdvanced' in activity and 'secondDocument != docKey' in activity
 assert 'pendingDelivery !== delivery' in bg_js and 't.id === webTab' in bg_js
 assert 'msg.docKey !== docKey' in af_js and 'stage:"username"' in af_js
 print('IME, document, tab and two-step credential boundaries present')
+
+# Close controls must own the entire touch area, independent of the glyph size.
+sheet = (src / 'ui/PlumeSheet.kt').read_text()
+appearance = (src / 'ui/AppearanceSheet.kt').read_text()
+for code in (activity, overlay, appearance, sheet):
+    for block in code.split('contentDescription = "Закрыть')[1:]:
+        assert any(f'dp({d}), dp({d})' in block[:350] for d in range(48, 65)), block[:60]
+manager = overlay.split('private fun renderExtensionsTab(', 1)[1].split('private fun showExtensionDetails(', 1)[0]
+for title in ('Пользовательские скрипты', 'Установить по ссылке или ID'):
+    assert f'extensionAction(pal, "{title}"' in manager
+assert 'filterExtensions?.invoke(' in overlay
+assert 'activeDialogs.remove(dialog)' in activity
+assert 'checked && !pal.isLight -> pal.accent' in sheet
+print('Extension manager actions, local search and dialog cleanup present')
+
+prompt = (Path(__file__).resolve().parents[1] / 'src/org/quell/browser/gecko/QuellPromptDelegate.kt').read_text()
+assert 'trackDialog(dialog) {' in prompt and 'if (!prompt.isComplete) onDismiss()' in prompt
+assert 'onPromptDismiss' in prompt and 'showSecure(prompt, dlg, true)' in prompt
+assert 'invalidateTabWrites(tab.id)' in activity and 'enqueueTabWrite(tabId)' in activity
+assert 'trackDialog = ::trackUiDialog' in activity
+assert 'activeDialogs.add(dlg)' not in activity
+assert 'core.siteTabCount()' in activity
+popup = activity.split('override fun onClosePopupTabRequest(',1)[1].split('override fun onExternalScheme',1)[0]
+assert 'activeTab?.id == tabId' in popup and popup.index('returnToOpener()') < popup.index('closeTabById(tabId)')
+# A late scroll callback must not shift the viewport under a stationary finger.
+scroll = activity.split('override fun onScrollChanged(',1)[1].split('private fun refreshTop',1)[0]
+assert 'if (gestureTab != null) return@runOnUiThread' in scroll
+release = activity.split('MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> if (gestureTab != null)',1)[1].split('private fun ',1)[0]
+assert release.index('super.dispatchTouchEvent(ev)') < release.index('settleToolbar(')
+assert 'info?.requiredOrigins' in overlay and 'Для www.' in overlay
+card = overlay.split('private fun buildInstalledExtensionCard(',1)[1].split('private fun buildMiniPill',1)[0]
+assert 'openExtensionActionOrDetails(extId, live)' in card
+assert 'contentDescription = "Управление: $name"' in card and 'showExtensionDetails(extId)' in card
+launcher = overlay.split('private fun openExtensionActionOrDetails(',1)[1].split('private fun ',1)[0]
+assert 'allowedInPrivateBrowsing' in launcher and 'info?.enabled' in launcher
+assert launcher.index('onTriggerExtensionAction') < launcher.index('onOpenExtensionOptions')
+host_code = (src / 'gecko/GeckoHost.kt').read_text()
+home = host_code.split('fun setHomeVisible(',1)[1].split('fun warmUp()',1)[0]
+assert 'pauseMedia(' not in home and 'pauseMedia(' not in activity.split('private fun systemBack()',1)[1].split('private fun rememberOpener',1)[0]
+eviction = host_code.split('private fun evictSession(',1)[1].split('private fun bindSessionToView',1)[0]
+assert eviction.index('stopMedia(session)') < eviction.index('session.close()')
+assert 'if (sessions[tabId] !== s) return' in host_code.split('override fun onPlay(',1)[1].split('override fun onPause(',1)[0]
+assert 'geckoHost.pauseMedia(tab.id)' in activity.split('private fun returnToOpener()',1)[1].split('private fun handleBackAction()',1)[0]
+suspend = host_code.split('fun pauseMedia(tabId: Long)',1)[1].split('private fun stopMedia',1)[0]
+assert 'suspendMediaWhenInactive = true' in suspend
+assert 'suspendMediaWhenInactive = false' in home

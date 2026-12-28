@@ -101,6 +101,7 @@ class GeckoHost(
         fun onAutofillFormState(origin: String, webTab: Int, docKey: String, stage: String, focused: Boolean, isPrivate: Boolean) {}
         fun onAutofillResult(request: String, status: String, isPrivate: Boolean) {}
         fun onScrollChanged(tabId: Long, scrollY: Int) {}
+        fun onClosePopupTabRequest(tabId: Long) {}
     }
 
     private val appContext = context.applicationContext
@@ -128,8 +129,23 @@ class GeckoHost(
         if (activeHost === this) {
             activeHost = null
         }
+        promptDelegate = null
+        for (s in sessions.values) {
+            s.promptDelegate = null
+        }
     }
+    private var promptDelegate: GeckoSession.PromptDelegate? = null
+    private val popupTabIds = HashSet<Long>()
     private val sessions = HashMap<Long, GeckoSession>()
+    fun attachPromptDelegate(delegate: GeckoSession.PromptDelegate) {
+        promptDelegate = delegate
+        for (s in sessions.values) {
+            s.promptDelegate = delegate
+        }
+    }
+    fun isSessionAttached(session: GeckoSession): Boolean =
+        attachedTabId != 0L && sessions[attachedTabId] === session
+    fun isShieldConfigLoaded(): Boolean = shieldPort != null && lastConfigPushedPort === shieldPort
     private val canGoBackMap = HashMap<Long, Boolean>()
     private val canGoForwardMap = HashMap<Long, Boolean>()
     private val scrollYMap = HashMap<Long, Double>()
@@ -497,12 +513,18 @@ class GeckoHost(
         pushShieldConfigToPort(shieldPort, config)
     }
 
-    fun pushUserScripts(scripts: JSONArray) {
+    fun pushUserScripts(scripts: JSONArray, changedId: Long?) {
         try {
-            shieldPort?.postMessage(JSONObject().put("type", "user_scripts").put("items", scripts))
+            shieldPort?.postMessage(JSONObject().put("type", "user_scripts").put("items", scripts).put("changedId", changedId))
         } catch (_: Exception) {
             android.util.Log.w("QuellDiag", "Could not sync user scripts")
         }
+    }
+
+    fun deleteUserScriptStorage(id: Long) {
+        try {
+            shieldPort?.postMessage(JSONObject().put("type", "delete_script_storage").put("id", id))
+        } catch (_: Exception) {}
     }
 
     fun pushStoreState(state: JSONObject) {
@@ -655,9 +677,62 @@ class GeckoHost(
         session.loadUri(url)
     }
 
+    // Back from a child window is a dismissal. A normal tab switch or
+    // minimizing the app still allows intentional background playback.
+    private inner class TabPlayback(val tabId: Long) : MediaSession.Delegate {
+        var current: MediaSession? = null
+        var hidden = false
+
+        override fun onActivated(s: GeckoSession, mediaSession: MediaSession) {
+            if (sessions[tabId] === s) current = mediaSession
+        }
+
+        override fun onPlay(s: GeckoSession, mediaSession: MediaSession) {
+            if (sessions[tabId] !== s) return
+            current = mediaSession
+            if (hidden) {
+                mediaSession.pause()
+                return
+            }
+            callbacks.onAudioStateChanged(tabId, true)
+        }
+
+        override fun onPause(s: GeckoSession, mediaSession: MediaSession) {
+            if (sessions[tabId] === s && current === mediaSession) callbacks.onAudioStateChanged(tabId, false)
+        }
+
+        override fun onStop(s: GeckoSession, mediaSession: MediaSession) = onPause(s, mediaSession)
+
+        override fun onDeactivated(s: GeckoSession, mediaSession: MediaSession) {
+            onPause(s, mediaSession)
+            if (current === mediaSession) current = null
+        }
+    }
+
+    fun pauseMedia(tabId: Long) {
+        val session = sessions[tabId] ?: return
+        // Short clips and Web Audio may not have an active MediaSession.
+        // Have Gecko suspend the whole document when we leave via Back.
+        session.settings.suspendMediaWhenInactive = true
+        val playback = session.mediaSessionDelegate as? TabPlayback ?: return
+        playback.hidden = true
+        playback.current?.pause()
+    }
+
+    private fun stopMedia(session: GeckoSession) {
+        val playback = session.mediaSessionDelegate as? TabPlayback ?: return
+        playback.hidden = true
+        playback.current?.stop()
+        playback.current = null
+    }
+
     fun setHomeVisible(id: Long, home: Boolean) {
         if (attachedTabId != id) return
         val session = sessions[id]
+        if (!home && session != null) {
+            session.settings.suspendMediaWhenInactive = false
+            (session.mediaSessionDelegate as? TabPlayback)?.hidden = false
+        }
         session?.setActive(!home)
         markActiveExtensionSession(if (home) null else session)
     }
@@ -723,12 +798,8 @@ class GeckoHost(
     fun closeAllSessions() {
         markActiveExtensionSession(null)
         geckoView?.releaseSession()
-        for (session in sessions.values) {
-            if (session.isOpen) {
-                session.close()
-            }
-        }
-        sessions.clear()
+        for (id in sessions.keys.toList()) evictSession(id)
+        popupTabIds.clear()
         canGoBackMap.clear()
         canGoForwardMap.clear()
         scrollYMap.clear()
@@ -776,6 +847,7 @@ class GeckoHost(
     }
 
     private fun evictSession(tabId: Long) {
+        popupTabIds.remove(tabId)
         val session = sessions.remove(tabId) ?: return
         if (activeExtSession === session) {
             markActiveExtensionSession(null)
@@ -785,6 +857,7 @@ class GeckoHost(
             attachedTabId = 0L
         }
         if (session.isOpen) {
+            stopMedia(session)
             session.close()
         }
         canGoBackMap.remove(tabId)
@@ -832,6 +905,8 @@ class GeckoHost(
             )
             .build()
         val session = GeckoSession(settings)
+        var navigationSerial = 0L
+        promptDelegate?.let { session.promptDelegate = it }
 
         session.navigationDelegate = object : GeckoSession.NavigationDelegate {
             override fun onLoadRequest(
@@ -844,7 +919,9 @@ class GeckoHost(
                     return GeckoResult.fromValue(AllowOrDeny.DENY)
                 }
                 val lowerUri = uri.lowercase()
-                if (request.hasUserGesture && (lowerUri.startsWith("mailto:") || lowerUri.startsWith("tel:") || lowerUri.startsWith("sms:"))) {
+                if (attachedTabId == tabId && request.hasUserGesture && (lowerUri.startsWith("mailto:") || lowerUri.startsWith("tel:") ||
+                        lowerUri.startsWith("sms:") || lowerUri.startsWith("market:") ||
+                        lowerUri.startsWith("geo:") || lowerUri.startsWith("intent:"))) {
                     if (callbacks.onExternalScheme(uri, s.settings.usePrivateMode)) {
                         return GeckoResult.fromValue(AllowOrDeny.DENY)
                     }
@@ -876,7 +953,8 @@ class GeckoHost(
                 hasUserGesture: Boolean
             ) {
                 if (!url.isNullOrEmpty()) {
-                    callbacks.onLocationChange(tabId, url)
+                    navigationSerial++
+                    if (sessions[tabId] === s) callbacks.onLocationChange(tabId, url)
                 }
             }
 
@@ -902,7 +980,7 @@ class GeckoHost(
                     return GeckoResult.fromValue(null)
                 }
                 val nowMs = android.os.SystemClock.elapsedRealtime()
-                if (nowMs - lastPopupTabOpenMs < 750L) {
+                if (nowMs - lastPopupTabOpenMs < 350L) {
                     return GeckoResult.fromValue(null)
                 }
                 lastPopupTabOpenMs = nowMs
@@ -911,6 +989,7 @@ class GeckoHost(
                 if (newId == 0L) {
                     return GeckoResult.fromValue(null)
                 }
+                popupTabIds.add(newId)
                 // GeckoView requires onNewSession to return an UNOPENED GeckoSession;
                 // GeckoView calls newSession.open(runtime, newSessionId) itself right after.
                 val newSession = getOrCreateSession(
@@ -976,7 +1055,13 @@ class GeckoHost(
         session.contentDelegate = object : GeckoSession.ContentDelegate {
             override fun onTitleChange(s: GeckoSession, title: String?) {
                 if (!title.isNullOrEmpty()) {
-                    callbacks.onTitleChange(tabId, title)
+                    if (sessions[tabId] === s) callbacks.onTitleChange(tabId, title)
+                }
+            }
+
+            override fun onCloseRequest(s: GeckoSession) {
+                if (popupTabIds.remove(tabId)) {
+                    callbacks.onClosePopupTabRequest(tabId)
                 }
             }
 
@@ -992,6 +1077,7 @@ class GeckoHost(
                     attachedTabId = 0L
                 }
                 sessions.remove(tabId)
+                popupTabIds.remove(tabId)
                 canGoBackMap.remove(tabId)
                 canGoForwardMap.remove(tabId)
                 scrollYMap.remove(tabId)
@@ -1007,6 +1093,7 @@ class GeckoHost(
                     attachedTabId = 0L
                 }
                 sessions.remove(tabId)
+                popupTabIds.remove(tabId)
                 canGoBackMap.remove(tabId)
                 canGoForwardMap.remove(tabId)
                 scrollYMap.remove(tabId)
@@ -1070,17 +1157,25 @@ class GeckoHost(
                         "постоянное хранилище"
                     }
                     GeckoSession.PermissionDelegate.PERMISSION_MEDIA_KEY_SYSTEM_ACCESS -> "защищённый медиаконтент (DRM)"
+                    GeckoSession.PermissionDelegate.PERMISSION_STORAGE_ACCESS -> {
+                        val thirdParty = org.quell.browser.passwords.Vault.exactOrigin(perm.thirdPartyOrigin)
+                        if (thirdParty == null || org.quell.browser.passwords.Vault.exactOrigin(perm.uri) == null) {
+                            return GeckoResult.fromValue(GeckoSession.PermissionDelegate.ContentPermission.VALUE_DENY)
+                        }
+                        "cookie стороннего сайта $thirdParty"
+                    }
                     else -> return GeckoResult.fromValue(
                         GeckoSession.PermissionDelegate.ContentPermission.VALUE_DENY
                     )
                 }
+                val serial = navigationSerial
                 val origin = formatOrigin(perm.uri)
                 val result = GeckoResult<Int>()
                 val answered = java.util.concurrent.atomic.AtomicBoolean(false)
                 callbacks.onRequestContentPermission(origin, label, s.settings.usePrivateMode) { allow ->
                     if (answered.compareAndSet(false, true)) {
                         result.complete(
-                            if (allow) GeckoSession.PermissionDelegate.ContentPermission.VALUE_ALLOW
+                            if (allow && isSessionAttached(s) && serial == navigationSerial) GeckoSession.PermissionDelegate.ContentPermission.VALUE_ALLOW
                             else GeckoSession.PermissionDelegate.ContentPermission.VALUE_DENY
                         )
                     }
@@ -1135,7 +1230,7 @@ class GeckoHost(
             ) {
                 val serialized = sessionState.toString()
                 if (serialized.isNotEmpty()) {
-                    callbacks.onSessionStateChange(tabId, serialized, scrollYMap[tabId] ?: 0.0)
+                    if (sessions[tabId] === s) callbacks.onSessionStateChange(tabId, serialized, scrollYMap[tabId] ?: 0.0)
                 }
             }
         }
@@ -1147,23 +1242,7 @@ class GeckoHost(
             }
         }
 
-        session.mediaSessionDelegate = object : MediaSession.Delegate {
-            override fun onPlay(s: GeckoSession, mediaSession: MediaSession) {
-                callbacks.onAudioStateChanged(tabId, true)
-            }
-
-            override fun onPause(s: GeckoSession, mediaSession: MediaSession) {
-                callbacks.onAudioStateChanged(tabId, false)
-            }
-
-            override fun onStop(s: GeckoSession, mediaSession: MediaSession) {
-                callbacks.onAudioStateChanged(tabId, false)
-            }
-
-            override fun onDeactivated(s: GeckoSession, mediaSession: MediaSession) {
-                callbacks.onAudioStateChanged(tabId, false)
-            }
-        }
+        session.mediaSessionDelegate = TabPlayback(tabId)
 
         session.contentBlockingDelegate = object : ContentBlocking.Delegate {
             override fun onContentBlocked(

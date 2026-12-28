@@ -318,6 +318,21 @@ impl Storage {
         Ok(out)
     }
 
+    /// Read only URLs for the toolbar badge. Do not materialize tab snapshots.
+    pub fn count_sites(&self, is_site: impl Fn(&str) -> bool) -> Result<usize> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT url FROM tabs WHERE is_private = 0 AND url IS NOT NULL",
+        )?;
+        let mut rows = stmt.query([])?;
+        let mut count = 0;
+        while let Some(row) = rows.next()? {
+            if is_site(row.get_ref(0)?.as_str()?) {
+                count += 1;
+            }
+        }
+        Ok(count)
+    }
+
     /// Avoid reading large serialized Gecko session states just to draw the switcher.
     pub fn tab_summaries(&self) -> Result<Vec<TabRecord>> {
         let mut stmt = self.conn.prepare(
