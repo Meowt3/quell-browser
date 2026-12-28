@@ -67,26 +67,39 @@
 
   // Walks up 1..3 ancestor wrappers and collapses empty dark ad boxes left behind
   // after an ad <iframe> or <img> was blocked (uBlock Origin Element Collapsing).
+  // Strictly preserves any container holding lazy-loading images, real media, or same-site links.
   function collapseEmptyAdWrappers(startEl) {
     let cur = startEl ? startEl.parentElement : null;
     for (let depth = 0; depth < 3 && cur && cur !== document.body && cur !== document.documentElement; depth++) {
       if (!WRAPPER_TAGS.has(cur.tagName)) break;
       if (cur.id === "content" || cur.id === "main" || cur.id === "app" || cur.id === "root") break;
+      // Never touch gallery grids or containers with more than 3 direct child elements
+      if (cur.children.length > 3) break;
       // Do not collapse if wrapper holds real interactive/media content
       if (cur.querySelector(CONTENT_MEDIA_SELECTOR)) break;
-      // Do not collapse if wrapper holds any visible non-collapsed image or iframe
-      let hasRealMedia = false;
+      // Do not collapse if wrapper holds ANY non-collapsed image/picture/iframe/svg (even if still lazy-loading!)
+      let hasRealChild = false;
       const mediaNodes = cur.querySelectorAll("img, iframe, svg, picture");
       for (let i = 0; i < mediaNodes.length; i++) {
         const m = mediaNodes[i];
-        if (m.dataset && m.dataset.quellCollapsed === "1") continue;
-        const r = m.getBoundingClientRect();
-        if (r.width >= 24 && r.height >= 24) {
-          hasRealMedia = true;
+        if (!m.dataset || m.dataset.quellCollapsed !== "1") {
+          hasRealChild = true;
           break;
         }
       }
-      if (hasRealMedia) break;
+      if (hasRealChild) break;
+      // Never collapse a container holding any same-site navigation link (e.g. manga cover link!)
+      const links = cur.querySelectorAll("a[href]");
+      for (let i = 0; i < links.length; i++) {
+        const a = links[i];
+        if (a.dataset && a.dataset.quellCollapsed === "1") continue;
+        const lh = extractHostSafe(a.getAttribute("href") || "");
+        if (!lh || lh === pageHost || lh.endsWith("." + pageHost)) {
+          hasRealChild = true;
+          break;
+        }
+      }
+      if (hasRealChild) break;
       // Check remaining visible text: collapse ONLY if empty or a short "Advertisement"/"Реклама" label
       const txt = (cur.textContent || "").trim();
       if (txt.length > 32 || (txt.length > 0 && !AD_LABEL_RE.test(txt))) break;
@@ -164,8 +177,10 @@
     }
   }
 
+  const POPUNDER_ROTATOR_RE = /(\/splash\.php|\/popunder|\/afu\.php|\/in\/multitag|\/d\/d\.php|\/rtb\/|\/pop\.php|[?&](?:idzone|zoneid|zone_id|clickid|subid|banner_id|aff_id|partner_id)=)/i;
+
   // CSP-safe page-world `window.open` popunder defuser via Gecko Xray `exportFunction`.
-  // Blocks scripted popups targeting ad/popunder/casino domains while preserving OAuth/normal popups.
+  // Blocks scripted popups targeting ad/popunder/casino domains or disposable rotators while preserving OAuth/normal popups.
   function installWindowOpenGuard() {
     if (!shieldActive || !isTopFrame || skipBehavioral) return;
     if (typeof exportFunction !== "function" || !window.wrappedJSObject) return;
@@ -177,7 +192,8 @@
       const guardedOpen = exportFunction(function (url, target, features) {
         if (typeof url === "string" && url.trim().length > 0) {
           const targetHost = extractHostSafe(url);
-          if (targetHost && targetHost !== pageHost && hostMatchesSet(targetHost, popupHostSet)) {
+          if (targetHost && targetHost !== pageHost &&
+              (hostMatchesSet(targetHost, popupHostSet) || POPUNDER_ROTATOR_RE.test(url))) {
             return cloneInto(
               { closed: false, focus: () => {}, blur: () => {}, close: () => {}, location: { href: url } },
               pageWin,

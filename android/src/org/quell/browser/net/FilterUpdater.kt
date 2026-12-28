@@ -43,6 +43,8 @@ object FilterUpdater {
         return parsed
     }
 
+    private const val AUTO_REFRESH_INTERVAL_MS = 24L * 60L * 60L * 1000L
+
     fun existingFilterPaths(context: Context): List<String> {
         val dir = File(context.filesDir, "filters")
         if (!dir.isDirectory) return emptyList()
@@ -50,6 +52,18 @@ object FilterUpdater {
             val f = File(dir, name)
             if (f.isFile && f.length() > 0L) f.absolutePath else null
         }
+    }
+
+    fun needsAutoRefresh(context: Context): Boolean {
+        val dir = File(context.filesDir, "filters")
+        if (!dir.isDirectory) return true
+        val now = System.currentTimeMillis()
+        for ((name, _) in SOURCES) {
+            val f = File(dir, name)
+            if (!f.isFile || f.length() == 0L) return true
+            if (now - f.lastModified() > AUTO_REFRESH_INTERVAL_MS) return true
+        }
+        return false
     }
 
     /**

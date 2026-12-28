@@ -564,21 +564,39 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
     }
 
     private fun preloadCachedFilterListsAsync() {
-        val existing = FilterUpdater.existingFilterPaths(this)
-        if (existing.isEmpty()) return
+        val appCtx = applicationContext
+        val existing = FilterUpdater.existingFilterPaths(appCtx)
+        val shouldRefresh = FilterUpdater.needsAutoRefresh(appCtx)
+        if (existing.isEmpty() && !shouldRefresh) return
         bgExecutor.execute {
             if (isDestroyedFlag || !core.isOpen()) return@execute
             try {
-                val updated = core.reloadFilterLists(existing)
-                runOnUiThread {
-                    if (isDestroyedFlag || !core.isOpen()) return@runOnUiThread
-                    // Read fresh ShieldState on UI thread so any newer user Shield/whitelist toggle is preserved
-                    val fresh = core.getShieldState(null)
-                    shieldEnabled = fresh.enabled
-                    shieldWhitelist = parseWhitelist(fresh.exportJson)
-                    privateShieldWhitelist = parseWhitelist(fresh.exportJson, "private_whitelist")
-                    geckoHost.updateShieldConfig(fresh.exportJson)
-                    android.util.Log.i("QuellDiag", "cached filters loaded rules=${updated.ruleCount}")
+                if (existing.isNotEmpty()) {
+                    val updated = core.reloadFilterLists(existing)
+                    runOnUiThread {
+                        if (isDestroyedFlag || !core.isOpen()) return@runOnUiThread
+                        val fresh = core.getShieldState(null)
+                        shieldEnabled = fresh.enabled
+                        shieldWhitelist = parseWhitelist(fresh.exportJson)
+                        privateShieldWhitelist = parseWhitelist(fresh.exportJson, "private_whitelist")
+                        geckoHost.updateShieldConfig(fresh.exportJson)
+                        android.util.Log.i("QuellDiag", "cached filters loaded rules=${updated.ruleCount}")
+                    }
+                }
+                if (shouldRefresh && !isDestroyedFlag && core.isOpen()) {
+                    val (paths, err) = FilterUpdater.fetchAll(appCtx)
+                    if (paths.isNotEmpty() && !isDestroyedFlag && core.isOpen()) {
+                        val updated = core.reloadFilterLists(paths)
+                        runOnUiThread {
+                            if (isDestroyedFlag || !core.isOpen()) return@runOnUiThread
+                            val fresh = core.getShieldState(null)
+                            shieldEnabled = fresh.enabled
+                            shieldWhitelist = parseWhitelist(fresh.exportJson)
+                            privateShieldWhitelist = parseWhitelist(fresh.exportJson, "private_whitelist")
+                            geckoHost.updateShieldConfig(fresh.exportJson)
+                            android.util.Log.i("QuellDiag", "auto-updated filters rules=${updated.ruleCount} err=${err ?: "none"}")
+                        }
+                    }
                 }
             } catch (_: Exception) {
                 // Core may have closed during fast Activity teardown

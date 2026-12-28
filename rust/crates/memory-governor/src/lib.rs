@@ -135,11 +135,13 @@ pub fn generate_geckoview_config_yaml(preset: RamPreset, active_extensions: usiz
         js_min_empty_chunks,
     ) = match preset {
         // isolation_strategy: 0 = ISOLATE_NOTHING (1 shared content process), 2 = ISOLATE_HIGH_VALUE
+        // Memory & image surface caches allocate lazily on demand (0 MiB on light pages, full
+        // headroom on image galleries & private tabs where disk cache is disabled).
         RamPreset::MinRam => (
-            0, false, false, 0, 8192, 8192, 10240, 0, 1, 1, 24, 4096, 32, 150, 12, 16, 8, 0,
+            0, false, false, 0, 32768, 8192, 65536, 0, 1, 1, 24, 8192, 32, 150, 12, 16, 8, 0,
         ),
         RamPreset::Balance => (
-            1, true, true, 2, 24576, 16384, 49152, 1, 2, 2, 48, 16384, 64, 200, 20, 24, 12, 1,
+            1, true, true, 2, 65536, 16384, 131072, 1, 2, 2, 48, 16384, 64, 200, 20, 24, 12, 1,
         ),
     };
 
@@ -165,15 +167,14 @@ pub fn generate_geckoview_config_yaml(preset: RamPreset, active_extensions: usiz
          \x20\x20media.cache_resume_threshold: 15\n\
          \x20\x20image.mem.surfacecache.max_size_kb: {img_cache_kb}\n\
          \x20\x20image.mem.surfacecache.discard_factor: 2\n\
-         \x20\x20image.mem.surfacecache.min_expiration_ms: 15000\n\
-         \x20\x20image.mem.min_discard_timeout_ms: 10000\n\
          \x20\x20image.mem.discardable: true\n\
-         \x20\x20gfx.webrender.max-shared-surface-size: 2048\n\
+         \x20\x20gfx.canvas.accelerated: true\n\
+         \x20\x20gfx.webrender.precache-shaders: true\n\
          \x20\x20memory.ghost_window_timeout_seconds: 15\n\
          \x20\x20nglayout.initialpaint.delay: 0\n\
          \x20\x20nglayout.initialpaint.delay_in_oopif: 0\n\
          \x20\x20browser.sessionhistory.max_total_viewers: {max_viewers}\n\
-         \x20\x20browser.sessionhistory.max_entries: 15\n\
+         \x20\x20browser.sessionhistory.max_entries: 50\n\
          \x20\x20browser.sessionhistory.contentViewerTimeout: 60\n\
          \x20\x20browser.sessionstore.resume_from_crash: false\n\
          \x20\x20javascript.options.mem.high_water_mark: {js_high_water_mb}\n\
@@ -185,18 +186,20 @@ pub fn generate_geckoview_config_yaml(preset: RamPreset, active_extensions: usiz
          \x20\x20javascript.options.mem.gc_urgent_threshold_mb: {js_urgent_mb}\n\
          \x20\x20javascript.options.mem.gc_min_empty_chunk_count: {js_min_empty_chunks}\n\
          \x20\x20javascript.options.mem.gc_incremental_slice_ms: 5\n\
+         \x20\x20javascript.options.wasm_simd: true\n\
          \x20\x20dom.script_loader.bytecode_cache.enabled: true\n\
          \x20\x20dom.script_loader.bytecode_cache.strategy: -1\n\
          \x20\x20dom.interactive_widget_default_resizes_visual: false\n\
+         \x20\x20dom.disable_open_during_load: true\n\
+         \x20\x20dom.popup_allowed_events: \"click dblclick submit\"\n\
+         \x20\x20dom.popup_maximum: 2\n\
          \x20\x20dom.push.connection.enabled: false\n\
          \x20\x20network.prefetch-next: false\n\
          \x20\x20network.dns.disablePrefetch: false\n\
          \x20\x20network.dnsCacheEntries: 1000\n\
          \x20\x20network.dnsCacheExpiration: 300\n\
          \x20\x20network.http.speculative-parallel-limit: 6\n\
-         \x20\x20network.http.max-persistent-connections-per-server: 10\n\
          \x20\x20network.http.http3.enable: true\n\
-         \x20\x20network.http.http3.enable_0rtt: true\n\
          \x20\x20network.early-hints.enabled: true\n\
          \x20\x20network.http.fast-fallback-to-IPv4: true\n\
          \x20\x20network.http.connection-retry-timeout: 150\n\
@@ -330,22 +333,24 @@ mod tests {
         assert!(yaml0.contains("dom.ipc.processPrelaunch.enabled: false"));
         assert!(yaml0.contains("browser.ipProtection.enabled: false"));
         assert!(yaml0.contains("browser.translations.enable: false"));
-        assert!(yaml0.contains("image.mem.surfacecache.max_size_kb: 10240"));
-        assert!(yaml0.contains("browser.cache.memory.capacity: 8192"));
-        assert!(yaml0.contains("javascript.options.mem.nursery.max_kb: 4096"));
+        assert!(yaml0.contains("image.mem.surfacecache.max_size_kb: 65536"));
+        assert!(yaml0.contains("browser.cache.memory.capacity: 32768"));
+        assert!(yaml0.contains("javascript.options.mem.nursery.max_kb: 8192"));
         assert!(yaml0.contains("javascript.options.mem.gc_min_empty_chunk_count: 0"));
         assert!(yaml0.contains("browser.safebrowsing.features.harmfuladdon.update: true"));
         assert!(yaml0.contains("dom.interactive_widget_default_resizes_visual: false"));
+        assert!(yaml0.contains("dom.popup_allowed_events: \"click dblclick submit\""));
+        assert!(yaml0.contains("gfx.canvas.accelerated: true"));
         assert!(yaml0.contains("network.dns.disablePrefetch: false"));
         assert!(yaml0.contains("network.http.speculative-parallel-limit: 6"));
-        assert!(yaml0.contains("network.http.http3.enable_0rtt: true"));
+        assert!(yaml0.contains("network.http.http3.enable: true"));
         assert!(yaml0.contains("nglayout.initialpaint.delay: 0"));
         assert!(yaml0.contains("dom.script_loader.bytecode_cache.strategy: -1"));
 
         let yaml2 = generate_geckoview_config_yaml(RamPreset::Balance, 2);
         assert!(yaml2.contains("fission.autostart: true"));
         assert!(yaml2.contains("dom.ipc.keepProcessesAlive.extension: 1"));
-        assert!(yaml2.contains("image.mem.surfacecache.max_size_kb: 49152"));
+        assert!(yaml2.contains("image.mem.surfacecache.max_size_kb: 131072"));
         assert!(yaml2.contains("javascript.options.mem.nursery.max_kb: 16384"));
 
         // Strictly validate generated YAML structure (guards against stray escapes like `\\`)

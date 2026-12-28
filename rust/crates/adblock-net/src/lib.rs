@@ -432,6 +432,7 @@ impl AdblockEngine {
         }
         if is_popup && is_cross_site {
             let lower_path = req.path().to_ascii_lowercase();
+            let lower_query = req.query().unwrap_or("").to_ascii_lowercase();
             for pat in &self.url_patterns {
                 if lower_path.contains(pat.as_str()) {
                     return MatchOutcome {
@@ -439,6 +440,12 @@ impl AdblockEngine {
                         rule: Some(pat.clone()),
                     };
                 }
+            }
+            if is_popunder_rotator_signature(&lower_path, &lower_query) {
+                return MatchOutcome {
+                    blocked: true,
+                    rule: Some("heuristic:popunder-rotator".to_string()),
+                };
             }
         }
         MatchOutcome {
@@ -625,6 +632,36 @@ fn parse_rule_modifiers(opts: &str) -> Option<RuleMods> {
         mods.popup_only = true;
     }
     Some(mods)
+}
+
+fn is_popunder_rotator_signature(lower_path: &str, lower_query: &str) -> bool {
+    const PATH_SIGS: &[&str] = &[
+        "/splash.php",
+        "/popunder",
+        "/afu.php",
+        "/in/multitag",
+        "/d/d.php",
+        "/rtb/",
+        "/p/pop",
+        "/pop.php",
+        "/click.php",
+        "/go/pop",
+    ];
+    if PATH_SIGS.iter().any(|s| lower_path.contains(s)) {
+        return true;
+    }
+    const QUERY_SIGS: &[&str] = &[
+        "idzone=",
+        "zoneid=",
+        "zone_id=",
+        "clickid=",
+        "subid=",
+        "banner_id=",
+        "aff_id=",
+        "partner_id=",
+        "popunder=",
+    ];
+    QUERY_SIGS.iter().any(|q| lower_query.contains(q))
 }
 
 fn is_safe_path_token(line: &str) -> bool {
@@ -1146,6 +1183,24 @@ mod tests {
                 "https://nhentai.net/g/12345/2/",
                 Some("https://nhentai.net/g/12345/1/"),
                 false,
+                &empty
+            )
+            .blocked);
+        // Brand-new random disposable casino rotator popup must be caught by heuristic
+        assert!(engine
+            .check_navigation(
+                "https://random-rotator-991.top/afu.php?zoneid=881234",
+                Some("https://nhentai.net/g/12345/"),
+                true,
+                &empty
+            )
+            .blocked);
+        // Legitimate cross-site OAuth popup must NOT be blocked
+        assert!(!engine
+            .check_navigation(
+                "https://accounts.google.com/o/oauth2/v2/auth?client_id=abc",
+                Some("https://example.org/login"),
+                true,
                 &empty
             )
             .blocked);

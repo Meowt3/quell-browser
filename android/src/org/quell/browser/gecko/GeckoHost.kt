@@ -843,7 +843,9 @@ class GeckoHost(
     fun goBack(tabId: Long): Boolean {
         if (canGoBack(tabId)) {
             val session = sessions[tabId]?.takeIf { it.isOpen } ?: return false
-            session.goBack()
+            // Pass userInteraction=false so Gecko's history-manipulation intervention never
+            // skips past legitimate gallery/list pages and throws the user off the site.
+            session.goBack(false)
             return true
         }
         return false
@@ -851,7 +853,7 @@ class GeckoHost(
 
     fun goForward(tabId: Long): Boolean {
         if (canGoForward(tabId)) {
-            sessions[tabId]?.goForward()
+            sessions[tabId]?.goForward(false)
             return true
         }
         return false
