@@ -821,6 +821,7 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
             }
             val effects = core.onTrimMemory()
             geckoHost.applyEffects(effects) { id -> findTabById(id) }
+            geckoHost.trimBackgroundCaches()
         }
     }
 
@@ -2793,7 +2794,7 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
             (translateBar.getChildAt(0) as? ImageView)?.setColorFilter(pal.textPrimary)
             (translateBar.getChildAt(1) as? TextView)?.apply {
                 setTextColor(pal.textPrimary)
-                text = "Перевод · ${lang!!.uppercase(java.util.Locale.ROOT)}"
+                text = "Перевод · ${lang.uppercase(java.util.Locale.ROOT)}"
             }
             (translateBar.getChildAt(2) as? TextView)?.setTextColor(pal.accent)
             (translateBar.getChildAt(3) as? TextView)?.setTextColor(pal.textMuted)
@@ -4322,6 +4323,29 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
             shieldTotalBlocked = total
             shieldDirty = true
             android.util.Log.i("QuellDiag", "shield +1 (subframe) total=$shieldTotalBlocked")
+        }
+        return blocked
+    }
+
+    override fun shouldBlockNavigation(tabId: Long, url: String, triggerUri: String?, isPopup: Boolean): Boolean {
+        if (isDestroyedFlag || !core.isOpen()) return false
+        val effectiveTrigger = triggerUri?.takeIf { it.isNotBlank() }
+            ?: if (isPopup) {
+                openers[tabId]?.let { tabUrls[it] } ?: tabUrls[tabId]
+            } else {
+                null
+            }
+        if (effectiveTrigger.isNullOrBlank()) return false
+        val (blocked, total) = core.checkNavigation(
+            url = url,
+            triggerUrl = effectiveTrigger,
+            isPopup = isPopup,
+            isPrivate = tabId < 0L
+        )
+        if (blocked && tabId > 0L) {
+            shieldTotalBlocked = total
+            shieldDirty = true
+            android.util.Log.i("QuellDiag", "shield +1 (${if (isPopup) "popup" else "redirect"}) total=$shieldTotalBlocked")
         }
         return blocked
     }

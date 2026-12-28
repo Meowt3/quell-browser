@@ -69,6 +69,7 @@ class GeckoHost(
         fun onExternalScheme(uri: String, isPrivate: Boolean): Boolean
         fun onAudioStateChanged(tabId: Long, isPlaying: Boolean)
         fun shouldBlockSubframe(tabId: Long, url: String, triggerUri: String?): Boolean
+        fun shouldBlockNavigation(tabId: Long, url: String, triggerUri: String?, isPopup: Boolean): Boolean = false
         fun onShieldBlocked(count: Long, source: String)
         fun isProtectionEnabledForUrl(url: String?, isPrivate: Boolean): Boolean
         fun onDownloadRequest(
@@ -817,7 +818,10 @@ class GeckoHost(
         for (effect in effects) {
             when (effect) {
                 is EngineEffect.Deactivate -> {
-                    sessions[effect.tabId]?.setActive(false)
+                    sessions[effect.tabId]?.let { s ->
+                        s.setPriorityHint(GeckoSession.PRIORITY_DEFAULT)
+                        s.setActive(false)
+                    }
                     if (attachedTabId == effect.tabId && !hasActivate) {
                         markActiveExtensionSession(null)
                         geckoView?.releaseSession()
@@ -861,6 +865,15 @@ class GeckoHost(
         sessions[tabId]?.exitFullScreen()
     }
 
+    fun trimBackgroundCaches() {
+        for ((id, session) in sessions) {
+            if (id != attachedTabId) {
+                session.setPriorityHint(GeckoSession.PRIORITY_DEFAULT)
+                session.setActive(false)
+            }
+        }
+    }
+
     fun closeAllSessions() {
         markActiveExtensionSession(null)
         geckoView?.releaseSession()
@@ -879,6 +892,7 @@ class GeckoHost(
         if (existing != null) {
             existing.settings.suspendMediaWhenInactive = false
             (existing.mediaSessionDelegate as? TabPlayback)?.hidden = false
+            existing.setPriorityHint(GeckoSession.PRIORITY_HIGH)
             existing.setActive(true)
             markActiveExtensionSession(existing)
             geckoView?.let { bindSessionToView(it, existing) }
@@ -897,6 +911,7 @@ class GeckoHost(
             tab.isPrivate,
             initialTrackingProtection = callbacks.isProtectionEnabledForUrl(tab.url, tab.isPrivate)
         )
+        restored.setPriorityHint(GeckoSession.PRIORITY_HIGH)
         restored.setActive(true)
         markActiveExtensionSession(restored)
         geckoView?.let { bindSessionToView(it, restored) }
@@ -1008,6 +1023,17 @@ class GeckoHost(
                     }
                 }
                 if (lowerUri.startsWith("http://") || lowerUri.startsWith("https://")) {
+                    val isPopupTab = tabId in popupTabIds
+                    if (isPopupTab) {
+                        if (callbacks.shouldBlockNavigation(tabId, uri, request.triggerUri, isPopup = true)) {
+                            callbacks.onClosePopupTabRequest(tabId)
+                            return GeckoResult.fromValue(AllowOrDeny.DENY)
+                        }
+                    } else if (request.isRedirect || !request.triggerUri.isNullOrBlank()) {
+                        if (callbacks.shouldBlockNavigation(tabId, uri, request.triggerUri, isPopup = false)) {
+                            return GeckoResult.fromValue(AllowOrDeny.DENY)
+                        }
+                    }
                     s.settings.useTrackingProtection = callbacks.isProtectionEnabledForUrl(uri, s.settings.usePrivateMode)
                 }
                 return GeckoResult.fromValue(AllowOrDeny.ALLOW)
@@ -1060,6 +1086,11 @@ class GeckoHost(
                     lowerUri.startsWith("https://") ||
                     lowerUri.startsWith("http://")
                 if (!allowedPopup) {
+                    return GeckoResult.fromValue(null)
+                }
+                if ((lowerUri.startsWith("https://") || lowerUri.startsWith("http://")) &&
+                    callbacks.shouldBlockNavigation(tabId, uri, null, isPopup = true)
+                ) {
                     return GeckoResult.fromValue(null)
                 }
                 val nowMs = android.os.SystemClock.elapsedRealtime()

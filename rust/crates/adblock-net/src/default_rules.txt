@@ -355,3 +355,107 @@ pornhub.com,pornhub.org,pornhub.net##.sectionWrapper > .videos[id] > li[class^="
 ! An offscreen analytics pixel below the footer extends the page by 1 CSS px.
 ||yummyanime.tv/_p.gif?
 yummyanime.tv##body > img[width="1"][height="1"][src^="/_p.gif"]
+
+! === Popunder, Click-Hijack, Casino & Adult/Manga/Streaming Ad Networks (uBlock + AdGuard Mobile) ===
+||realsrv.com^$all
+||magsrv.com^$all
+||pemsrv.com^$all
+||exosrv.com^$all
+||exdynsrv.com^$all
+||tsyndicate.com^$all
+||trafficstars.com^$all
+||juicyads.com^$all
+||jads.co^$all
+||clickadu.com^$all
+||hilltopads.net^$all
+||hilltopads.com^$all
+||a-ads.com^$all
+||adsco.re^$all
+||onclickperformance.com^$all
+||onclkds.com^$all
+||onclickalgo.com^$all
+||popunderjs.com^$all
+||acscdn.com^$all
+||alwingulla.com^$all
+||highperformanceformat.com^$all
+||effectivegatecpm.com^$all
+||profitablegatecpm.com^$all
+||topcreativeformat.com^$all
+||wpadmngr.com^$all
+||monetag.com^$all
+||richads.com^$all
+||eroadvertising.com^$all
+||ero-advertising.com^$all
+||adspyglass.com^$all
+||asg.vid^$all
+||twinrdsrv.com^$all
+||exoclick.com^$all
+||popads.net^$all
+||popcash.net^$all
+||propellerads.com^$all
+||adsterra.com^$all
+||bidgear.com^$all
+||clickadilla.com^$all
+||onclasrv.com^$all
+||pushub.net^$all
+||dolohen.com^$all
+||gloyah.net^$all
+||notifpush.com^$all
+||1xbet.com^$popup
+||1x-bet.com^$popup
+||mostbet.com^$popup
+||melbet.com^$popup
+||pin-up.casino^$popup
+||pin-up.bet^$popup
+||betwinner.com^$popup
+||vavada.com^$popup
+||vulkanvegas.com^$popup
+||joycasino.com^$popup
+||azino777.com^$popup
+||stake.com^$popup
+||bc.game^$popup
+||chaturbate.com^$popup
+||stripchat.com^$popup
+||bongacams.com^$popup
+||livejasmin.com^$popup
+||camsoda.com^$popup
+
+! === Cosmetic & Container Collapsing for Manga/Adult/Streaming & ExoClick/JuicyAds/A-Ads ===
+nhentai.net,nhentai.to,nhentai.xxx##.advertisement
+nhentai.net,nhentai.to,nhentai.xxx##section.advertisement
+nhentai.net,nhentai.to,nhentai.xxx###ads
+nhentai.net,nhentai.to,nhentai.xxx##.ad-wrapper
+##.advertisement
+##.ad-wrapper
+##.ad-slot
+##.ad-placeholder
+##.exo-native-widget
+##[data-exo-zone]
+##[data-zone-id]
+##ins.eas6a97888e
+##iframe[src*="realsrv.com"]
+##iframe[src*="magsrv.com"]
+##iframe[src*="pemsrv.com"]
+##iframe[src*="exosrv.com"]
+##iframe[src*="tsyndicate.com"]
+##iframe[src*="juicyads.com"]
+##iframe[src*="jads.co"]
+##iframe[src*="a-ads.com"]
+##iframe[src*="adsterra.com"]
+##iframe[src*="highperformanceformat.com"]
+##a[href*="realsrv.com"]
+##a[href*="magsrv.com"]
+##a[href*="exosrv.com"]
+##a[href*="tsyndicate.com"]
+##a[href*="juicyads.com"]
+##a[href*="a-ads.com"]
+##div:has(> iframe[src*="realsrv.com"])
+##div:has(> iframe[src*="magsrv.com"])
+##div:has(> iframe[src*="exosrv.com"])
+##div:has(> iframe[src*="tsyndicate.com"])
+##div:has(> iframe[src*="juicyads.com"])
+##div:has(> iframe[src*="a-ads.com"])
+##section:has(> a[href*="realsrv.com"])
+##section:has(> a[href*="magsrv.com"])
+##section:has(> a[href*="tsyndicate.com"])
+##section:has(> a[href*="juicyads.com"])

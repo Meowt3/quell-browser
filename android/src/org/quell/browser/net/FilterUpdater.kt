@@ -18,7 +18,10 @@ object FilterUpdater {
 
     private val SOURCES = listOf(
         "pgl_adservers.txt" to "https://pgl.yoyo.org/adservers/serverlist.php?hostformat=adblockplus&showintro=0&mimetype=plaintext",
-        "adguard_ru.txt" to "https://raw.githubusercontent.com/AdguardTeam/FiltersRegistry/master/filters/filter_1_Russian/filter.txt"
+        "adguard_ru.txt" to "https://raw.githubusercontent.com/AdguardTeam/FiltersRegistry/master/filters/filter_1_Russian/filter.txt",
+        "adguard_mobile.txt" to "https://raw.githubusercontent.com/AdguardTeam/FiltersRegistry/master/filters/filter_11_Mobile/filter.txt",
+        "ublock_filters.txt" to "https://raw.githubusercontent.com/uBlockOrigin/uAssets/master/filters/filters.txt",
+        "ublock_badware.txt" to "https://raw.githubusercontent.com/uBlockOrigin/uAssets/master/filters/badware.txt"
     )
     private val ALLOWED_HOSTS = setOf("pgl.yoyo.org", "raw.githubusercontent.com", "filters.adtidy.org")
 

@@ -149,6 +149,14 @@ pub enum Command {
         #[serde(default)]
         is_private: bool,
     },
+    CheckNavigation {
+        url: String,
+        trigger_url: Option<String>,
+        #[serde(default)]
+        is_popup: bool,
+        #[serde(default)]
+        is_private: bool,
+    },
     InspectScript { code: String },
     InstallScript { code: String, source: String, replace: Option<i64> },
     ListScripts { runtime: bool, id: Option<i64> },
@@ -912,6 +920,34 @@ impl QuellCore {
                 let effective = self.effective_whitelist(is_private);
                 let outcome = if self.shield_enabled {
                     self.adblock.check(&url, page_url.as_deref(), effective)
+                } else {
+                    MatchOutcome {
+                        blocked: false,
+                        rule: None,
+                    }
+                };
+                if outcome.blocked && !is_private {
+                    self.shield_total_blocked = self.shield_total_blocked.saturating_add(1);
+                }
+                Ok(ResponseData::AdblockCheck {
+                    outcome,
+                    total_blocked: self.shield_total_blocked,
+                })
+            }
+            Command::CheckNavigation {
+                url,
+                trigger_url,
+                is_popup,
+                is_private,
+            } => {
+                let effective = self.effective_whitelist(is_private);
+                let outcome = if self.shield_enabled {
+                    self.adblock.check_navigation(
+                        &url,
+                        trigger_url.as_deref(),
+                        is_popup,
+                        effective,
+                    )
                 } else {
                     MatchOutcome {
                         blocked: false,

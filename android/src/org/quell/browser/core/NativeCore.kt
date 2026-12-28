@@ -379,6 +379,24 @@ class BrowserCore(dbPath: String) {
         return blocked to total
     }
 
+    fun checkNavigation(
+        url: String,
+        triggerUrl: String?,
+        isPopup: Boolean,
+        isPrivate: Boolean = false
+    ): Pair<Boolean, Long> {
+        val cmd = JSONObject()
+            .put("cmd", "check_navigation")
+            .put("url", url)
+            .put("is_popup", isPopup)
+            .put("is_private", isPrivate)
+        if (triggerUrl != null) cmd.put("trigger_url", triggerUrl)
+        val data = dispatch(cmd)
+        val blocked = data.getJSONObject("outcome").optBoolean("blocked", false)
+        val total = data.optLong("total_blocked", 0L)
+        return blocked to total
+    }
+
     fun getShieldState(host: String? = null): ShieldState {
         val cmd = JSONObject().put("cmd", "get_shield_state")
         if (host != null) cmd.put("host", host)

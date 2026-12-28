@@ -4,13 +4,14 @@ use std::sync::OnceLock;
 use url::Url;
 
 const DEFAULT_RULES: &str = include_str!("default_rules.txt");
-const MAX_EXPORT_DOMAINS: usize = 4_500;
-const MAX_EXPORT_TP_DOMAINS: usize = 1_500;
-const MAX_EXPORT_ALLOW_DOMAINS: usize = 500;
-const MAX_EXPORT_PATTERNS: usize = 150;
-const MAX_EXPORT_HOST_PATH: usize = 300;
-const MAX_EXPORT_COSMETIC: usize = 300;
-const MAX_EXPORT_DOMAIN_COSMETIC: usize = 500;
+const MAX_EXPORT_DOMAINS: usize = 12_000;
+const MAX_EXPORT_TP_DOMAINS: usize = 4_000;
+const MAX_EXPORT_POPUP_DOMAINS: usize = 4_000;
+const MAX_EXPORT_ALLOW_DOMAINS: usize = 1_000;
+const MAX_EXPORT_PATTERNS: usize = 200;
+const MAX_EXPORT_HOST_PATH: usize = 800;
+const MAX_EXPORT_COSMETIC: usize = 600;
+const MAX_EXPORT_DOMAIN_COSMETIC: usize = 1_500;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct MatchOutcome {
@@ -23,6 +24,8 @@ pub struct ShieldExport {
     pub enabled: bool,
     pub domains: Vec<String>,
     pub third_party_domains: Vec<String>,
+    #[serde(default)]
+    pub popup_domains: Vec<String>,
     pub allow_domains: Vec<String>,
     pub url_patterns: Vec<String>,
     pub host_path_rules: Vec<String>,
@@ -33,11 +36,13 @@ pub struct ShieldExport {
     pub private_whitelist: Vec<String>,
 }
 
-/// Ultra-fast, low-RAM (< 2 MB) Adblock Plus / EasyList / EasyPrivacy / RuAdList engine.
-/// Uses O(domain-labels) HashSet suffix matching + substring token checks (< 0.01 ms/URL).
+/// Ultra-fast, low-RAM (< 4 MB) uBlock/AdGuard/EasyList/RuAdList engine.
+/// Supports domain, third-party, popup/document/all redirect blocking, host+path rules,
+/// and CSS / native `:has()` cosmetic collapsing (< 0.01 ms/URL).
 pub struct AdblockEngine {
     domains: HashSet<String>,
     third_party_domains: HashSet<String>,
+    popup_domains: HashSet<String>,
     allow_domains: HashSet<String>,
     url_patterns: Vec<String>,
     host_path_rules: Vec<(String, String, bool)>,
@@ -69,6 +74,7 @@ impl AdblockEngine {
     pub fn from_filter_lists(lists: &[&str]) -> Self {
         let mut domains = HashSet::new();
         let mut third_party_domains = HashSet::new();
+        let mut popup_domains = HashSet::new();
         let mut allow_domains = HashSet::new();
         let mut url_patterns = Vec::new();
         let mut host_path_rules: Vec<(String, String, bool)> = Vec::new();
@@ -83,14 +89,16 @@ impl AdblockEngine {
                     || line.starts_with('!')
                     || line.starts_with('[')
                     || line.contains("#@#")
-                    || line.contains("#?#")
                     || line.contains("#$#")
                     || line.contains("#%#")
                 {
                     continue;
                 }
-                // Cosmetic hiding rule: ##selector or domain1,domain2##selector
-                if let Some((host_part, sel_part)) = line.split_once("##") {
+                // Cosmetic hiding rule: `##selector`, `domain##selector`, or AdGuard `#?#`
+                // (Accept `#?#` ONLY when selector is standard native CSS like `:has(...)`,
+                // rejecting procedural non-CSS pseudo-classes via `is_safe_css_selector`.)
+                let cosmetic_split = line.split_once("##").or_else(|| line.split_once("#?#"));
+                if let Some((host_part, sel_part)) = cosmetic_split {
                     let s = sel_part.trim();
                     if !is_safe_css_selector(s) {
                         continue;
@@ -119,7 +127,8 @@ impl AdblockEngine {
                 if let Some(rest) = line.strip_prefix("@@||") {
                     let body = match rest.split_once('$') {
                         Some((b, opts)) => {
-                            if !opts.trim().is_empty() {
+                            let o = opts.trim().to_ascii_lowercase();
+                            if !o.is_empty() && o != "document" && o != "doc" && o != "important" {
                                 continue;
                             }
                             b
@@ -134,18 +143,19 @@ impl AdblockEngine {
                     }
                     continue;
                 }
-                // Blocking rule: ||domain^, ||domain^$third-party, or anchored ||host/path
+                // Blocking rule: ||domain^, ||domain^$third-party, ||domain^$popup/$document/$all, or anchored ||host/path
                 if let Some(rest) = line.strip_prefix("||") {
-                    // Strictly parse `$` options: accept ONLY none or exact `third-party` / `3p`.
-                    // Never turn `$script,domain=foo.ru`, `$popup`, `$badfilter`, etc. into global blocks!
-                    let (body, third_party) = match rest.split_once('$') {
-                        Some((b, opts)) => match parse_supported_modifier(opts) {
-                            Some(tp) => (b, tp),
+                    let (body, mods) = match rest.split_once('$') {
+                        Some((b, opts)) => match parse_rule_modifiers(opts) {
+                            Some(m) => (b, m),
                             None => continue,
                         },
-                        None => (rest, false),
+                        None => (rest, RuleMods::default()),
                     };
                     if let Some(slash_idx) = body.find('/') {
+                        if mods.popup_only {
+                            continue;
+                        }
                         let sep_idx = body.find('^').unwrap_or(body.len());
                         if slash_idx < sep_idx {
                             let host_part = body[..slash_idx]
@@ -162,16 +172,21 @@ impl AdblockEngine {
                                 && !path_part.is_empty()
                                 && !path_part.contains('*')
                             {
-                                host_path_rules.push((host_part, path_part, third_party));
+                                host_path_rules.push((host_part, path_part, mods.third_party));
                             }
                         }
                         continue;
                     }
                     if let Some(domain) = parse_abp_domain(body) {
-                        if third_party {
-                            third_party_domains.insert(domain);
-                        } else {
-                            domains.insert(domain);
+                        if mods.is_popup {
+                            popup_domains.insert(domain.clone());
+                        }
+                        if !mods.popup_only {
+                            if mods.third_party {
+                                third_party_domains.insert(domain);
+                            } else {
+                                domains.insert(domain);
+                            }
                         }
                     }
                     continue;
@@ -194,6 +209,7 @@ impl AdblockEngine {
         Self {
             domains,
             third_party_domains,
+            popup_domains,
             allow_domains,
             url_patterns,
             host_path_rules,
@@ -207,6 +223,7 @@ impl AdblockEngine {
         let domain_cosmetic_count: usize = self.domain_cosmetic.values().map(Vec::len).sum();
         self.domains.len()
             + self.third_party_domains.len()
+            + self.popup_domains.len()
             + self.url_patterns.len()
             + self.host_path_rules.len()
             + self.cosmetic_selectors.len()
@@ -329,6 +346,107 @@ impl AdblockEngine {
         }
     }
 
+    /// Checks whether a top-level navigation (redirect or popup/popunder) triggered by `trigger_url`
+    /// should be blocked. Direct user omnibox/bookmark navigation (`trigger_url == None`) is NEVER blocked.
+    pub fn check_navigation(
+        &self,
+        request_url: &str,
+        trigger_url: Option<&str>,
+        is_popup: bool,
+        whitelisted_sites: &HashSet<String>,
+    ) -> MatchOutcome {
+        let Some(trigger) = trigger_url.filter(|t| !t.trim().is_empty()) else {
+            return MatchOutcome {
+                blocked: false,
+                rule: None,
+            };
+        };
+        let Ok(req) = Url::parse(request_url) else {
+            return MatchOutcome {
+                blocked: false,
+                rule: None,
+            };
+        };
+        if !matches!(req.scheme(), "http" | "https") {
+            return MatchOutcome {
+                blocked: false,
+                rule: None,
+            };
+        }
+        let Some(req_host) = req
+            .host_str()
+            .map(|h| h.trim_end_matches('.').to_ascii_lowercase())
+        else {
+            return MatchOutcome {
+                blocked: false,
+                rule: None,
+            };
+        };
+        let trigger_host = Url::parse(trigger)
+            .ok()
+            .and_then(|u| u.host_str().map(|h| h.trim_end_matches('.').to_ascii_lowercase()));
+
+        if let Some(ref th) = trigger_host {
+            if host_in_set(th, whitelisted_sites) {
+                return MatchOutcome {
+                    blocked: false,
+                    rule: None,
+                };
+            }
+        }
+        if host_in_set(&req_host, &self.allow_domains) {
+            return MatchOutcome {
+                blocked: false,
+                rule: None,
+            };
+        }
+        let is_cross_site = match trigger_host.as_deref() {
+            Some(th) => !same_site(&req_host, th),
+            None => true,
+        };
+        if !is_cross_site && !is_popup {
+            return MatchOutcome {
+                blocked: false,
+                rule: None,
+            };
+        }
+        if let Some(matched) = find_matching_domain(&req_host, &self.popup_domains) {
+            return MatchOutcome {
+                blocked: true,
+                rule: Some(format!("||{matched}^$popup")),
+            };
+        }
+        if is_cross_site {
+            if let Some(matched) = find_matching_domain(&req_host, &self.domains) {
+                return MatchOutcome {
+                    blocked: true,
+                    rule: Some(format!("||{matched}^")),
+                };
+            }
+            if let Some(matched) = find_matching_domain(&req_host, &self.third_party_domains) {
+                return MatchOutcome {
+                    blocked: true,
+                    rule: Some(format!("||{matched}^$third-party")),
+                };
+            }
+        }
+        if is_popup && is_cross_site {
+            let lower_path = req.path().to_ascii_lowercase();
+            for pat in &self.url_patterns {
+                if lower_path.contains(pat.as_str()) {
+                    return MatchOutcome {
+                        blocked: true,
+                        rule: Some(pat.clone()),
+                    };
+                }
+            }
+        }
+        MatchOutcome {
+            blocked: false,
+            rule: None,
+        }
+    }
+
     pub fn cosmetic_css(&self) -> String {
         format_cosmetic_rules(&self.cosmetic_selectors)
     }
@@ -343,6 +461,8 @@ impl AdblockEngine {
         let mut third_party_domains: Vec<String> =
             self.third_party_domains.iter().cloned().collect();
         third_party_domains.sort();
+        let mut popup_domains: Vec<String> = self.popup_domains.iter().cloned().collect();
+        popup_domains.sort();
         let mut allow_domains: Vec<String> = self.allow_domains.iter().cloned().collect();
         allow_domains.sort();
         let mut whitelist: Vec<String> = whitelisted_sites.iter().cloned().collect();
@@ -352,6 +472,7 @@ impl AdblockEngine {
         static DEFAULT_ENGINE: OnceLock<AdblockEngine> = OnceLock::new();
         let base = if domains.len() > MAX_EXPORT_DOMAINS
             || third_party_domains.len() > MAX_EXPORT_TP_DOMAINS
+            || popup_domains.len() > MAX_EXPORT_POPUP_DOMAINS
             || allow_domains.len() > MAX_EXPORT_ALLOW_DOMAINS
             || self.url_patterns.len() > MAX_EXPORT_PATTERNS
             || self.host_path_rules.len() > MAX_EXPORT_HOST_PATH
@@ -367,6 +488,8 @@ impl AdblockEngine {
             domains = cap_preserving_base(domains, &b.domains, MAX_EXPORT_DOMAINS);
             third_party_domains =
                 cap_preserving_base(third_party_domains, &b.third_party_domains, MAX_EXPORT_TP_DOMAINS);
+            popup_domains =
+                cap_preserving_base(popup_domains, &b.popup_domains, MAX_EXPORT_POPUP_DOMAINS);
             allow_domains =
                 cap_preserving_base(allow_domains, &b.allow_domains, MAX_EXPORT_ALLOW_DOMAINS);
         }
@@ -421,6 +544,7 @@ impl AdblockEngine {
             enabled,
             domains,
             third_party_domains,
+            popup_domains,
             allow_domains,
             url_patterns,
             host_path_rules,
@@ -453,15 +577,54 @@ fn cap_preserving_base(
     out
 }
 
-fn parse_supported_modifier(opts: &str) -> Option<bool> {
+#[derive(Debug, Default, Clone, Copy)]
+struct RuleMods {
+    third_party: bool,
+    is_popup: bool,
+    popup_only: bool,
+}
+
+fn parse_rule_modifiers(opts: &str) -> Option<RuleMods> {
     let clean = opts.trim().to_ascii_lowercase();
     if clean.is_empty() {
-        return Some(false);
+        return Some(RuleMods::default());
     }
-    if clean == "third-party" || clean == "3p" {
-        return Some(true);
+    let mut mods = RuleMods::default();
+    let mut saw_all = false;
+    let mut saw_popup_or_doc = false;
+    let mut saw_other_type = false;
+
+    for raw_tok in clean.split(',') {
+        let tok = raw_tok.trim();
+        if tok.is_empty() {
+            continue;
+        }
+        match tok {
+            "third-party" | "3p" => mods.third_party = true,
+            "important" | "match-case" => {}
+            "all" => {
+                saw_all = true;
+                mods.is_popup = true;
+            }
+            "popup" | "document" | "doc" => {
+                saw_popup_or_doc = true;
+                mods.is_popup = true;
+            }
+            // Reject domain-scoped, negated, badfilter, CSP, redirect, or narrow single-type rules
+            // so we never turn narrow site-specific rules into global domain blocks.
+            _ => {
+                saw_other_type = true;
+                break;
+            }
+        }
     }
-    None
+    if saw_other_type {
+        return None;
+    }
+    if saw_popup_or_doc && !saw_all {
+        mods.popup_only = true;
+    }
+    Some(mods)
 }
 
 fn is_safe_path_token(line: &str) -> bool {
@@ -941,5 +1104,58 @@ mod tests {
         assert!(!css.contains("color:red"));
         assert!(!css.contains("/*"));
         assert!(!css.contains('\\'));
+    }
+
+    #[test]
+    fn blocks_popup_and_cross_site_casino_redirects_without_blocking_omnibox() {
+        let engine = AdblockEngine::new_default();
+        let empty = HashSet::new();
+        // Casino / ExoClick / JuicyAds popunder redirect from nhentai must be blocked
+        assert!(engine
+            .check_navigation(
+                "https://syndication.realsrv.com/splash.php?idzone=123",
+                Some("https://nhentai.net/g/12345/"),
+                true,
+                &empty
+            )
+            .blocked);
+        assert!(engine
+            .check_navigation(
+                "https://1xbet.com/promo",
+                Some("https://nhentai.net/g/12345/"),
+                true,
+                &empty
+            )
+            .blocked);
+        // Main-frame click-hijack redirect to ad network must be blocked
+        assert!(engine
+            .check_navigation(
+                "https://a.magsrv.com/ad-provider.js",
+                Some("https://nhentai.net/"),
+                false,
+                &empty
+            )
+            .blocked);
+        // Direct user navigation from address bar (trigger_url = None) is NEVER blocked
+        assert!(!engine
+            .check_navigation("https://1xbet.com/", None, false, &empty)
+            .blocked);
+        // Same-site navigation on nhentai is NEVER blocked
+        assert!(!engine
+            .check_navigation(
+                "https://nhentai.net/g/12345/2/",
+                Some("https://nhentai.net/g/12345/1/"),
+                false,
+                &empty
+            )
+            .blocked);
+        // Native CSS `:has()` in AdGuard `#?#` rules is accepted cleanly
+        let e2 = AdblockEngine::from_filter_lists(&[
+            "site.test#?#.box:has(> iframe[src*=\"magsrv.com\"])\n\
+             site.test#?#.box:has-text(Ad)\n",
+        ]);
+        let css = e2.export_for_extension(true, &empty).domain_cosmetic["site.test"].clone();
+        assert!(css.contains(":has("));
+        assert!(!css.contains("has-text"));
     }
 }

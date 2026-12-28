@@ -3,6 +3,7 @@
 let enabled = true;
 let domains = new Set();
 let thirdPartyDomains = new Set();
+let popupDomains = new Set();
 let allowDomains = new Set();
 let whitelist = new Set();
 let privateWhitelist = new Set();
@@ -10,6 +11,9 @@ let urlPatterns = [];
 let urlPatternsRegex = null;
 let hostPathIndex = new Map();
 let regDomainCache = new Map();
+let lastPageUrl = "";
+let lastPageHost = "";
+let lastNormPageHost = "";
 let cosmeticCss = "";
 let domainCosmetic = new Map();
 let configLoaded = false;
@@ -195,12 +199,105 @@ function escapeRegExpLiteral(str) {
   return str.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
-function extractHost(urlStr) {
-  try {
-    return new URL(urlStr).hostname.toLowerCase();
-  } catch (_) {
-    return "";
+// Zero-allocation ASCII HTTP(S) host/path parser for the webRequest hot path.
+// Falls back to `new URL()` only for credentials (`@`), non-ASCII/punycode, or unusual schemes.
+function fastParseHttpUrl(urlStr) {
+  if (!urlStr || typeof urlStr !== "string") return null;
+  let schemeEnd = -1;
+  if (urlStr.startsWith("https://")) schemeEnd = 8;
+  else if (urlStr.startsWith("http://")) schemeEnd = 7;
+  else {
+    try {
+      const u = new URL(urlStr);
+      return {
+        host: u.hostname.toLowerCase().replace(/\.+$/, ""),
+        pathname: u.pathname,
+        pathAndQuery: u.pathname + u.search
+      };
+    } catch (_) {
+      return null;
+    }
   }
+  const len = urlStr.length;
+  let slash = urlStr.indexOf("/", schemeEnd);
+  let q = urlStr.indexOf("?", schemeEnd);
+  let hash = urlStr.indexOf("#", schemeEnd);
+  let authEnd = len;
+  if (slash !== -1 && slash < authEnd) authEnd = slash;
+  if (q !== -1 && q < authEnd) authEnd = q;
+  if (hash !== -1 && hash < authEnd) authEnd = hash;
+  const authority = urlStr.slice(schemeEnd, authEnd);
+  if (!authority) return null;
+  // Fall back to standard URL parser for userinfo (`@`) or non-ASCII hostnames
+  if (authority.indexOf("@") !== -1) {
+    try {
+      const u = new URL(urlStr);
+      return {
+        host: u.hostname.toLowerCase().replace(/\.+$/, ""),
+        pathname: u.pathname,
+        pathAndQuery: u.pathname + u.search
+      };
+    } catch (_) {
+      return null;
+    }
+  }
+  for (let i = 0; i < authority.length; i++) {
+    if (authority.charCodeAt(i) > 127) {
+      try {
+        const u = new URL(urlStr);
+        return {
+          host: u.hostname.toLowerCase().replace(/\.+$/, ""),
+          pathname: u.pathname,
+          pathAndQuery: u.pathname + u.search
+        };
+      } catch (_) {
+        return null;
+      }
+    }
+  }
+  let host = authority;
+  if (host.charCodeAt(0) === 91) { // '[' IPv6 literal
+    const closeBracket = host.indexOf("]");
+    if (closeBracket === -1) return null;
+    host = host.slice(0, closeBracket + 1);
+  } else {
+    const colon = host.indexOf(":");
+    if (colon !== -1) host = host.slice(0, colon);
+  }
+  host = host.toLowerCase();
+  while (host.endsWith(".")) host = host.slice(0, -1);
+  if (!host) return null;
+
+  let pathEnd = len;
+  if (hash !== -1 && hash < pathEnd) pathEnd = hash;
+  const pathStart = slash !== -1 && slash < pathEnd ? slash : -1;
+  const queryStart = q !== -1 && q < pathEnd ? q : -1;
+  const pathname = pathStart !== -1
+    ? urlStr.slice(pathStart, queryStart !== -1 ? queryStart : pathEnd)
+    : "/";
+  const pathAndQuery = pathStart !== -1
+    ? urlStr.slice(pathStart, pathEnd)
+    : (queryStart !== -1 ? "/" + urlStr.slice(queryStart, pathEnd) : "/");
+  return { host, pathname, pathAndQuery };
+}
+
+function extractHost(urlStr) {
+  if (!urlStr) return "";
+  const parsed = fastParseHttpUrl(urlStr);
+  return parsed ? parsed.host : "";
+}
+
+function hostHasPathBucket(host) {
+  if (hostPathIndex.size === 0) return null;
+  let cur = host;
+  while (cur) {
+    const rules = hostPathIndex.get(cur);
+    if (rules) return rules;
+    const dot = cur.indexOf(".");
+    if (dot === -1) break;
+    cur = cur.slice(dot + 1);
+  }
+  return null;
 }
 
 function applyConfig(cfg) {
@@ -209,6 +306,7 @@ function applyConfig(cfg) {
     enabled = Boolean(cfg.enabled);
     domains = new Set(Array.isArray(cfg.domains) ? cfg.domains : []);
     thirdPartyDomains = new Set(Array.isArray(cfg.third_party_domains) ? cfg.third_party_domains : []);
+    popupDomains = new Set(Array.isArray(cfg.popup_domains) ? cfg.popup_domains : []);
     allowDomains = new Set(Array.isArray(cfg.allow_domains) ? cfg.allow_domains : []);
     whitelist = new Set(Array.isArray(cfg.whitelist) ? cfg.whitelist.map(normalizeHost) : []);
     privateWhitelist = new Set(Array.isArray(cfg.private_whitelist) ? cfg.private_whitelist.map(normalizeHost) : []);
@@ -238,6 +336,9 @@ function applyConfig(cfg) {
       }
     }
     regDomainCache.clear();
+    lastPageUrl = "";
+    lastPageHost = "";
+    lastNormPageHost = "";
     cosmeticCss = typeof cfg.cosmetic_css === "string" ? cfg.cosmetic_css : "";
     domainCosmetic = new Map();
     if (cfg.domain_cosmetic && typeof cfg.domain_cosmetic === "object" && !Array.isArray(cfg.domain_cosmetic)) {
@@ -254,7 +355,7 @@ function applyConfig(cfg) {
       for (const resolve of pending) resolve();
     }
     sendDebug(
-      `cfg ok en=${enabled} dom=${domains.size} tp=${thirdPartyDomains.size} pat=${urlPatterns.length} dcos=${domainCosmetic.size}`
+      `cfg ok en=${enabled} dom=${domains.size} tp=${thirdPartyDomains.size} pop=${popupDomains.size} pat=${urlPatterns.length} dcos=${domainCosmetic.size}`
     );
   } catch (e) {
     sendDebug(`cfg err: ${e && e.message ? e.message : e}`);
@@ -283,66 +384,111 @@ function reportBlocked() {
 function shouldBlockRequest(details) {
   if (!enabled) return false;
   if (details.type === "main_frame") return false;
-  let parsedUrl = null;
-  try {
-    parsedUrl = new URL(details.url);
-  } catch (_) {
+  const parsedUrl = fastParseHttpUrl(details.url);
+  if (!parsedUrl) return false;
+  const reqHost = parsedUrl.host;
+
+  // Candidate-first fast exit: ~95% of clean subresources match ZERO block rules
+  // and return immediately without parsing pageUrl, frameAncestors, or whitelists.
+  const hitDomain = domains.size > 0 && hostMatchesSet(reqHost, domains);
+  const hitThirdParty = !hitDomain && thirdPartyDomains.size > 0 && hostMatchesSet(reqHost, thirdPartyDomains);
+  const pathBucket = (!hitDomain && !hitThirdParty) ? hostHasPathBucket(reqHost) : null;
+  let hitPattern = false;
+  if (!hitDomain && !hitThirdParty && !pathBucket) {
+    if (!urlPatternsRegex) return false;
+    hitPattern = urlPatternsRegex.test(parsedUrl.pathname.toLowerCase());
+    if (!hitPattern) return false;
+  }
+
+  // Only candidate matches pay for page/frame/whitelist/allowlist resolution
+  if (allowDomains.size > 0 && hostMatchesSet(reqHost, allowDomains)) {
     return false;
   }
-  const reqHost = parsedUrl.hostname.toLowerCase().replace(/\.+$/, "");
-  if (!reqHost) return false;
 
   const pageUrl = details.documentUrl || details.originUrl || details.initiator || "";
-  const pageHost = extractHost(pageUrl).replace(/\.+$/, "");
-  const normPageHost = normalizeHost(pageHost);
+  let pageHost = "";
+  let normPageHost = "";
+  if (pageUrl) {
+    if (pageUrl === lastPageUrl) {
+      pageHost = lastPageHost;
+      normPageHost = lastNormPageHost;
+    } else {
+      pageHost = extractHost(pageUrl);
+      normPageHost = normalizeHost(pageHost);
+      lastPageUrl = pageUrl;
+      lastPageHost = pageHost;
+      lastNormPageHost = normPageHost;
+    }
+  }
   let topFrameHost = "";
+  let normTopHost = "";
   if (Array.isArray(details.frameAncestors) && details.frameAncestors.length > 0) {
     const topFrame = details.frameAncestors[details.frameAncestors.length - 1];
-    topFrameHost = extractHost(topFrame && topFrame.url ? topFrame.url : "").replace(/\.+$/, "");
+    topFrameHost = extractHost(topFrame && topFrame.url ? topFrame.url : "");
+    normTopHost = normalizeHost(topFrameHost);
   }
-  const normTopHost = normalizeHost(topFrameHost);
   if (normPageHost === "accounts.firefox.com" || normPageHost === "oauth.accounts.firefox.com" ||
       normPageHost === "accounts.google.com" || normTopHost === "accounts.google.com") {
     return false;
   }
   const isIncognito = details.incognito === true;
   const activeWl = isIncognito ? privateWhitelist : whitelist;
-  if (normPageHost && hostMatchesSet(normPageHost, activeWl)) {
-    return false;
+  if (activeWl.size > 0) {
+    if (normPageHost && hostMatchesSet(normPageHost, activeWl)) return false;
+    if (normTopHost && hostMatchesSet(normTopHost, activeWl)) return false;
   }
-  if (normTopHost && hostMatchesSet(normTopHost, activeWl)) {
-    return false;
-  }
-  if (hostMatchesSet(reqHost, allowDomains)) {
-    return false;
-  }
-  if (hostMatchesSet(reqHost, domains)) {
-    return true;
-  }
+
+  if (hitDomain) return true;
+
   const partyHost = topFrameHost || pageHost;
   const isThirdParty = Boolean(partyHost && registrableDomain(reqHost) !== registrableDomain(partyHost));
-  if (isThirdParty && hostMatchesSet(reqHost, thirdPartyDomains)) {
-    return true;
-  }
-  const pathAndQuery = (parsedUrl.pathname + parsedUrl.search).toLowerCase();
-  let curHost = reqHost;
-  while (curHost) {
-    const rules = hostPathIndex.get(curHost);
-    if (rules) {
-      for (let i = 0; i < rules.length; i++) {
-        const rule = rules[i];
-        if (rule.tpOnly && !isThirdParty) continue;
-        if (pathAndQuery.startsWith(rule.path)) return true;
+  if (hitThirdParty) return isThirdParty;
+
+  if (pathBucket) {
+    const pathAndQuery = parsedUrl.pathAndQuery.toLowerCase();
+    let curHost = reqHost;
+    while (curHost) {
+      const rules = hostPathIndex.get(curHost);
+      if (rules) {
+        for (let i = 0; i < rules.length; i++) {
+          const rule = rules[i];
+          if (rule.tpOnly && !isThirdParty) continue;
+          if (pathAndQuery.startsWith(rule.path)) return true;
+        }
       }
+      const dot = curHost.indexOf(".");
+      if (dot === -1) break;
+      curHost = curHost.slice(dot + 1);
     }
-    const dot = curHost.indexOf(".");
-    if (dot === -1) break;
-    curHost = curHost.slice(dot + 1);
   }
-  if (urlPatternsRegex && urlPatternsRegex.test(parsedUrl.pathname.toLowerCase())) {
+  if (hitPattern || (urlPatternsRegex && urlPatternsRegex.test(parsedUrl.pathname.toLowerCase()))) {
     return true;
   }
   return false;
+}
+
+const pendingCollapseByTab = new Map();
+
+function queueElementCollapse(tabId, url, resType) {
+  if (!Number.isInteger(tabId) || tabId < 0 || !url) return;
+  if (resType !== "sub_frame" && resType !== "image" && resType !== "imageset" && resType !== "object") return;
+  let entry = pendingCollapseByTab.get(tabId);
+  if (!entry) {
+    entry = { urls: new Set(), timer: null };
+    pendingCollapseByTab.set(tabId, entry);
+  }
+  if (entry.urls.size < 40) entry.urls.add(url);
+  if (!entry.timer) {
+    entry.timer = setTimeout(() => {
+      pendingCollapseByTab.delete(tabId);
+      if (browser.tabs && browser.tabs.sendMessage) {
+        browser.tabs.sendMessage(tabId, {
+          type: "collapse_elements",
+          urls: Array.from(entry.urls)
+        }).catch(() => {});
+      }
+    }, 45);
+  }
 }
 
 browser.webRequest.onBeforeRequest.addListener(
@@ -353,6 +499,7 @@ browser.webRequest.onBeforeRequest.addListener(
         if (details.incognito === false) {
           reportBlocked();
         }
+        queueElementCollapse(details.tabId, details.url, details.type);
         return { cancel: true };
       }
     } catch (e) {
@@ -364,10 +511,38 @@ browser.webRequest.onBeforeRequest.addListener(
   },
   {
     urls: ["http://*/*", "https://*/*"],
-    types: ["script", "stylesheet", "xmlhttprequest", "image", "imageset", "sub_frame", "beacon", "ping", "object", "media", "websocket", "csp_report", "font", "other"]
+    types: ["script", "stylesheet", "xmlhttprequest", "image", "imageset", "sub_frame", "beacon", "ping", "object", "media", "websocket", "csp_report", "other"]
   },
   ["blocking"]
 );
+
+// Strip HTTP Refresh header redirects targeting blocked ad/popup domains
+if (browser.webRequest && browser.webRequest.onHeadersReceived) {
+  browser.webRequest.onHeadersReceived.addListener(
+    (details) => {
+      if (!enabled || !Array.isArray(details.responseHeaders)) return {};
+      let modified = false;
+      const out = [];
+      for (const h of details.responseHeaders) {
+        if (h && typeof h.name === "string" && h.name.toLowerCase() === "refresh" && typeof h.value === "string") {
+          const m = /url\s*=\s*['"]?([^'";\s]+)/i.exec(h.value);
+          if (m && m[1]) {
+            const parsed = fastParseHttpUrl(m[1]);
+            if (parsed && (hostMatchesSet(parsed.host, popupDomains) || hostMatchesSet(parsed.host, domains))) {
+              modified = true;
+              if (details.incognito === false) reportBlocked();
+              continue;
+            }
+          }
+        }
+        out.push(h);
+      }
+      return modified ? { responseHeaders: out } : {};
+    },
+    { urls: ["http://*/*", "https://*/*"], types: ["main_frame", "sub_frame"] },
+    ["blocking", "responseHeaders"]
+  );
+}
 
 function waitForConfig() {
   if (configLoaded) return Promise.resolve();
@@ -393,7 +568,7 @@ function waitForConfig() {
 function buildCosmeticResponse(rawHost, isIncognito) {
   const host = normalizeHost(rawHost || "");
   if (!enabled || (host && hostMatchesSet(host, isIncognito ? privateWhitelist : whitelist))) {
-    return { css: "" };
+    return { css: "", active: false, popupHosts: [] };
   }
   let css = cosmeticCss;
   let cur = host;
@@ -404,7 +579,11 @@ function buildCosmeticResponse(rawHost, isIncognito) {
     if (dot === -1) break;
     cur = cur.slice(dot + 1);
   }
-  return { css };
+  return {
+    css,
+    active: true,
+    popupHosts: Array.from(popupDomains)
+  };
 }
 
 let pendingTranslateReqs = new Map();
