@@ -1,0 +1,64 @@
+name: Build Custom Debloated GeckoView (arm64-v8a)
+
+on:
+  workflow_dispatch:
+    inputs:
+      firefox_version:
+        description: "Official Firefox release version on archive.mozilla.org (e.g. 140.0, 141.0)"
+        required: true
+        default: "140.0"
+      strip_omni:
+        description: "Strip devtools, remote/marionette, ML/translations, and unused locales from omni.ja"
+        required: true
+        type: boolean
+        default: true
+
+jobs:
+  build-geckoview-arm64:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+
+    steps:
+      - name: Reclaim runner disk space (~35 GB freed for Gecko objdir)
+        run: |
+          df -h
+          sudo rm -rf /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/lib/android /usr/local/share/boost /usr/local/.ghcup || true
+          sudo docker system prune -af || true
+          df -h
+
+      - name: Checkout Quell Browser
+        uses: actions/checkout@v4
+
+      - name: Install base system build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential curl git xz-utils zip unzip python3 python3-pip python3-venv \
+            openjdk-17-jdk-headless pkg-config m4 ncurses-dev
+
+      - name: Cache Mozilla ~/.mozbuild toolchain
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.mozbuild
+            ~/.cargo/registry
+          key: mozbuild-geckoview-arm64-${{ inputs.firefox_version }}
+          restore-keys: |
+            mozbuild-geckoview-arm64-
+
+      - name: Build custom GeckoView Lite (arm64-v8a) AAR
+        env:
+          FIREFOX_VERSION: ${{ inputs.firefox_version }}
+          STRIP_OMNI: ${{ inputs.strip_omni && '1' || '0' }}
+        run: |
+          chmod +x geckoview-custom/build-local.sh
+          ./geckoview-custom/build-local.sh
+
+      - name: Upload custom GeckoView AAR artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: geckoview-quell-arm64-v8a-${{ inputs.firefox_version }}
+          path: |
+            out-geckoview/geckoview-quell-arm64-v8a-${{ inputs.firefox_version }}.aar
+            out-geckoview/SHA256SUMS.txt
+          retention-days: 30

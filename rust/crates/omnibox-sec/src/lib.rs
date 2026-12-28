@@ -112,15 +112,23 @@ pub fn strip_tracking_params(raw_url: &str) -> String {
     if parsed.query().is_none() {
         return parsed.into();
     }
+    let mut stripped_any = false;
     let kept: Vec<(String, String)> = parsed
         .query_pairs()
         .filter(|(k, _)| {
             let lk = k.to_ascii_lowercase();
-            !TRACKING_PARAMS.contains(&lk.as_str())
+            let is_tracker = TRACKING_PARAMS.contains(&lk.as_str());
+            if is_tracker {
+                stripped_any = true;
+            }
+            !is_tracker
         })
         .map(|(k, v)| (k.into_owned(), v.into_owned()))
         .collect();
 
+    if !stripped_any {
+        return raw_url.to_string();
+    }
     if kept.is_empty() {
         parsed.set_query(None);
     } else {
@@ -151,7 +159,9 @@ pub fn is_site_page(raw: &str) -> bool {
         ("duckduckgo.com" | "html.duckduckgo.com", "" | "/html" | "/lite")
         | ("qwant.com", "")
         | ("bing.com" | "search.brave.com" | "ecosia.org" | "kagi.com" | "mojeek.com", "/search") => has_query("q"),
-        ("yandex.ru" | "yandex.com" | "ya.ru", "/search") => has_query("text"),
+        ("yandex.ru" | "yandex.com" | "ya.ru", "/search" | "/search/touch" | "/search/pad") => {
+            has_query("text")
+        }
         ("startpage.com", "/sp/search" | "/do/search" | "/search") => true,
         _ => false,
     };
@@ -185,8 +195,9 @@ pub fn resolve_input(raw: &str, search_template: Option<&str>) -> ResolvedNaviga
         }
     }
 
-    // Domain-like or local IP/localhost input without scheme (no whitespace, no userinfo '@')
-    if !input.chars().any(char::is_whitespace) && !input.contains('@') && looks_like_host(input) {
+    // Domain-like or local IP/localhost input without scheme (no whitespace, no userinfo '@' in authority)
+    let authority = input.split(['/', '?', '#', '\\']).next().unwrap_or(input);
+    if !input.chars().any(char::is_whitespace) && !authority.contains('@') && looks_like_host(input) {
         let default_scheme = if is_local_host(input) { "http" } else { "https" };
         let candidate = format!("{default_scheme}://{input}");
         if let Ok(parsed) = Url::parse(&candidate) {
@@ -248,7 +259,8 @@ fn is_local_host(input: &str) -> bool {
 }
 
 fn looks_like_host(input: &str) -> bool {
-    if input.contains('@') {
+    let authority = input.split(['/', '?', '#', '\\']).next().unwrap_or(input);
+    if authority.contains('@') {
         return false;
     }
     let host_only = extract_host_only(input).trim_end_matches('.');
@@ -326,6 +338,16 @@ mod tests {
             "https://example.org/item?id=42&utm_source=tg&fbclid=abc&page=2&yclid=999",
         );
         assert_eq!(cleaned, "https://example.org/item?id=42&page=2");
+        // Clean URLs without trackers must stay byte-for-byte untouched (preserves signed queries)
+        let untouched = "https://example.org/doc?flag&q=hello%20world&sig=abc";
+        assert_eq!(strip_tracking_params(untouched), untouched);
+        assert_eq!(
+            resolve_input("youtube.com/@channel", None),
+            ResolvedNavigation::OpenUrl {
+                url: "https://youtube.com/@channel".to_string()
+            }
+        );
+        assert!(!is_site_page("https://yandex.ru/search/touch/?text=rust"));
     }
 
     #[test]

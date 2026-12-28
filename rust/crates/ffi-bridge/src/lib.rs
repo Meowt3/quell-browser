@@ -639,7 +639,7 @@ impl QuellCore {
                     Vec::new()
                 };
                 self.active_tab_id = Some(tab.id);
-                let tab_count = self.all_tabs(true)?.len();
+                let tab_count = self.tab_count()?;
                 Ok(ResponseData::TabChanged {
                     active_tab: Some(tab),
                     tab_count,
@@ -681,7 +681,7 @@ impl QuellCore {
                 if tab.is_some() {
                     self.active_tab_id = Some(tab_id);
                 }
-                let tab_count = self.all_tabs(true)?.len();
+                let tab_count = self.tab_count()?;
                 Ok(ResponseData::TabChanged {
                     active_tab: tab,
                     tab_count,
@@ -692,6 +692,7 @@ impl QuellCore {
                 let was_active = self.active_tab_id == Some(tab_id);
                 self.live_tabs.remove(&tab_id);
                 self.tab_flags.remove(&tab_id);
+                self.last_recorded_url.remove(&tab_id);
                 let mut effects = vec![EngineEffect::EvictAndClose { tab_id }];
                 let next_active = if tab_id < 0 {
                     self.private_tabs.remove(&tab_id);
@@ -711,8 +712,9 @@ impl QuellCore {
                         self.current_active_tab()?
                     }
                 } else {
-                    if let Some(existing) = self.storage.get_tab(tab_id)? {
+                    if let Some(mut existing) = self.storage.get_tab(tab_id)? {
                         if existing.url.as_deref().is_some_and(omnibox_sec::is_site_page) {
+                            existing.session_state = None;
                             self.closed_tabs.insert(0, existing);
                             self.closed_tabs.truncate(15);
                         }
@@ -737,7 +739,7 @@ impl QuellCore {
                         }
                     }
                 }
-                let tab_count = self.all_tabs(true)?.len();
+                let tab_count = self.tab_count()?;
                 Ok(ResponseData::TabChanged {
                     active_tab: next_active,
                     tab_count,
@@ -958,6 +960,7 @@ impl QuellCore {
             }
             Command::ClearHistory => {
                 self.storage.clear_history()?;
+                self.last_recorded_url.clear();
                 Ok(ResponseData::Ok)
             }
             Command::GetPreferences => Ok(ResponseData::Preferences {
@@ -973,6 +976,7 @@ impl QuellCore {
                 })
             }
             Command::PauseHistory { paused } => {
+                self.last_recorded_url.clear();
                 self.update_preferences(|prefs| prefs.pause_history = paused)
             }
             Command::PinExtension { ext_id, pinned } => {
@@ -1001,6 +1005,7 @@ impl QuellCore {
                 for id in ids {
                     self.live_tabs.remove(&id);
                     self.tab_flags.remove(&id);
+                    self.last_recorded_url.remove(&id);
                     self.private_tabs.remove(&id);
                     effects.push(EngineEffect::EvictAndClose { tab_id: id });
                 }
@@ -1013,7 +1018,7 @@ impl QuellCore {
                     });
                     self.live_tabs.insert(next_active.id);
                 }
-                let tab_count = self.all_tabs(true)?.len();
+                let tab_count = self.tab_count()?;
                 Ok(ResponseData::TabChanged {
                     active_tab: Some(next_active),
                     tab_count,
@@ -1029,7 +1034,7 @@ impl QuellCore {
                     Some(idx) => self.closed_tabs.remove(idx),
                     None => return Ok(ResponseData::TabChanged {
                         active_tab: None,
-                        tab_count: self.all_tabs(true)?.len(),
+                        tab_count: self.tab_count()?,
                         effects: Vec::new(),
                     }),
                 };
@@ -1049,7 +1054,7 @@ impl QuellCore {
                 let effects = plan_tab_switch(&metas, prev, full_tab.id, self.preset);
                 self.apply_effects(&effects);
                 self.active_tab_id = Some(full_tab.id);
-                let tab_count = self.all_tabs(true)?.len();
+                let tab_count = self.tab_count()?;
                 Ok(ResponseData::TabChanged {
                     active_tab: Some(full_tab),
                     tab_count,
@@ -1315,8 +1320,22 @@ impl QuellCore {
         }
     }
 
+    fn tab_count(&self) -> Result<usize> {
+        Ok(self.storage.count_tabs(false)? + self.private_tabs.len())
+    }
+
     fn runtime_metas(&self) -> Result<Vec<TabRuntimeMeta>> {
-        let tabs = self.all_tabs(true)?;
+        let mut tabs = self.storage.list_tabs_meta(false)?;
+        tabs.extend(self.private_tabs.values().map(|t| TabRecord {
+            id: t.id,
+            url: None,
+            title: String::new(),
+            is_private: true,
+            is_active: t.is_active,
+            session_state: None,
+            scroll_y: t.scroll_y,
+            last_active_ms: t.last_active_ms,
+        }));
         Ok(tabs
             .into_iter()
             .map(|t| {
@@ -1380,16 +1399,19 @@ pub struct CoreHandle(Mutex<QuellCore>);
 /// `quell_core_close`.
 #[no_mangle]
 pub unsafe extern "C" fn quell_core_open(db_path: *const c_char) -> *mut CoreHandle {
-    if db_path.is_null() {
-        return std::ptr::null_mut();
-    }
-    let Ok(path) = CStr::from_ptr(db_path).to_str() else {
-        return std::ptr::null_mut();
-    };
-    match QuellCore::open(path) {
-        Ok(core) => Box::into_raw(Box::new(CoreHandle(Mutex::new(core)))),
-        Err(_) => std::ptr::null_mut(),
-    }
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if db_path.is_null() {
+            return std::ptr::null_mut();
+        }
+        let Ok(path) = CStr::from_ptr(db_path).to_str() else {
+            return std::ptr::null_mut();
+        };
+        match QuellCore::open(path) {
+            Ok(core) => Box::into_raw(Box::new(CoreHandle(Mutex::new(core)))),
+            Err(_) => std::ptr::null_mut(),
+        }
+    }))
+    .unwrap_or(std::ptr::null_mut())
 }
 
 /// Dispatches a JSON command against an open `CoreHandle` and returns a newly allocated JSON C string.
@@ -1403,24 +1425,31 @@ pub unsafe extern "C" fn quell_core_dispatch(
     handle: *mut CoreHandle,
     cmd_json: *const c_char,
 ) -> *mut c_char {
-    if handle.is_null() || cmd_json.is_null() {
-        return CString::new(r#"{"ok":false,"error":"null_arg"}"#)
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if handle.is_null() || cmd_json.is_null() {
+            return CString::new(r#"{"ok":false,"error":"null_arg"}"#)
+                .map(CString::into_raw)
+                .unwrap_or(std::ptr::null_mut());
+        }
+        let handle_ref = &*handle;
+        let Ok(input) = CStr::from_ptr(cmd_json).to_str() else {
+            return CString::new(r#"{"ok":false,"error":"invalid_utf8"}"#)
+                .map(CString::into_raw)
+                .unwrap_or(std::ptr::null_mut());
+        };
+        let reply = match handle_ref.0.lock() {
+            Ok(mut core) => core.dispatch_json(input),
+            Err(_) => r#"{"ok":false,"error":"lock_poisoned"}"#.to_string(),
+        };
+        CString::new(reply)
             .map(CString::into_raw)
-            .unwrap_or(std::ptr::null_mut());
-    }
-    let handle_ref = &*handle;
-    let Ok(input) = CStr::from_ptr(cmd_json).to_str() else {
-        return CString::new(r#"{"ok":false,"error":"invalid_utf8"}"#)
+            .unwrap_or(std::ptr::null_mut())
+    }))
+    .unwrap_or_else(|_| {
+        CString::new(r#"{"ok":false,"error":"panic"}"#)
             .map(CString::into_raw)
-            .unwrap_or(std::ptr::null_mut());
-    };
-    let reply = match handle_ref.0.lock() {
-        Ok(mut core) => core.dispatch_json(input),
-        Err(_) => r#"{"ok":false,"error":"lock_poisoned"}"#.to_string(),
-    };
-    CString::new(reply)
-        .map(CString::into_raw)
-        .unwrap_or(std::ptr::null_mut())
+            .unwrap_or(std::ptr::null_mut())
+    })
 }
 
 /// Frees a C string previously returned by `quell_core_dispatch`.
@@ -1429,9 +1458,11 @@ pub unsafe extern "C" fn quell_core_dispatch(
 /// `ptr` must be null or a pointer returned by `quell_core_dispatch` that has not yet been freed.
 #[no_mangle]
 pub unsafe extern "C" fn quell_string_free(ptr: *mut c_char) {
-    if !ptr.is_null() {
-        let _ = CString::from_raw(ptr);
-    }
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if !ptr.is_null() {
+            let _ = CString::from_raw(ptr);
+        }
+    }));
 }
 
 /// Closes and frees a `CoreHandle` previously returned by `quell_core_open`.
@@ -1441,9 +1472,11 @@ pub unsafe extern "C" fn quell_string_free(ptr: *mut c_char) {
 /// concurrently or after this call completes.
 #[no_mangle]
 pub unsafe extern "C" fn quell_core_close(handle: *mut CoreHandle) {
-    if !handle.is_null() {
-        let _ = Box::from_raw(handle);
-    }
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if !handle.is_null() {
+            let _ = Box::from_raw(handle);
+        }
+    }));
 }
 
 #[cfg(test)]

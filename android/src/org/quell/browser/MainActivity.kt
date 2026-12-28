@@ -599,6 +599,7 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
     }
 
     private fun performClearAllData() {
+        tabThumbnails.evictAll()
         core.clearAllBrowserData()
         val clearedShield = core.getShieldState(currentWebUrl()?.let { extractCleanHost(it) })
         shieldWhitelist = parseWhitelist(clearedShield.exportJson)
@@ -784,6 +785,7 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
                 ::wallpaperImage.isInitialized && wallpaperImage.visibility != View.VISIBLE
             ) {
                 wallpaperImage.setImageDrawable(null)
+                wallpaperImage.tag = null
                 cachedWallpaperBitmap = null
             }
             val effects = core.onTrimMemory()
@@ -812,7 +814,7 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
             val uri = data?.data ?: return
             importUserScript {
                 require(uri.scheme == "content") { "Выберите файл через системный диалог" }
-                val auth = uri.authority.orEmpty()
+                val auth = uri.authority.orEmpty().substringAfterLast('@')
                 require(auth != packageName && !auth.startsWith("$packageName.")) {
                     "Внутренние файлы приложения недоступны"
                 }
@@ -2774,6 +2776,7 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
             7 -> { closeFindBar(); overlays.openShieldSheet() }
             2 -> { tab?.let { reloadOrRestoreTab(it) } }
             3 -> {
+                tabThumbnails.evictAll()
                 val effects = core.onTrimMemory()
                 geckoHost.applyEffects(effects) { id -> findTabById(id) }
                 Toast.makeText(
@@ -3354,7 +3357,7 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
                 }
                 if (thumb != null) {
                     runOnUiThread {
-                        if (isDestroyedFlag) {
+                        if (isDestroyedFlag || !core.isOpen() || tabUrls[tabId] == null) {
                             try { thumb.recycle() } catch (_: Exception) {}
                             return@runOnUiThread
                         }

@@ -212,9 +212,11 @@ function applyConfig(cfg) {
     allowDomains = new Set(Array.isArray(cfg.allow_domains) ? cfg.allow_domains : []);
     whitelist = new Set(Array.isArray(cfg.whitelist) ? cfg.whitelist.map(normalizeHost) : []);
     privateWhitelist = new Set(Array.isArray(cfg.private_whitelist) ? cfg.private_whitelist.map(normalizeHost) : []);
-    urlPatterns = Array.isArray(cfg.url_patterns) ? cfg.url_patterns : [];
+    urlPatterns = Array.isArray(cfg.url_patterns)
+      ? cfg.url_patterns.filter(p => typeof p === "string" && p.length > 0)
+      : [];
     urlPatternsRegex = urlPatterns.length > 0
-      ? new RegExp(urlPatterns.map(escapeRegExpLiteral).join("|"))
+      ? new RegExp(urlPatterns.map(escapeRegExpLiteral).join("|"), "i")
       : null;
     hostPathIndex = new Map();
     if (Array.isArray(cfg.host_path_rules)) {
@@ -362,7 +364,7 @@ browser.webRequest.onBeforeRequest.addListener(
   },
   {
     urls: ["http://*/*", "https://*/*"],
-    types: ["script", "stylesheet", "xmlhttprequest", "image", "sub_frame", "beacon", "ping", "object", "media", "other"]
+    types: ["script", "stylesheet", "xmlhttprequest", "image", "imageset", "sub_frame", "beacon", "ping", "object", "media", "websocket", "csp_report", "font", "other"]
   },
   ["blocking"]
 );
@@ -371,13 +373,20 @@ function waitForConfig() {
   if (configLoaded) return Promise.resolve();
   return new Promise((resolve) => {
     let done = false;
+    let timer = null;
     const finish = () => {
       if (done) return;
       done = true;
+      if (timer !== null) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      const idx = configWaiters.indexOf(finish);
+      if (idx !== -1) configWaiters.splice(idx, 1);
       resolve();
     };
     configWaiters.push(finish);
-    setTimeout(finish, 1500);
+    timer = setTimeout(finish, 1500);
   });
 }
 

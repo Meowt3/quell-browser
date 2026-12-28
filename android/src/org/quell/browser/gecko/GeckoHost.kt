@@ -457,7 +457,11 @@ class GeckoHost(
 
     private fun markActiveExtensionSession(session: GeckoSession?) {
         val rt = sharedRuntime ?: return
-        if (activeExtSession === session) return
+        if (activeExtSession === session && (session == null || !session.isOpen)) return
+        if (activeExtSession === session) {
+            // Re-affirm only if previously skipped while unopened
+            return
+        }
         activeExtSession?.let { prev ->
             if (prev.isOpen) {
                 try {
@@ -465,8 +469,12 @@ class GeckoHost(
                 } catch (_: Exception) {}
             }
         }
+        if (session != null && !session.isOpen) {
+            activeExtSession = null
+            return
+        }
         activeExtSession = session
-        if (session != null && session.isOpen) {
+        if (session != null) {
             try {
                 rt.webExtensionController.setTabActive(session, true)
             } catch (_: Exception) {}
@@ -506,12 +514,20 @@ class GeckoHost(
 
     fun captureActiveTabPixels(expectedTabId: Long, onResult: (Bitmap?) -> Unit) {
         val view = geckoView ?: return onResult(null)
-        if (attachedTabId != expectedTabId || sessions[expectedTabId]?.isOpen != true) {
+        val expectedSession = sessions[expectedTabId]
+        if (attachedTabId != expectedTabId || expectedSession == null || !expectedSession.isOpen || view.session !== expectedSession) {
             return onResult(null)
         }
         try {
             view.capturePixels().accept(
-                { bmp -> onResult(bmp) },
+                { bmp ->
+                    if (attachedTabId == expectedTabId && geckoView?.session === expectedSession && sessions[expectedTabId] === expectedSession) {
+                        onResult(bmp)
+                    } else {
+                        bmp?.recycle()
+                        onResult(null)
+                    }
+                },
                 { onResult(null) }
             )
         } catch (_: Exception) {
@@ -689,6 +705,8 @@ class GeckoHost(
         val protect = callbacks.isProtectionEnabledForUrl(url, isPrivate)
         val session = getOrCreateSession(tabId, isPrivate, initialTrackingProtection = protect)
         session.settings.useTrackingProtection = protect
+        session.settings.suspendMediaWhenInactive = false
+        (session.mediaSessionDelegate as? TabPlayback)?.hidden = false
         attachedTabId = tabId
         session.setActive(true)
         markActiveExtensionSession(session)
@@ -830,6 +848,8 @@ class GeckoHost(
         attachedTabId = tabId
         val existing = sessions[tabId]
         if (existing != null) {
+            existing.settings.suspendMediaWhenInactive = false
+            (existing.mediaSessionDelegate as? TabPlayback)?.hidden = false
             existing.setActive(true)
             markActiveExtensionSession(existing)
             geckoView?.let { bindSessionToView(it, existing) }
@@ -865,6 +885,17 @@ class GeckoHost(
         }
     }
 
+    private fun clearSessionDelegates(session: GeckoSession) {
+        session.navigationDelegate = null
+        session.contentDelegate = null
+        session.progressDelegate = null
+        session.permissionDelegate = null
+        session.promptDelegate = null
+        session.scrollDelegate = null
+        session.mediaSessionDelegate = null
+        session.selectionActionDelegate = null
+    }
+
     private fun evictSession(tabId: Long) {
         popupTabIds.remove(tabId)
         val session = sessions.remove(tabId) ?: return
@@ -875,10 +906,12 @@ class GeckoHost(
             geckoView?.releaseSession()
             attachedTabId = 0L
         }
+        stopMedia(session)
+        clearSessionDelegates(session)
         if (session.isOpen) {
-            stopMedia(session)
             session.close()
         }
+        callbacks.onAudioStateChanged(tabId, false)
         canGoBackMap.remove(tabId)
         canGoForwardMap.remove(tabId)
         scrollYMap.remove(tabId)
@@ -978,11 +1011,13 @@ class GeckoHost(
             }
 
             override fun onCanGoBack(s: GeckoSession, canGoBack: Boolean) {
+                if (sessions[tabId] !== s) return
                 canGoBackMap[tabId] = canGoBack
                 callbacks.onNavigationStateChange(tabId, canGoBack, canGoForward(tabId))
             }
 
             override fun onCanGoForward(s: GeckoSession, canGoForward: Boolean) {
+                if (sessions[tabId] !== s) return
                 canGoForwardMap[tabId] = canGoForward
                 callbacks.onNavigationStateChange(tabId, canGoBack(tabId), canGoForward)
             }
@@ -1096,6 +1131,9 @@ class GeckoHost(
                     attachedTabId = 0L
                 }
                 sessions.remove(tabId)
+                stopMedia(s)
+                clearSessionDelegates(s)
+                if (s.isOpen) s.close()
                 popupTabIds.remove(tabId)
                 canGoBackMap.remove(tabId)
                 canGoForwardMap.remove(tabId)
@@ -1112,6 +1150,9 @@ class GeckoHost(
                     attachedTabId = 0L
                 }
                 sessions.remove(tabId)
+                stopMedia(s)
+                clearSessionDelegates(s)
+                if (s.isOpen) s.close()
                 popupTabIds.remove(tabId)
                 canGoBackMap.remove(tabId)
                 canGoForwardMap.remove(tabId)
@@ -1831,7 +1872,7 @@ class GeckoHost(
                 val payload = JSONObject().put("type", "config").put("config", config)
                 port.postMessage(payload)
                 lastConfigPushedPort = port
-                android.util.Log.i("QuellDiag", "pushShieldConfig ok chars=${payload.toString().length}")
+                android.util.Log.i("QuellDiag", "pushShieldConfig ok")
             } catch (e: Exception) {
                 android.util.Log.e("QuellDiag", "pushShieldConfig failed: ${e.message}", e)
             }

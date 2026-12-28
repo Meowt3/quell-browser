@@ -461,17 +461,27 @@ pub fn inspect_xpi(path: &Path, expected_sha256: Option<&str>) -> Result<XpiInsp
         .and_then(Value::as_u64)
         .unwrap_or(2) as u32;
 
-    let ext_id = manifest
+    let explicit_id = manifest
         .pointer("/browser_specific_settings/gecko/id")
-        .or_else(|| manifest.pointer("/applications/gecko/id"))
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(ToString::to_string)
+        .or_else(|| {
+            manifest
+                .pointer("/applications/gecko/id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .map(ToString::to_string);
+    let generated_id = explicit_id.is_none();
+    let ext_id = explicit_id
         .unwrap_or_else(|| format!("xpi-{}@local.quell.browser", &actual_hex[..16]));
 
-    if ext_id.eq_ignore_ascii_case("quell-shield@quell.browser")
-        || ext_id.to_ascii_lowercase().ends_with("@crx.quell.browser")
+    let lower_id = ext_id.to_ascii_lowercase();
+    if lower_id == "quell-shield@quell.browser"
+        || lower_id.ends_with("@crx.quell.browser")
+        || (!generated_id && lower_id.ends_with("@local.quell.browser"))
     {
         bail!("Зарезервированный идентификатор расширения");
     }
@@ -781,6 +791,7 @@ fn adapt_chrome_manifest(
     }
 
     // Merge browser_specific_settings.gecko & gecko_android while keeping our isolated CRX ID
+    root.remove("applications");
     let bss = root
         .entry("browser_specific_settings".to_string())
         .or_insert_with(|| Value::Object(Map::new()));
@@ -795,6 +806,7 @@ fn adapt_chrome_manifest(
             *gecko = Value::Object(Map::new());
         }
         if let Some(g) = gecko.as_object_mut() {
+            g.remove("update_url");
             g.insert("id".to_string(), Value::String(gecko_id.to_string()));
             if let Some(min_v) = g.get("strict_min_version").and_then(Value::as_str) {
                 if parse_major_version(min_v).is_some_and(|maj| maj > 162) {
@@ -883,12 +895,8 @@ fn adapt_chrome_manifest(
         if has_scripts {
             bg.remove("service_worker");
             if let Some(scripts) = bg.get_mut("scripts").and_then(Value::as_array_mut) {
-                let has_shim = scripts
-                    .iter()
-                    .any(|v| v.as_str() == Some(QUELL_CHROME_SHIM_NAME));
-                if !has_shim {
-                    scripts.insert(0, Value::String(QUELL_CHROME_SHIM_NAME.to_string()));
-                }
+                scripts.retain(|v| v.as_str() != Some(QUELL_CHROME_SHIM_NAME));
+                scripts.insert(0, Value::String(QUELL_CHROME_SHIM_NAME.to_string()));
             }
         } else if let Some(sw) = bg
             .remove("service_worker")
@@ -916,12 +924,8 @@ fn adapt_chrome_manifest(
                 "MV3 service_worker адаптирован в background.scripts для GeckoView".to_string(),
             );
         } else if let Some(scripts) = bg.get_mut("scripts").and_then(Value::as_array_mut) {
-            let has_shim = scripts
-                .iter()
-                .any(|v| v.as_str() == Some(QUELL_CHROME_SHIM_NAME));
-            if !has_shim {
-                scripts.insert(0, Value::String(QUELL_CHROME_SHIM_NAME.to_string()));
-            }
+            scripts.retain(|v| v.as_str() != Some(QUELL_CHROME_SHIM_NAME));
+            scripts.insert(0, Value::String(QUELL_CHROME_SHIM_NAME.to_string()));
         }
     }
 
@@ -947,15 +951,12 @@ fn adapt_chrome_manifest(
             if !is_main_world {
                 if let Some(js) = obj.get_mut("js").and_then(Value::as_array_mut) {
                     if !js.is_empty() {
-                        if !js
-                            .iter()
-                            .any(|v| v.as_str() == Some(QUELL_CHROME_ISOLATED_NAME))
-                        {
-                            js.insert(0, Value::String(QUELL_CHROME_ISOLATED_NAME.to_string()));
-                        }
-                        if !js.iter().any(|v| v.as_str() == Some(QUELL_CHROME_SHIM_NAME)) {
-                            js.insert(0, Value::String(QUELL_CHROME_SHIM_NAME.to_string()));
-                        }
+                        js.retain(|v| {
+                            v.as_str() != Some(QUELL_CHROME_SHIM_NAME)
+                                && v.as_str() != Some(QUELL_CHROME_ISOLATED_NAME)
+                        });
+                        js.insert(0, Value::String(QUELL_CHROME_ISOLATED_NAME.to_string()));
+                        js.insert(0, Value::String(QUELL_CHROME_SHIM_NAME.to_string()));
                         needs_isolated_shim = true;
                     }
                 }

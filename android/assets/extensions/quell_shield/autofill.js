@@ -47,8 +47,12 @@
       const formTarget = Element.prototype.getAttribute.call(form, "target");
       if (!safe(formAction, formTarget)) return false;
       const elementsGetter = Object.getOwnPropertyDescriptor(HTMLFormElement.prototype, "elements")?.get;
-      const controls = elementsGetter ? elementsGetter.call(form) : form.querySelectorAll("button,input");
-      return Array.from(controls).every(btn =>
+      const controls = Array.from(elementsGetter ? elementsGetter.call(form) : form.querySelectorAll("button,input"));
+      // HTMLFormElement.elements excludes <input type="image"> per HTML spec; check them too
+      for (const imgBtn of form.querySelectorAll('input[type="image"][formaction], input[type="image"][formtarget]')) {
+        controls.push(imgBtn);
+      }
+      return controls.every(btn =>
         (!btn.hasAttribute("formaction") && !btn.hasAttribute("formtarget")) ||
         safe(btn.getAttribute("formaction") ?? formAction, btn.getAttribute("formtarget") ?? formTarget));
     } catch (_) { return false; }
@@ -342,12 +346,18 @@
     if (!window.document || scanTimer !== null) return;
     if (changes.some(change => {
       if (change.target.tagName === "INPUT") return true;
-      if (change.type === "childList") return lastStage !== "none" || Boolean(document.querySelector("input"));
+      if (change.type === "childList") {
+        if (lastStage !== "none") return true;
+        for (const node of change.addedNodes) {
+          if (node.nodeType === 1 && (node.tagName === "INPUT" || node.tagName === "FORM" || node.querySelector?.("input"))) {
+            return true;
+          }
+        }
+        return false;
+      }
       if (change.type === "attributes") {
-        if ((change.attributeName === "class" || change.attributeName === "style") &&
-            lastStage === "none" &&
-            !change.target.matches?.("form,[role='dialog'],[hidden],[inert],[aria-hidden]")) {
-          return false;
+        if (change.attributeName === "class" || change.attributeName === "style") {
+          return lastStage !== "none" && Boolean(change.target.matches?.("form,[role='dialog'],[hidden],[inert],[aria-hidden]"));
         }
         return Boolean(change.target.querySelector?.("input"));
       }
@@ -355,7 +365,7 @@
     })) scheduleScan();
   });
   observer.observe(document, { childList:true, subtree:true, attributes:true,
-    attributeFilter:["type","autocomplete","hidden","disabled","readonly","aria-hidden","inert","style","class"] });
+    attributeFilter:["type","autocomplete","hidden","disabled","readonly","aria-hidden","inert"] });
   window.addEventListener("focusin", e => {
     if (e.target?.tagName === "INPUT") reportFormState(true);
   }, true);

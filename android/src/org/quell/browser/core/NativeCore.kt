@@ -248,8 +248,8 @@ class BrowserCore(dbPath: String) {
         val resolved = data.getJSONObject("resolved")
         return NavigationResult(
             kind = resolved.getString("kind"),
-            url = if (resolved.has("url")) resolved.getString("url") else null,
-            reason = if (resolved.has("reason")) resolved.getString("reason") else null,
+            url = if (!resolved.isNull("url")) resolved.getString("url") else null,
+            reason = if (!resolved.isNull("reason")) resolved.getString("reason") else null,
             effects = parseEffects(data.optJSONArray("effects"))
         )
     }

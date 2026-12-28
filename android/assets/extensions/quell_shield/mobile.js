@@ -40,8 +40,16 @@
     const queue = [document.body];
     for (let i = 0; i < queue.length; i++) {
       const el = queue[i];
-      if (!el || el.hasAttribute(marker) ||
-          el.matches("dialog,nav,code,canvas,svg,form,input,select,textarea,button,[role=slider],[role=grid],[role=tablist],[role=listbox],[role=table],[role=region],[contenteditable]")) continue;
+      if (!el || el.matches("dialog,nav,code,canvas,svg,form,input,select,textarea,button,[role=slider],[role=grid],[role=tablist],[role=listbox],[role=table],[role=region],[contenteditable]")) continue;
+      const alreadyMarked = el.hasAttribute(marker);
+      if (alreadyMarked) {
+        if (el.getAttribute(marker) === "box") {
+          for (let child = el.firstElementChild; child && queue.length < 1024; child = child.nextElementSibling) {
+            queue.push(child);
+          }
+        }
+        continue;
+      }
       const rect = el.getBoundingClientRect();
       if (!rect.width || rect.right <= 0) continue;
       const wide = rect.width > viewport + 1 || rect.right > viewport + 1;

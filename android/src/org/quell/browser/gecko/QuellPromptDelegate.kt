@@ -35,19 +35,26 @@ internal class QuellPromptDelegate(
         isPrivate: Boolean,
         onDismiss: () -> Unit
     ) {
-        if (prompt.isComplete) return
+        if (prompt.isComplete) {
+            onDismiss()
+            return
+        }
         prompt.setDelegate(object : GeckoSession.PromptDelegate.PromptInstanceDelegate {
             override fun onPromptDismiss(prompt: GeckoSession.PromptDelegate.BasePrompt) {
-                activity.runOnUiThread { dialog.dismiss() }
+                activity.runOnUiThread {
+                    if (!activity.isDestroyed && dialog.isShowing) {
+                        try { dialog.dismiss() } catch (_: Exception) {}
+                    }
+                }
             }
         })
         if (isPrivate) dialog.window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
-        dialog.window?.decorView?.filterTouchesWhenObscured = true
         trackDialog(dialog) {
             prompt.setDelegate(null)
             if (!prompt.isComplete) onDismiss()
         }
         dialog.show()
+        dialog.window?.decorView?.filterTouchesWhenObscured = true
     }
 
     override fun onAlertPrompt(
@@ -299,13 +306,19 @@ internal class QuellPromptDelegate(
                 .setMessage(origin)
                 .setView(wrap)
                 .setPositiveButton("Войти") { _, _ ->
+                    val u = userInput.text?.toString().orEmpty()
+                    val p = passInput.text?.toString().orEmpty()
+                    passInput.text?.clear()
                     complete {
                         if (!isAttached(session)) prompt.dismiss()
-                        else if (onlyPw) prompt.confirm(passInput.text.toString())
-                        else prompt.confirm(userInput.text.toString(), passInput.text.toString())
+                        else if (onlyPw) prompt.confirm(p)
+                        else prompt.confirm(u, p)
                     }
                 }
-                .setNegativeButton("Отмена") { _, _ -> complete { prompt.dismiss() } }
+                .setNegativeButton("Отмена") { _, _ ->
+                    passInput.text?.clear()
+                    complete { prompt.dismiss() }
+                }
                 .create()
             showSecure(prompt, dlg, true) {
                 passInput.text?.clear()

@@ -168,11 +168,13 @@ impl Storage {
         self.conn.execute_batch(
             "
             PRAGMA journal_mode = WAL;
+            PRAGMA journal_size_limit = 8388608;
             PRAGMA synchronous = NORMAL;
             PRAGMA busy_timeout = 5000;
             PRAGMA foreign_keys = ON;
             PRAGMA temp_store = MEMORY;
             PRAGMA cache_size = -2000;
+            PRAGMA secure_delete = ON;
 
             CREATE TABLE IF NOT EXISTS user_scripts (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -278,7 +280,7 @@ impl Storage {
     pub fn create_tab(&self, url: Option<&str>, is_private: bool) -> Result<TabRecord> {
         let ts = now_ms();
         let tx = self.conn.unchecked_transaction()?;
-        tx.execute("UPDATE tabs SET is_active = 0", [])?;
+        tx.execute("UPDATE tabs SET is_active = 0 WHERE is_active != 0", [])?;
         tx.execute(
             "INSERT INTO tabs (url, title, is_private, is_active, last_active_ms)
              VALUES (?1, '', ?2, 1, ?3)",
@@ -318,6 +320,30 @@ impl Storage {
         Ok(out)
     }
 
+    /// Reads tab rows without large `session_state` blobs for metadata/eviction queries.
+    pub fn list_tabs_meta(&self, include_private: bool) -> Result<Vec<TabRecord>> {
+        let sql = if include_private {
+            "SELECT id, url, title, is_private, is_active, NULL, scroll_y, last_active_ms
+             FROM tabs ORDER BY id ASC"
+        } else {
+            "SELECT id, url, title, is_private, is_active, NULL, scroll_y, last_active_ms
+             FROM tabs WHERE is_private = 0 ORDER BY id ASC"
+        };
+        let mut stmt = self.conn.prepare_cached(sql)?;
+        let rows = stmt.query_map([], Self::row_to_tab)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn count_tabs(&self, include_private: bool) -> Result<usize> {
+        let sql = if include_private {
+            "SELECT COUNT(*) FROM tabs"
+        } else {
+            "SELECT COUNT(*) FROM tabs WHERE is_private = 0"
+        };
+        let count: i64 = self.conn.query_row(sql, [], |r| r.get(0))?;
+        Ok(count.max(0) as usize)
+    }
+
     /// Read only URLs for the toolbar badge. Do not materialize tab snapshots.
     pub fn count_sites(&self, is_site: impl Fn(&str) -> bool) -> Result<usize> {
         let mut stmt = self.conn.prepare_cached(
@@ -346,7 +372,7 @@ impl Storage {
     pub fn set_active_tab(&self, id: i64) -> Result<()> {
         let ts = now_ms();
         let tx = self.conn.unchecked_transaction()?;
-        tx.execute("UPDATE tabs SET is_active = 0", [])?;
+        tx.execute("UPDATE tabs SET is_active = 0 WHERE is_active != 0", [])?;
         tx.execute(
             "UPDATE tabs SET is_active = 1, last_active_ms = ?2 WHERE id = ?1",
             params![id, ts],
@@ -398,12 +424,12 @@ impl Storage {
         let tx = self.conn.unchecked_transaction()?;
         tx.execute("DELETE FROM tabs WHERE id = ?1", params![id])?;
         tx.commit()?;
-        let remaining = self.list_tabs(true)?;
+        let remaining = self.list_tabs_meta(true)?;
         if remaining.is_empty() {
             return Ok(Some(self.create_tab(None, false)?));
         }
         if let Some(active) = remaining.iter().find(|t| t.is_active) {
-            return Ok(Some(active.clone()));
+            return self.get_tab(active.id);
         }
         if let Some(last) = remaining.last() {
             self.set_active_tab(last.id)?;

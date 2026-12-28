@@ -114,6 +114,9 @@ for lib_name in sorted(os.listdir(extracted_dir)):
                 existing_providers[name] = child
                 base_app.append(child)
         elif child.tag == "service" and name:
+            # CrashHelper spawns an unused OS process (~5-8 MiB PSS) for Mozilla minidump uploads.
+            if name == "org.mozilla.gecko.crashhelper.CrashHelper":
+                continue
             if name not in existing_services:
                 existing_services.add(name)
                 base_app.append(child)
@@ -267,17 +270,23 @@ echo "$R8_SHA256  $R8_JAR" | sha256sum -c -
 java -cp "$R8_JAR" com.android.tools.r8.D8 --min-api 26 --release --lib "$ANDROID_JAR" --output "$BUILD_DIR/dex" "${D8_INPUTS[@]}"
 ls -lh "$BUILD_DIR/dex"
 
-echo "=== [7/7] Package, 16KB zipalign, and sign Quell.apk ==="
+echo "=== [7/7] Strip omni.ja bloat, package, 16KB zipalign, and sign Quell.apk ==="
 UNALIGNED_APK="$BUILD_DIR/Quell-unaligned.apk"
 ALIGNED_APK="$BUILD_DIR/Quell-aligned.apk"
 FINAL_APK="$BUILD_DIR/Quell.apk"
+STRIPPED_OMNI="$BUILD_DIR/omni.ja"
+SRC_OMNI="$DEPS_DIR/extracted/org.mozilla.geckoview_geckoview-arm64-v8a/assets/omni.ja"
+if [ -f "$SRC_OMNI" ]; then
+  python3 "$ANDROID_DIR/strip_omni.py" "$SRC_OMNI" "$STRIPPED_OMNI"
+fi
 
-python3 - "$RES_APK" "$BUILD_DIR/dex" "$BUILD_DIR/lib" "$DEPS_DIR/extracted" "$ANDROID_DIR/assets" "$UNALIGNED_APK" <<'PY'
+python3 - "$RES_APK" "$BUILD_DIR/dex" "$BUILD_DIR/lib" "$DEPS_DIR/extracted" "$ANDROID_DIR/assets" "$UNALIGNED_APK" "$STRIPPED_OMNI" <<'PY'
 import os, sys, zipfile
 
-res_apk, dex_dir, our_lib_dir, extracted_dir, app_assets_dir, out_apk = sys.argv[1:7]
+res_apk, dex_dir, our_lib_dir, extracted_dir, app_assets_dir, out_apk, stripped_omni = sys.argv[1:8]
+SKIP_NATIVE_LIBS = {"libcrashhelper.so", "libcrashtools.so"}
 
-with zipfile.ZipFile(res_apk, "r") as zin, zipfile.ZipFile(out_apk, "w") as zout:
+with zipfile.ZipFile(res_apk, "r") as zin, zipfile.ZipFile(out_apk, "w", compresslevel=9) as zout:
     seen = set()
     # 1. Copy compiled resources & AndroidManifest.xml preserving storage method
     for info in zin.infolist():
@@ -285,13 +294,13 @@ with zipfile.ZipFile(res_apk, "r") as zin, zipfile.ZipFile(out_apk, "w") as zout
         compress = info.compress_type
         if info.filename == "resources.arsc":
             compress = zipfile.ZIP_STORED
-        zout.writestr(info.filename, data, compress_type=compress)
+        zout.writestr(info.filename, data, compress_type=compress, compresslevel=9)
         seen.add(info.filename)
 
     # 2. Add classes*.dex
     for fn in sorted(os.listdir(dex_dir)):
         if fn.endswith(".dex"):
-            zout.write(os.path.join(dex_dir, fn), fn, compress_type=zipfile.ZIP_DEFLATED)
+            zout.write(os.path.join(dex_dir, fn), fn, compress_type=zipfile.ZIP_DEFLATED, compresslevel=9)
             seen.add(fn)
 
     # 3. Add our libquell_core.so (UNCOMPRESSED for extractNativeLibs=false + 16KB alignment)
@@ -313,7 +322,7 @@ with zipfile.ZipFile(res_apk, "r") as zin, zipfile.ZipFile(out_apk, "w") as zout
                 rel = os.path.relpath(full, app_assets_dir)
                 arc = f"assets/{rel}"
                 if arc not in seen:
-                    zout.write(full, arc, compress_type=zipfile.ZIP_DEFLATED)
+                    zout.write(full, arc, compress_type=zipfile.ZIP_DEFLATED, compresslevel=9)
                     seen.add(arc)
 
     # 4. Add GeckoView & AAR native libs (arm64-v8a, UNCOMPRESSED) and assets (omni.ja UNCOMPRESSED)
@@ -322,7 +331,7 @@ with zipfile.ZipFile(res_apk, "r") as zin, zipfile.ZipFile(out_apk, "w") as zout
         jni_arm64 = os.path.join(aar, "jni", "arm64-v8a")
         if os.path.isdir(jni_arm64):
             for fn in sorted(os.listdir(jni_arm64)):
-                if fn.endswith(".so"):
+                if fn.endswith(".so") and fn not in SKIP_NATIVE_LIBS:
                     arc = f"lib/arm64-v8a/{fn}"
                     if arc not in seen:
                         zout.write(os.path.join(jni_arm64, fn), arc, compress_type=zipfile.ZIP_STORED)
@@ -334,10 +343,12 @@ with zipfile.ZipFile(res_apk, "r") as zin, zipfile.ZipFile(out_apk, "w") as zout
                     full = os.path.join(root, fn)
                     rel = os.path.relpath(full, assets_dir)
                     arc = f"assets/{rel}"
+                    if arc == "assets/omni.ja" and os.path.isfile(stripped_omni):
+                        full = stripped_omni
                     if arc not in seen:
                         # omni.ja MUST be stored uncompressed so GeckoView can mmap it directly
                         ctype = zipfile.ZIP_STORED if fn.endswith(".ja") else zipfile.ZIP_DEFLATED
-                        zout.write(full, arc, compress_type=ctype)
+                        zout.write(full, arc, compress_type=ctype, compresslevel=9)
                         seen.add(arc)
 
 print(f"Packaged {len(seen)} entries -> {out_apk}")
