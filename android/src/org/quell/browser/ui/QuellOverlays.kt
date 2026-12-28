@@ -877,6 +877,7 @@ class QuellOverlays(
                     image = if (id in pins) R.drawable.ic_pin else R.drawable.ic_modules,
                     checked = coveringGranted,
                     detail = detailText,
+                    bitmap = info.iconBitmap,
                     onLabelClick = {
                         openExtensionActionOrDetails(id, info)
                     }
@@ -884,7 +885,12 @@ class QuellOverlays(
                     changeSiteAccess(id, name, affected, grant)
                 }
             } else {
-                quick.row(name, if (id in pins) R.drawable.ic_pin else R.drawable.ic_modules, status) {
+                quick.row(
+                    name,
+                    if (id in pins) R.drawable.ic_pin else R.drawable.ic_modules,
+                    status,
+                    bitmap = info?.iconBitmap
+                ) {
                     openExtensionActionOrDetails(id, info)
                 }
             }
@@ -1253,10 +1259,23 @@ class QuellOverlays(
             layoutParams = cardLayoutParams()
             setOnClickListener { openExtensionActionOrDetails(extId, live) }
             addView(ImageView(context).apply {
-                setImageResource(if (pinned) R.drawable.ic_pin else R.drawable.ic_modules)
-                setColorFilter(if (enabled) pal.textPrimary else pal.textMuted)
+                val bmp = live?.iconBitmap
+                if (bmp != null) {
+                    setImageBitmap(bmp)
+                    scaleType = ImageView.ScaleType.FIT_CENTER
+                    alpha = if (enabled) 1f else 0.45f
+                    clipToOutline = true
+                    outlineProvider = object : android.view.ViewOutlineProvider() {
+                        override fun getOutline(v: View, outline: android.graphics.Outline) {
+                            outline.setRoundRect(0, 0, v.width, v.height, dp(6).toFloat())
+                        }
+                    }
+                } else {
+                    setImageResource(if (pinned) R.drawable.ic_pin else R.drawable.ic_modules)
+                    setColorFilter(if (enabled) pal.textPrimary else pal.textMuted)
+                }
                 if (pinned) contentDescription = "Закреплено"
-            }, dp(23), dp(23))
+            }, dp(28), dp(28))
             addView(LinearLayout(context).apply {
                 orientation = LinearLayout.VERTICAL
                 setPadding(dp(12), dp(4), dp(6), dp(4))

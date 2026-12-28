@@ -1,6 +1,7 @@
 package org.quell.browser.gecko
 
 import android.content.Context
+import android.graphics.Bitmap
 import android.net.Uri
 import org.json.JSONArray
 import org.json.JSONObject
@@ -39,6 +40,7 @@ data class UserExtensionInfo(
     val grantedOptionalPermissions: List<String> = emptyList(),
     val optionalOrigins: List<String> = emptyList(),
     val grantedOptionalOrigins: List<String> = emptyList(),
+    val iconBitmap: Bitmap? = null,
 )
 
 /**
@@ -176,6 +178,7 @@ class GeckoHost(
                     grantedOptionalPermissions = meta.grantedOptionalPermissions.orEmpty().toList(),
                     optionalOrigins = meta.optionalOrigins.orEmpty().toList(),
                     grantedOptionalOrigins = meta.grantedOptionalOrigins.orEmpty().toList(),
+                    iconBitmap = extensionIcons[ext.id],
                 )
             }
 
@@ -292,6 +295,7 @@ class GeckoHost(
             fun removed() {
                 userExtensions.remove(extId)
                 userActions.remove(extId)
+                extensionIcons.remove(extId)
                 activeCallbacks?.onExtensionsChanged()
                 onDone(true)
             }
@@ -498,6 +502,21 @@ class GeckoHost(
     fun detachView() {
         geckoView?.releaseSession()
         geckoView = null
+    }
+
+    fun captureActiveTabPixels(expectedTabId: Long, onResult: (Bitmap?) -> Unit) {
+        val view = geckoView ?: return onResult(null)
+        if (attachedTabId != expectedTabId || sessions[expectedTabId]?.isOpen != true) {
+            return onResult(null)
+        }
+        try {
+            view.capturePixels().accept(
+                { bmp -> onResult(bmp) },
+                { onResult(null) }
+            )
+        } catch (_: Exception) {
+            onResult(null)
+        }
     }
 
     fun activeSessionCount(): Int = sessions.size
@@ -1324,6 +1343,7 @@ class GeckoHost(
         private var latestIsLight: Boolean = false
         private val userExtensions = ConcurrentHashMap<String, WebExtension>()
         private val userActions = ConcurrentHashMap<String, WebExtension.Action>()
+        private val extensionIcons = ConcurrentHashMap<String, Bitmap>()
         private var installInProgress = false
         private data class Approval(val id: String, val permissions: Set<String>, val existing: Set<String>) {
             fun matches(actual: String): Boolean =
@@ -1506,6 +1526,7 @@ class GeckoHost(
                     if (extension.id != SHIELD_EXT_ID) {
                         userExtensions.remove(extension.id)
                         userActions.remove(extension.id)
+                        extensionIcons.remove(extension.id)
                         activeCallbacks?.onExtensionsChanged()
                     }
                 }
@@ -1532,6 +1553,7 @@ class GeckoHost(
                     }
                     userExtensions.keys.retainAll(seen)
                     userActions.keys.retainAll(seen)
+                    extensionIcons.keys.retainAll(seen)
                     activeCallbacks?.onExtensionsChanged()
                     onDone?.invoke()
                 },
@@ -1542,9 +1564,25 @@ class GeckoHost(
             )
         }
 
+        private fun loadExtensionIcon(extId: String, image: org.mozilla.geckoview.Image?) {
+            if (image == null || extensionIcons.containsKey(extId)) return
+            try {
+                image.getBitmap(96).accept(
+                    { bmp ->
+                        if (bmp != null && userExtensions.containsKey(extId)) {
+                            val prev = extensionIcons.put(extId, bmp)
+                            if (prev == null) activeCallbacks?.onExtensionsChanged()
+                        }
+                    },
+                    {}
+                )
+            } catch (_: Exception) {}
+        }
+
         private fun registerUserExtension(ext: WebExtension) {
             if (ext.id == SHIELD_EXT_ID) return
             userExtensions[ext.id] = ext
+            loadExtensionIcon(ext.id, ext.metaData.icon)
             ext.setActionDelegate(object : WebExtension.ActionDelegate {
                 override fun onBrowserAction(
                     extension: WebExtension,
@@ -1553,6 +1591,9 @@ class GeckoHost(
                 ) {
                     if (session == null) {
                         userActions[extension.id] = action
+                        if (!extensionIcons.containsKey(extension.id)) {
+                            loadExtensionIcon(extension.id, action.icon)
+                        }
                         activeCallbacks?.onExtensionsChanged()
                     }
                 }

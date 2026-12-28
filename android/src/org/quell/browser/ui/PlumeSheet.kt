@@ -2,11 +2,14 @@ package org.quell.browser.ui
 
 import android.app.AlertDialog
 import android.content.Context
+import android.graphics.Bitmap
 import android.graphics.Color
+import android.graphics.Outline
 import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.GradientDrawable
 import android.view.Gravity
 import android.view.View
+import android.view.ViewOutlineProvider
 import android.view.WindowManager
 import android.widget.ImageView
 import android.widget.LinearLayout
@@ -82,6 +85,22 @@ internal class PlumeSheet(
     private fun icon(res: Int, size: Int = 21, tint: Int = pal.textPrimary) = ImageView(context).apply {
         setImageResource(res)
         setColorFilter(tint)
+        layoutParams = LinearLayout.LayoutParams(dp(size), dp(size))
+    }
+    private fun coloredIcon(res: Int, size: Int = 22) = ImageView(context).apply {
+        setImageResource(res)
+        scaleType = ImageView.ScaleType.FIT_CENTER
+        layoutParams = LinearLayout.LayoutParams(dp(size), dp(size))
+    }
+    private fun bitmapIcon(bmp: Bitmap, size: Int = 22) = ImageView(context).apply {
+        setImageBitmap(bmp)
+        scaleType = ImageView.ScaleType.FIT_CENTER
+        clipToOutline = true
+        outlineProvider = object : ViewOutlineProvider() {
+            override fun getOutline(v: View, outline: Outline) {
+                outline.setRoundRect(0, 0, v.width, v.height, dpf(5))
+            }
+        }
         layoutParams = LinearLayout.LayoutParams(dp(size), dp(size))
     }
     private fun flexible(height: Int = -2) = LinearLayout.LayoutParams(0, height, 1f)
@@ -162,10 +181,15 @@ internal class PlumeSheet(
         })
     }
 
-    fun choice(label: String, selected: Boolean, click: () -> Unit) {
+    fun choice(label: String, selected: Boolean, iconRes: Int? = null, click: () -> Unit) {
         body.addView(line().apply {
             minimumHeight = dp(48)
             setPadding(dp(12), 0, dp(12), 0)
+            if (iconRes != null) {
+                addView(coloredIcon(iconRes, 22).apply {
+                    (layoutParams as LinearLayout.LayoutParams).marginEnd = dp(12)
+                })
+            }
             addView(text(label, 15f, if (selected) pal.textPrimary else pal.textMuted, medium = selected), flexible())
             if (selected) addView(text("✓", 18f, pal.accent))
             isSelected = selected
@@ -204,6 +228,7 @@ internal class PlumeSheet(
         val detail: String? = null,
         val danger: Boolean = false,
         val tint: Int? = null,
+        val rawColor: Boolean = false,
         val onClick: () -> Unit
     )
 
@@ -227,7 +252,7 @@ internal class PlumeSheet(
             box.addView(line().apply {
                 minimumHeight = dp(54)
                 setPadding(dp(17), dp(10), dp(15), dp(10))
-                addView(icon(item.image, 21, rowTint))
+                addView(if (item.rawColor) coloredIcon(item.image, 21) else icon(item.image, 21, rowTint))
                 addView(column().apply {
                     setPadding(dp(14), 0, dp(6), 0)
                     addView(text(item.label, 15f, if (item.danger) Color.parseColor("#FFF08181") else pal.textPrimary))
@@ -247,6 +272,7 @@ internal class PlumeSheet(
         danger: Boolean = false,
         showChevron: Boolean = true,
         pillContainer: Boolean = false,
+        bitmap: Bitmap? = null,
         click: () -> Unit
     ) {
         val tint = if (danger) Color.parseColor("#FFF08181") else pal.textPrimary
@@ -262,7 +288,7 @@ internal class PlumeSheet(
                     setMargins(dp(2), dp(6), dp(2), dp(2))
                 }
             }
-            addView(icon(image, 20, tint))
+            addView(if (bitmap != null) bitmapIcon(bitmap, 22) else icon(image, 20, tint))
             addView(column().apply {
                 setPadding(dp(13), 0, dp(6), 0)
                 addView(text(label, 14.5f, tint))
@@ -280,6 +306,7 @@ internal class PlumeSheet(
         checked: Boolean,
         detail: String? = null,
         enabled: Boolean = true,
+        bitmap: Bitmap? = null,
         onLabelClick: (() -> Unit)? = null,
         onToggle: (Boolean) -> Unit
     ) {
@@ -288,7 +315,7 @@ internal class PlumeSheet(
             setPadding(dp(10), dp(8), dp(6), dp(8))
             alpha = if (enabled) 1f else 0.55f
             val leftPart = line().apply {
-                addView(icon(image))
+                addView(if (bitmap != null) bitmapIcon(bitmap, 22) else icon(image))
                 addView(column().apply {
                     setPadding(dp(13), 0, dp(6), 0)
                     addView(text(label, 14.5f))

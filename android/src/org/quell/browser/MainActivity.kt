@@ -209,6 +209,9 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
     private var shieldDirty: Boolean = false
     private val tabTitles = HashMap<Long, String>()
     private val tabUrls = HashMap<Long, String>()
+    private val tabThumbnails = android.util.LruCache<Long, android.graphics.Bitmap>(12)
+    private var lastThumbCaptureTabId: Long = 0L
+    private var lastThumbCaptureMs: Long = 0L
     // Only the UI thread accesses the map. Jobs retain their own cancellation flag.
     private val tabWrites = HashMap<Long, java.util.concurrent.atomic.AtomicBoolean>()
 
@@ -765,6 +768,7 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
         downloadExecutor.shutdownNow()
         if (::core.isInitialized) core.close()
         cachedWallpaperBitmap = null
+        tabThumbnails.evictAll()
         super.onDestroy()
     }
 
@@ -775,6 +779,7 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
             level == android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW ||
             level == android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL
         if (shouldTrim && !isDestroyedFlag && ::core.isInitialized && core.isOpen() && ::geckoHost.isInitialized) {
+            tabThumbnails.evictAll()
             if (level >= android.content.ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN &&
                 ::wallpaperImage.isInitialized && wallpaperImage.visibility != View.VISIBLE
             ) {
@@ -1835,7 +1840,7 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
         }
 
         val iconTint = pal.textPrimary
-        (btnEnginePicker.getChildAt(0) as? ImageView)?.setColorFilter(iconTint)
+        syncSearchEngineIcons()
         engineChevron.setColorFilter(pal.textMuted)
         pullRefreshView?.background = GradientDrawable().apply {
             shape = GradientDrawable.OVAL
@@ -1863,7 +1868,7 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
             cornerRadius = dp(999).toFloat()
             setStroke(dp(1), pal.dividerStrong)
         }
-        (searchCapsule.getChildAt(0) as? ImageView)?.setColorFilter(pal.textMuted)
+        syncSearchEngineIcons()
         searchInput.setTextColor(pal.textPrimary)
         searchInput.setHintTextColor(pal.textMuted)
         btnCloseSearch.setTextColor(pal.textMuted)
@@ -2437,6 +2442,38 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
         "mojeek" to "Mojeek"
     )
 
+    private fun searchEngineIconRes(id: String?): Int = when (id) {
+        "google" -> R.drawable.ic_engine_google
+        "yandex" -> R.drawable.ic_engine_yandex
+        "bing" -> R.drawable.ic_engine_bing
+        "brave" -> R.drawable.ic_engine_brave
+        "startpage" -> R.drawable.ic_engine_startpage
+        "qwant" -> R.drawable.ic_engine_qwant
+        "ecosia" -> R.drawable.ic_engine_ecosia
+        "kagi" -> R.drawable.ic_engine_kagi
+        "mojeek" -> R.drawable.ic_engine_mojeek
+        else -> R.drawable.ic_engine_duckduckgo
+    }
+
+    private fun syncSearchEngineIcons() {
+        if (!::core.isInitialized || !core.isOpen()) return
+        val prefs = core.preferences()
+        val engId = if (activeTab?.isPrivate == true) prefs.privateEngine else prefs.engine
+        val res = searchEngineIconRes(engId)
+        if (::btnEnginePicker.isInitialized) {
+            (btnEnginePicker.getChildAt(0) as? ImageView)?.apply {
+                clearColorFilter()
+                setImageResource(res)
+            }
+        }
+        if (::searchCapsule.isInitialized) {
+            (searchCapsule.getChildAt(0) as? ImageView)?.apply {
+                clearColorFilter()
+                setImageResource(res)
+            }
+        }
+    }
+
     private fun showSearchEnginePicker(isPrivate: Boolean = activeTab?.isPrivate == true, returnToSettings: Boolean = false) {
         val prefs = core.preferences()
         val currentId = if (isPrivate) prefs.privateEngine else prefs.engine
@@ -2446,8 +2483,9 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
             picker.backButton { showSettingsMenu() }
         }
         for ((id, name) in searchEngines) {
-            picker.choice(name, id == currentId) {
+            picker.choice(name, id == currentId, iconRes = searchEngineIconRes(id)) {
                 core.setSearchEngine(id, isPrivate)
+                syncSearchEngineIcons()
                 if (returnToSettings) showSettingsMenu()
                 else Toast.makeText(
                     this,
@@ -2506,10 +2544,10 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
         )
         menu.group(
             listOf(
-                PlumeSheet.GroupRow("Поиск (обычные вкладки)", R.drawable.ic_search, searchEngines[prefs.engine]) {
+                PlumeSheet.GroupRow("Поиск (обычные вкладки)", searchEngineIconRes(prefs.engine), searchEngines[prefs.engine], rawColor = true) {
                     showSearchEnginePicker(isPrivate = false, returnToSettings = true)
                 },
-                PlumeSheet.GroupRow("Поиск (приватные вкладки)", R.drawable.ic_private, searchEngines[prefs.privateEngine], tint = privTint) {
+                PlumeSheet.GroupRow("Поиск (приватные вкладки)", searchEngineIconRes(prefs.privateEngine), searchEngines[prefs.privateEngine], rawColor = true) {
                     showSearchEnginePicker(isPrivate = true, returnToSettings = true)
                 },
                 PlumeSheet.GroupRow("Приватность и история", R.drawable.ic_shield,
@@ -2977,6 +3015,7 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
         val engId = if (isPriv) prefs.privateEngine else prefs.engine
         val engLabel = searchEngines[engId] ?: "DuckDuckGo"
         searchInput.hint = "Поиск в $engLabel или адрес"
+        syncSearchEngineIcons()
         searchOverlay.visibility = View.VISIBLE
         syncChromeVisibility()
         val currentUrl = activeTab?.takeUnless { it.id in homeTabs }?.url.orEmpty()
@@ -3121,6 +3160,7 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
     private fun siteTabCount(): Int = core.siteTabCount()
 
     private fun createAndSwitchNewTab(isPrivate: Boolean = false) {
+        captureActiveTabThumbnail(force = false)
         closeFindBar()
         resetFullScreenIfNeeded()
         // A temporary search can return to Home without allocating another session.
@@ -3146,6 +3186,7 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
     }
 
     private fun selectTabById(tabId: Long) {
+        if (activeTab?.id != tabId) captureActiveTabThumbnail(force = false)
         closeFindBar()
         resetFullScreenIfNeeded()
         resetPageGestures()
@@ -3171,6 +3212,7 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
             resetFullScreenIfNeeded()
         }
         invalidateTabWrites(tabId)
+        tabThumbnails.remove(tabId)
         tabTitles.remove(tabId)
         tabUrls.remove(tabId)
         tabAudioPlaying.remove(tabId)
@@ -3248,6 +3290,7 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
         }
 
         tabCountBadge.text = tabCount.toString()
+        syncSearchEngineIcons()
         updateNavButtons(geckoHost.canGoBack(tab.id), geckoHost.canGoForward(tab.id))
     }
 
@@ -3262,10 +3305,65 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
         navForward.alpha = if (!home && canForward) 1.0f else 0.34f
     }
 
-    // --- Tabs Switcher (Обычные / Приватные / Закрытые; List 0 MB / Cards 2x2) ---
+    // --- Tabs Switcher (Обычные / Приватные / Закрытые; List / Cards 2x2 with RGB_565 thumbnails) ---
+
+    private fun captureActiveTabThumbnail(force: Boolean = false, refreshOverlayWhenReady: Boolean = false) {
+        if (isDestroyedFlag || !::geckoHost.isInitialized) return
+        val tab = activeTab ?: return
+        if (tab.isPrivate || tab.id in homeTabs || geckoContainer.visibility != View.VISIBLE || tab.url.isNullOrBlank()) return
+        val now = android.os.SystemClock.elapsedRealtime()
+        if (!force && lastThumbCaptureTabId == tab.id && now - lastThumbCaptureMs < 1800L) return
+        lastThumbCaptureTabId = tab.id
+        lastThumbCaptureMs = now
+        val tabId = tab.id
+        geckoHost.captureActiveTabPixels(tabId) { raw ->
+            if (raw == null || raw.isRecycled) return@captureActiveTabPixels
+            bgExecutor.execute {
+                val thumb = try {
+                    val srcW = raw.width
+                    val srcH = raw.height
+                    if (srcW <= 0 || srcH <= 0) {
+                        null
+                    } else {
+                        val targetW = 240.coerceAtMost(srcW)
+                        val cropH = (srcW * 0.85f).toInt().coerceIn(1, srcH)
+                        val targetH = ((cropH.toFloat() / srcW) * targetW).toInt().coerceIn(80, 240)
+                        val out = android.graphics.Bitmap.createBitmap(
+                            targetW,
+                            targetH,
+                            android.graphics.Bitmap.Config.RGB_565
+                        )
+                        val canvas = android.graphics.Canvas(out)
+                        val paint = android.graphics.Paint(android.graphics.Paint.FILTER_BITMAP_FLAG)
+                        val srcRect = android.graphics.Rect(0, 0, srcW, cropH)
+                        val dstRect = android.graphics.Rect(0, 0, targetW, targetH)
+                        canvas.drawBitmap(raw, srcRect, dstRect, paint)
+                        out
+                    }
+                } catch (_: Throwable) {
+                    null
+                } finally {
+                    try { raw.recycle() } catch (_: Exception) {}
+                }
+                if (thumb != null) {
+                    runOnUiThread {
+                        if (isDestroyedFlag) {
+                            try { thumb.recycle() } catch (_: Exception) {}
+                            return@runOnUiThread
+                        }
+                        tabThumbnails.put(tabId, thumb)
+                        if (refreshOverlayWhenReady && tabsOverlay?.visibility == View.VISIBLE) {
+                            refreshTabsOverlayList()
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     private fun openTabsOverlay() {
         closeFindBar()
+        captureActiveTabThumbnail(force = true, refreshOverlayWhenReady = true)
         if (tabsOverlay == null) buildTabsOverlay()
         tabsCategory = if (activeTab?.isPrivate == true) TabsCategory.PRIVATE else TabsCategory.NORMAL
         refreshTabsOverlayList()
@@ -3672,23 +3770,37 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
                 selectTabById(tab.id)
             }
 
-            val tile = if (tab.isPrivate) ImageView(context).apply {
-                setImageResource(R.drawable.ic_private)
-                setColorFilter(pal.textMuted)
-                scaleType = ImageView.ScaleType.FIT_CENTER
-                val inset = dp(if (isGrid) 24 else 10)
-                setPadding(inset, inset, inset, inset)
-            } else TextView(context).apply {
-                text = displayHost(tab.url.orEmpty()).take(1).uppercase()
-                textSize = if (isGrid) 31f else 17f
-                gravity = Gravity.CENTER
-                setTextColor(pal.textPrimary)
+            val thumb = if (tab.isPrivate) null else tabThumbnails.get(tab.id)?.takeUnless { it.isRecycled }
+            val tile: View = when {
+                tab.isPrivate -> ImageView(context).apply {
+                    setImageResource(R.drawable.ic_private)
+                    setColorFilter(pal.textMuted)
+                    scaleType = ImageView.ScaleType.FIT_CENTER
+                    val inset = dp(if (isGrid) 24 else 10)
+                    setPadding(inset, inset, inset, inset)
+                }
+                thumb != null -> ImageView(context).apply {
+                    setImageBitmap(thumb)
+                    scaleType = ImageView.ScaleType.CENTER_CROP
+                    clipToOutline = true
+                    outlineProvider = object : android.view.ViewOutlineProvider() {
+                        override fun getOutline(v: View, outline: android.graphics.Outline) {
+                            outline.setRoundRect(0, 0, v.width, v.height, dp(12).toFloat())
+                        }
+                    }
+                }
+                else -> TextView(context).apply {
+                    text = displayHost(tab.url.orEmpty()).take(1).uppercase()
+                    textSize = if (isGrid) 31f else 17f
+                    gravity = Gravity.CENTER
+                    setTextColor(pal.textPrimary)
+                }
             }
             tile.background = GradientDrawable().apply {
                 setColor(pal.sheetBase)
                 cornerRadius = dp(12).toFloat()
             }
-            addView(tile, LinearLayout.LayoutParams(if (isGrid) -1 else dp(44), dp(if (isGrid) 98 else 44)).apply {
+            addView(tile, LinearLayout.LayoutParams(if (isGrid) -1 else dp(44), dp(if (isGrid) 110 else 44)).apply {
                 if (isGrid) bottomMargin = dp(8) else marginEnd = dp(10)
             })
             val topRow = LinearLayout(context).apply {
@@ -3832,7 +3944,14 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
         runOnUiThread {
             if (isDestroyedFlag) return@runOnUiThread
             tabProgress[tabId] = progress
-            if (progress >= 100 && activeTab?.id == tabId && tabId !in homeTabs) geckoHost.scanAutofill()
+            if (progress >= 100 && activeTab?.id == tabId && tabId !in homeTabs) {
+                geckoHost.scanAutofill()
+                geckoContainer.postDelayed({
+                    if (!isDestroyedFlag && activeTab?.id == tabId && tabId !in homeTabs) {
+                        captureActiveTabThumbnail(force = false)
+                    }
+                }, 450L)
+            }
             if (progress >= 100 && refreshingTab == tabId) {
                 if (activeTab?.isPrivate == false) android.util.Log.i("QuellDiag", "refresh: page stopped")
                 finishRefresh()
