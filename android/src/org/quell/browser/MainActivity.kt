@@ -179,6 +179,8 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
     private val storePages = mutableMapOf<Long, StorePage>()
     private val replacedStoreKeys = mutableMapOf<Long, String>()
     private val translatedTabs = mutableMapOf<Long, String>()
+    private val dismissedTranslateBar = mutableSetOf<Long>()
+    private lateinit var translateBar: LinearLayout
     private data class LoginForm(val origin: String, val webTab: Int, val docKey: String, val stage: String)
     private val autofillFormOrigins = mutableMapOf<Long, LoginForm>()
     private var selectedForm: LoginForm? = null
@@ -433,6 +435,8 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
                 }
                 if (geckoHost.startPageTranslation(targetLang)) {
                     translatedTabs[tab.id] = targetLang
+                    dismissedTranslateBar.remove(tab.id)
+                    syncTranslateBar()
                     Toast.makeText(this@MainActivity, "Переводим страницу…", Toast.LENGTH_SHORT).show()
                 } else {
                     Toast.makeText(this@MainActivity, "Переводчик ещё запускается, попробуйте снова", Toast.LENGTH_SHORT).show()
@@ -442,6 +446,8 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
                 val tab = activeTab ?: return
                 geckoHost.restorePageTranslation()
                 translatedTabs.remove(tab.id)
+                dismissedTranslateBar.remove(tab.id)
+                syncTranslateBar()
                 Toast.makeText(this@MainActivity, "Показан оригинал", Toast.LENGTH_SHORT).show()
             }
             override fun currentTabTranslatedLang(): String? = activeTab?.id?.let { translatedTabs[it] }
@@ -791,6 +797,7 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
         downloadExecutor.shutdownNow()
         translateExecutor.shutdownNow()
         translatedTabs.clear()
+        dismissedTranslateBar.clear()
         if (::core.isInitialized) core.close()
         cachedWallpaperBitmap = null
         tabThumbnails.evictAll()
@@ -1749,6 +1756,13 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
             lp.rightMargin = rightInsetPx + pad12
             autofillBar.layoutParams = lp
         }
+        if (::translateBar.isInitialized && translateBar.visibility == View.VISIBLE) {
+            val lp = translateBar.layoutParams as FrameLayout.LayoutParams
+            lp.bottomMargin = maxOf(imeInsetPx, geckoLp.bottomMargin) + dp(8)
+            lp.leftMargin = leftInsetPx + pad12
+            lp.rightMargin = rightInsetPx + pad12
+            translateBar.layoutParams = lp
+        }
         topBar.layoutParams = topLp
         pageProgress.layoutParams = progLp
         bottomDock.layoutParams = dockLp
@@ -2223,6 +2237,64 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
             if (geckoIdx >= 0) geckoIdx + 1 else -1,
             FrameLayout.LayoutParams(-2, dp(48), Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL)
         )
+        translateBar = LinearLayout(this).apply {
+            visibility = View.GONE
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            filterTouchesWhenObscured = true
+            elevation = dp(8).toFloat()
+            val icon = ImageView(this@MainActivity).apply {
+                setImageResource(R.drawable.ic_globe)
+                layoutParams = LinearLayout.LayoutParams(dp(16), dp(16)).apply { marginEnd = dp(8) }
+            }
+            val langLabel = TextView(this@MainActivity).apply {
+                text = "Перевод"
+                textSize = 13f
+                isSingleLine = true
+                paint.isFakeBoldText = true
+                gravity = Gravity.CENTER_VERTICAL
+                setPaddingRelative(0, 0, dp(10), 0)
+                layoutParams = LinearLayout.LayoutParams(-2, -1)
+                setOnClickListener { overlays.openPanel(QuellOverlays.PanelTab.TRANSLATE) }
+            }
+            val origBtn = TextView(this@MainActivity).apply {
+                text = "Оригинал"
+                textSize = 13f
+                isSingleLine = true
+                paint.isFakeBoldText = true
+                gravity = Gravity.CENTER
+                setPaddingRelative(dp(10), 0, dp(10), 0)
+                layoutParams = LinearLayout.LayoutParams(-2, -1)
+                setOnClickListener {
+                    val tab = activeTab ?: return@setOnClickListener
+                    geckoHost.restorePageTranslation()
+                    translatedTabs.remove(tab.id)
+                    dismissedTranslateBar.remove(tab.id)
+                    syncTranslateBar()
+                    Toast.makeText(this@MainActivity, "Показан оригинал", Toast.LENGTH_SHORT).show()
+                }
+            }
+            val dismiss = TextView(this@MainActivity).apply {
+                text = "×"
+                contentDescription = "Скрыть панель перевода"
+                textSize = 19f
+                gravity = Gravity.CENTER
+                layoutParams = LinearLayout.LayoutParams(dp(42), dp(48))
+                setOnClickListener {
+                    activeTab?.id?.let { dismissedTranslateBar.add(it) }
+                    syncTranslateBar()
+                }
+            }
+            addView(icon)
+            addView(langLabel)
+            addView(origBtn)
+            addView(dismiss)
+        }
+        rootContainer.addView(
+            translateBar,
+            if (geckoIdx >= 0) geckoIdx + 1 else -1,
+            FrameLayout.LayoutParams(-2, dp(48), Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL)
+        )
         val spinnerIcon = ImageView(this).apply {
             setImageResource(R.drawable.ic_reload)
             scaleType = ImageView.ScaleType.CENTER_INSIDE
@@ -2686,6 +2758,52 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
                 autofillBar.alpha = 0f
                 autofillBar.translationY = dp(6).toFloat()
                 autofillBar.animate().alpha(1f).translationY(0f)
+                    .setInterpolator(android.view.animation.DecelerateInterpolator())
+                    .setDuration(160L).start()
+            }
+            applyChromeInsets()
+        }
+        syncTranslateBar()
+    }
+
+    private fun syncTranslateBar() {
+        if (!::translateBar.isInitialized || isDestroyedFlag) return
+        val tab = activeTab
+        val lang = tab?.id?.let { translatedTabs[it] }
+        val autofillVisible = ::autofillBar.isInitialized && autofillBar.visibility == View.VISIBLE
+        val storeVisible = ::installButton.isInitialized && installButton.visibility == View.VISIBLE
+        val show = tab != null && lang != null &&
+            tab.id !in homeTabs &&
+            tab.id !in dismissedTranslateBar &&
+            !autofillVisible && !storeVisible &&
+            !isFullScreen && imeInsetPx == 0 &&
+            bottomDock.visibility == View.VISIBLE &&
+            findBar?.visibility != View.VISIBLE
+        val changed = show != (translateBar.visibility == View.VISIBLE)
+        translateBar.visibility = if (show) View.VISIBLE else View.GONE
+        if (show) {
+            val pal = palette()
+            val surface = GradientDrawable().apply {
+                cornerRadius = dp(12).toFloat()
+                setColor(pal.sheetBase)
+                setStroke(dp(1), pal.dividerStrong)
+            }
+            translateBar.background = android.graphics.drawable.InsetDrawable(surface, 0, dp(4), 0, dp(4))
+            translateBar.setPaddingRelative(dp(12), 0, 0, 0)
+            (translateBar.getChildAt(0) as? ImageView)?.setColorFilter(pal.textPrimary)
+            (translateBar.getChildAt(1) as? TextView)?.apply {
+                setTextColor(pal.textPrimary)
+                text = "Перевод · ${lang!!.uppercase(java.util.Locale.ROOT)}"
+            }
+            (translateBar.getChildAt(2) as? TextView)?.setTextColor(pal.accent)
+            (translateBar.getChildAt(3) as? TextView)?.setTextColor(pal.textMuted)
+        }
+        if (changed) {
+            translateBar.animate().cancel()
+            if (show) {
+                translateBar.alpha = 0f
+                translateBar.translationY = dp(6).toFloat()
+                translateBar.animate().alpha(1f).translationY(0f)
                     .setInterpolator(android.view.animation.DecelerateInterpolator())
                     .setDuration(160L).start()
             }
@@ -3255,6 +3373,7 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
         storePages.remove(tabId)
         replacedStoreKeys.remove(tabId)
         translatedTabs.remove(tabId)
+        dismissedTranslateBar.remove(tabId)
         autofillFormOrigins.remove(tabId)
         dismissedAutofill.remove(tabId)
         tabScrollY.remove(tabId)
@@ -3902,9 +4021,19 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
             val isWeb = url.startsWith("http://", ignoreCase = true) ||
                 url.startsWith("https://", ignoreCase = true)
             if (!isWeb) {
+                // Ignore GeckoView's initial transient "about:blank" callback when we already have a real web URL
+                if (url.equals("about:blank", ignoreCase = true)) {
+                    val existing = tabUrls[tabId]
+                    if (!existing.isNullOrEmpty() &&
+                        (existing.startsWith("http://", ignoreCase = true) || existing.startsWith("https://", ignoreCase = true))
+                    ) {
+                        return@runOnUiThread
+                    }
+                }
                 val isExtPage = url.startsWith("moz-extension://", ignoreCase = true)
                 autofillFormOrigins.remove(tabId)
                 translatedTabs.remove(tabId)
+                dismissedTranslateBar.remove(tabId)
                 if (isExtPage) {
                     tabUrls[tabId] = url
                 } else {
@@ -3939,6 +4068,7 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
             } else {
                 tabTitles.remove(tabId)
                 translatedTabs.remove(tabId)
+                dismissedTranslateBar.remove(tabId)
                 ""
             }
             tabUrls[tabId] = url
@@ -4999,15 +5129,21 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
             if (isDestroyedFlag) return@runOnUiThread
             val tabId = activeTab?.id
             if (ok && count > 0) {
-                if (tabId != null) translatedTabs[tabId] = targetLang
+                if (tabId != null) {
+                    translatedTabs[tabId] = targetLang
+                    dismissedTranslateBar.remove(tabId)
+                }
+                syncTranslateBar()
                 android.util.Log.i("QuellDiag", "translate: ok count=$count lang=$targetLang")
-                Toast.makeText(this, "Переведено фрагментов: $count", Toast.LENGTH_SHORT).show()
+                Toast.makeText(this, "Страница переведена", Toast.LENGTH_SHORT).show()
             } else if (ok) {
                 if (tabId != null) translatedTabs.remove(tabId)
+                syncTranslateBar()
                 android.util.Log.i("QuellDiag", "translate: ok count=0 lang=$targetLang")
-                Toast.makeText(this, "Не найдено текста для перевода", Toast.LENGTH_SHORT).show()
+                Toast.makeText(this, "Страница уже на выбранном языке", Toast.LENGTH_SHORT).show()
             } else {
                 if (tabId != null) translatedTabs.remove(tabId)
+                syncTranslateBar()
                 android.util.Log.i("QuellDiag", "translate: failed count=$count lang=$targetLang")
                 Toast.makeText(this, "Не удалось перевести страницу", Toast.LENGTH_SHORT).show()
             }

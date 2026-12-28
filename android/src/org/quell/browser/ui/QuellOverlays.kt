@@ -599,7 +599,7 @@ class QuellOverlays(
                                 subtitle = "Мгновенно вернуть исходный текст страницы",
                                 pillText = "Оригинал",
                                 onClick = {
-                                    hidePanel()
+                                    closeAll()
                                     callbacks.onRestorePageTranslation()
                                 }
                             )
@@ -617,7 +617,7 @@ class QuellOverlays(
                             pillText = "Перевести",
                             onClick = {
                                 val startInline = {
-                                    hidePanel()
+                                    closeAll()
                                     callbacks.onTranslatePageInline(savedLang)
                                 }
                                 if (isPriv) {
@@ -653,7 +653,12 @@ class QuellOverlays(
                                             try { core.setTranslateTarget(chosen) } catch (_: Exception) {}
                                         }
                                         d.dismiss()
-                                        refreshPanel()
+                                        if (activeTranslated != null && !isPriv) {
+                                            closeAll()
+                                            callbacks.onTranslatePageInline(chosen)
+                                        } else {
+                                            refreshPanel()
+                                        }
                                     }
                                     .setNegativeButton("Отмена", null)
                                     .create()
@@ -673,7 +678,7 @@ class QuellOverlays(
                                     val target = "https://translate.google.com/translate?sl=auto&tl=" +
                                         android.net.Uri.encode(savedLang) + "&u=" +
                                         android.net.Uri.encode(translateUrl)
-                                    hidePanel()
+                                    closeAll()
                                     callbacks.onOpenUrl(target)
                                 }
                                 if (isPriv) {

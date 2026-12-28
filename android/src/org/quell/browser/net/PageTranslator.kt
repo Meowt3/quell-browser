@@ -1,7 +1,6 @@
 package org.quell.browser.net
 
 import org.json.JSONArray
-import org.json.JSONObject
 import org.quell.browser.core.BrowserCore
 import java.io.ByteArrayOutputStream
 import java.net.URL
@@ -9,13 +8,13 @@ import java.util.Locale
 import javax.net.ssl.HttpsURLConnection
 
 /**
- * Executes Rust-planned translation batches strictly over HTTPS (no cookies, no referrer)
- * and feeds raw GTX JSON responses back into Rust for whitespace-preserving parsing & LRU caching.
+ * Executes Rust-planned translation POST batches strictly over HTTPS (no cookies, no referrer)
+ * and feeds raw GTX JSON responses back into Rust for `<div id="K">` extraction & LRU caching.
  */
 object PageTranslator {
     private const val MAX_RESPONSE_BYTES = 512 * 1024
     private const val CONNECT_TIMEOUT_MS = 8_000
-    private const val READ_TIMEOUT_MS = 12_000
+    private const val READ_TIMEOUT_MS = 15_000
 
     data class BatchResult(
         val translations: JSONArray,
@@ -42,9 +41,10 @@ object PageTranslator {
             for (i in 0 until batches.length()) {
                 val batch = batches.getJSONObject(i)
                 val urlStr = batch.optString("url")
+                val bodyStr = batch.optString("body")
                 val items = batch.optJSONArray("items") ?: continue
                 if (urlStr.isEmpty() || items.length() == 0) continue
-                val rawJson = fetchGtx(urlStr) ?: continue
+                val rawJson = fetchGtx(urlStr, bodyStr) ?: continue
                 val applied = core.applyTranslationResponse(
                     targetLang = plan.optString("target_lang", targetLang),
                     items = items,
@@ -64,7 +64,7 @@ object PageTranslator {
         return BatchResult(out, detected)
     }
 
-    private fun fetchGtx(rawUrl: String): String? {
+    private fun fetchGtx(rawUrl: String, formBody: String): String? {
         val parsed = runCatching { URL(rawUrl) }.getOrNull() ?: return null
         if (!parsed.protocol.equals("https", ignoreCase = true)) return null
         if (parsed.host.lowercase(Locale.ROOT) != "translate.googleapis.com") return null
@@ -77,6 +77,14 @@ object PageTranslator {
             conn.useCaches = false
             conn.setRequestProperty("Accept", "application/json, text/plain, */*")
             conn.setRequestProperty("User-Agent", "Mozilla/5.0 (Android 14; Mobile) Gecko/162.0 Firefox/162.0")
+            if (formBody.isNotEmpty()) {
+                val payload = formBody.toByteArray(Charsets.UTF_8)
+                conn.requestMethod = "POST"
+                conn.doOutput = true
+                conn.setRequestProperty("Content-Type", "application/x-www-form-urlencoded; charset=utf-8")
+                conn.setFixedLengthStreamingMode(payload.size)
+                conn.outputStream.use { os -> os.write(payload) }
+            }
             if (conn.responseCode != HttpsURLConnection.HTTP_OK) return null
             val out = ByteArrayOutputStream()
             conn.inputStream.use { input ->
