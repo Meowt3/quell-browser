@@ -49,11 +49,13 @@ echo "=== [3/6] Bootstrapping Mozilla Android toolchain (NDK/SDK/Rust/Clang) ===
 cd "$SRC_DIR"
 export MOZCONFIG="$SRC_DIR/mozconfig"
 export PATH="$HOME/.cargo/bin:$PATH"
-./mach --no-interactive bootstrap --application-choice=geckoview_android --no-system-changes || \
-  ./mach --no-interactive bootstrap --application-choice=geckoview_android
+./mach --no-interactive bootstrap --application-choice="GeckoView/Firefox for Android" --no-system-changes || \
+  ./mach --no-interactive bootstrap --application-choice=mobile_android --no-system-changes || \
+  ./mach --no-interactive bootstrap --application-choice="GeckoView/Firefox for Android"
 
 echo "=== [4/6] Building & packaging GeckoView Lite (arm64-v8a) ==="
-./mach build
+export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-$(nproc)}"
+./mach build -j"$(nproc)"
 ./mach package
 ./mach android archive-geckoview
 
