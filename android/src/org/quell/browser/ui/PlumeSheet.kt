@@ -90,6 +90,12 @@ internal class PlumeSheet(
     private fun coloredIcon(res: Int, size: Int = 22) = ImageView(context).apply {
         setImageResource(res)
         scaleType = ImageView.ScaleType.FIT_CENTER
+        clipToOutline = true
+        outlineProvider = object : ViewOutlineProvider() {
+            override fun getOutline(v: View, outline: Outline) {
+                outline.setRoundRect(0, 0, v.width, v.height, dpf(5))
+            }
+        }
         layoutParams = LinearLayout.LayoutParams(dp(size), dp(size))
     }
     private fun bitmapIcon(bmp: Bitmap, size: Int = 22) = ImageView(context).apply {

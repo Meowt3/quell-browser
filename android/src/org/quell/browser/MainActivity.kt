@@ -2460,17 +2460,24 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
         val prefs = core.preferences()
         val engId = if (activeTab?.isPrivate == true) prefs.privateEngine else prefs.engine
         val res = searchEngineIconRes(engId)
-        if (::btnEnginePicker.isInitialized) {
-            (btnEnginePicker.getChildAt(0) as? ImageView)?.apply {
-                clearColorFilter()
-                setImageResource(res)
+        val roundIcon: (ImageView) -> Unit = { iv ->
+            iv.clearColorFilter()
+            iv.setImageResource(res)
+            iv.scaleType = ImageView.ScaleType.FIT_CENTER
+            if (!iv.clipToOutline) {
+                iv.clipToOutline = true
+                iv.outlineProvider = object : android.view.ViewOutlineProvider() {
+                    override fun getOutline(v: View, outline: android.graphics.Outline) {
+                        outline.setRoundRect(0, 0, v.width, v.height, dp(6).toFloat())
+                    }
+                }
             }
         }
+        if (::btnEnginePicker.isInitialized) {
+            (btnEnginePicker.getChildAt(0) as? ImageView)?.let(roundIcon)
+        }
         if (::searchCapsule.isInitialized) {
-            (searchCapsule.getChildAt(0) as? ImageView)?.apply {
-                clearColorFilter()
-                setImageResource(res)
-            }
+            (searchCapsule.getChildAt(0) as? ImageView)?.let(roundIcon)
         }
     }
 
