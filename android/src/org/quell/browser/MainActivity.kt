@@ -184,6 +184,14 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
     private val backHomeTabs = mutableSetOf<Long>()
     private val storePages = mutableMapOf<Long, StorePage>()
     private val replacedStoreKeys = mutableMapOf<Long, String>()
+    private var storeFallbackReadyKey: String? = null
+    private var storeFallbackPendingKey: String? = null
+    private val storeFallbackTimer = Runnable {
+        if (isDestroyedFlag) return@Runnable
+        storeFallbackReadyKey = storeFallbackPendingKey
+        storeFallbackPendingKey = null
+        syncInstallButton(pushState = false)
+    }
     private val translatedTabs = mutableMapOf<Long, String>()
     private val dismissedTranslateBar = mutableSetOf<Long>()
     private lateinit var translateBar: LinearLayout
@@ -843,6 +851,7 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
 
     override fun onDestroy() {
         isDestroyedFlag = true
+        if (::rootContainer.isInitialized) rootContainer.removeCallbacks(storeFallbackTimer)
         cancelFill()
         resetPageGestures()
         flushShieldCounter()
@@ -2285,7 +2294,22 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
         val listing = currentListing()
         if (pushState) pushCurrentStoreState(listing)
         val inPageReplaced = tab != null && listing != null && replacedStoreKeys[tab.id] == listing.key
-        val show = listing != null && !inPageReplaced && !isFullScreen && bottomDock.visibility == View.VISIBLE &&
+        val loading = tab != null && (tabProgress[tab.id] ?: 100) < 100
+        if (listing == null || inPageReplaced) {
+            rootContainer.removeCallbacks(storeFallbackTimer)
+            storeFallbackPendingKey = null
+            storeFallbackReadyKey = null
+        } else if (loading) {
+            rootContainer.removeCallbacks(storeFallbackTimer)
+            storeFallbackPendingKey = null
+            if (storeFallbackReadyKey != listing.key) storeFallbackReadyKey = null
+        } else if (storeFallbackReadyKey != listing.key && storeFallbackPendingKey != listing.key) {
+            rootContainer.removeCallbacks(storeFallbackTimer)
+            storeFallbackPendingKey = listing.key
+            rootContainer.postDelayed(storeFallbackTimer, 1800L)
+        }
+        val allowFallback = listing != null && !loading && storeFallbackReadyKey == listing.key
+        val show = allowFallback && !inPageReplaced && !isFullScreen && bottomDock.visibility == View.VISIBLE &&
             findBar?.visibility != View.VISIBLE && imeInsetPx == 0
         val changed = show != (installButton.visibility == View.VISIBLE)
         installButton.visibility = if (show) View.VISIBLE else View.GONE
@@ -4479,6 +4503,7 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
             tabProgress[tabId] = progress
             if (progress >= 100 && activeTab?.id == tabId && tabId !in homeTabs) {
                 geckoHost.scanAutofill()
+                syncInstallButton(pushState = false)
                 geckoContainer.postDelayed({
                     if (!isDestroyedFlag && activeTab?.id == tabId && tabId !in homeTabs) {
                         captureActiveTabThumbnail(force = false)

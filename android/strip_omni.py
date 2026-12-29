@@ -140,6 +140,14 @@ TRANSLATIONS_PARENT_STUB = (
 )
 
 
+def patch_app_constants(raw: bytes) -> bytes:
+    txt = raw.decode("utf-8", errors="replace")
+    # Unlock xpinstall.signatures.required=false (matching GeckoView Nightly) so
+    # locally converted Chrome Web Store CRX3->XPI extensions and sideloaded XPIs install.
+    txt = txt.replace("MOZ_REQUIRE_SIGNING: true,", "MOZ_REQUIRE_SIGNING: false,")
+    return txt.encode("utf-8")
+
+
 def patch_geckoview_navigation(raw: bytes) -> bytes:
     txt = raw.decode("utf-8", errors="replace")
     needle = "    lazy.TranslationsParent.onLocationChange(\n"
@@ -192,6 +200,8 @@ def main() -> int:
                 payload = filter_chrome_manifest(payload)
             elif name == "components/components.manifest":
                 payload = filter_components_manifest(payload)
+            elif name == "modules/AppConstants.sys.mjs":
+                payload = patch_app_constants(payload)
             elif name == "modules/GeckoViewNavigation.sys.mjs":
                 payload = patch_geckoview_navigation(payload)
             zi = zipfile.ZipInfo(name, date_time=(2025, 1, 1, 0, 0, 0))

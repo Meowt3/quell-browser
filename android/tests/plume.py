@@ -108,6 +108,7 @@ assert 'activeDialogs.add(dlg)' not in activity
 assert 'core.listTabs(includePrivate = priv, sitesOnly = false)' in activity
 assert 'onHistoryStateChange' in (src / 'gecko/GeckoHost.kt').read_text()
 assert 'TranslationsParent.sys.mjs' in (Path(__file__).resolve().parents[1] / 'strip_omni.py').read_text()
+assert 'MOZ_REQUIRE_SIGNING: false,' in (Path(__file__).resolve().parents[1] / 'strip_omni.py').read_text()
 popup = activity.split('override fun onClosePopupTabRequest(',1)[1].split('override fun onExternalScheme',1)[0]
 assert 'activeTab?.id == tabId' in popup and popup.index('returnToOpener()') < popup.index('closeTabById(tabId)')
 # A late scroll callback must not shift the viewport under a stationary finger.
