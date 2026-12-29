@@ -33,6 +33,8 @@ open class PasswordActivity : Activity() {
     private var expires = 0L
     private var autofillToken: String? = null
     private var autofillOrigin: String? = null
+    private var saveToken: String? = null
+    private var saveOrigin: String? = null
     @Volatile private var generation = 0
     private val transferStream = java.util.concurrent.atomic.AtomicReference<java.io.OutputStream?>()
     private val vault by lazy { Vault(applicationContext) }
@@ -45,14 +47,25 @@ open class PasswordActivity : Activity() {
         if (this !is AutofillActivity) window.setBackgroundDrawableResource(android.R.color.black)
         if (state != null) { finish(); return }
         if (this is AutofillActivity) {
-            val token = intent.getStringExtra(EXTRA_TOKEN)
-            val expected = AutofillBridge.expect(token)
-            if (token == null || expected == null) {
-                finish()
-                return
+            val sToken = intent.getStringExtra(EXTRA_SAVE_TOKEN)
+            if (sToken != null) {
+                val sOrigin = AutofillBridge.expectSave(sToken)
+                if (sOrigin == null) {
+                    finish()
+                    return
+                }
+                saveToken = sToken
+                saveOrigin = sOrigin
+            } else {
+                val token = intent.getStringExtra(EXTRA_TOKEN)
+                val expected = AutofillBridge.expect(token)
+                if (token == null || expected == null) {
+                    finish()
+                    return
+                }
+                autofillToken = token
+                autofillOrigin = expected.second
             }
-            autofillToken = token
-            autofillOrigin = expected.second
         }
         authenticate()
     }
@@ -84,6 +97,7 @@ open class PasswordActivity : Activity() {
 
     override fun onDestroy() {
         autofillToken?.let { AutofillBridge.cancel(it) }
+        saveToken?.let { AutofillBridge.cancelSave(it) }
         super.onDestroy()
     }
 
@@ -93,6 +107,7 @@ open class PasswordActivity : Activity() {
         val prompt = if (km.isDeviceSecure) km.createConfirmDeviceCredentialIntent(
             "Пароли Quell",
             when {
+                saveOrigin != null -> "Сохранить пароль для $saveOrigin"
                 autofillOrigin != null -> "Автозаполнение для ${autofillOrigin}"
                 operation == EXPORT -> "Подтвердите экспорт незашифрованного CSV"
                 else -> "Подтвердите доступ"
@@ -100,6 +115,7 @@ open class PasswordActivity : Activity() {
         ) else null
         if (prompt == null) {
             autofillToken?.let { AutofillBridge.cancel(it) }
+            saveToken?.let { AutofillBridge.cancelSave(it) }
             message("Для доступа к паролям настройте блокировку экрана")
             finish()
         } else launch(prompt, AUTH)
@@ -119,7 +135,12 @@ open class PasswordActivity : Activity() {
         super.onActivityResult(requestCode, resultCode, data)
         if (pending != requestCode || isFinishing) return
         pending = 0
-        if (resultCode != RESULT_OK) { autofillToken?.let { AutofillBridge.cancel(it) }; finish(); return }
+        if (resultCode != RESULT_OK) {
+            autofillToken?.let { AutofillBridge.cancel(it) }
+            saveToken?.let { AutofillBridge.cancelSave(it) }
+            finish()
+            return
+        }
         if (requestCode != AUTH) {
             val uri = data?.data
             if (uri?.scheme != "content" || uri.authority.isNullOrEmpty() || uri.userInfo != null ||
@@ -141,6 +162,11 @@ open class PasswordActivity : Activity() {
         operation = 0
         work("Не удалось открыть хранилище. Проверьте блокировку экрана.", { vault.read() }) {
             rows = it
+            val sToken = saveToken
+            if (sToken != null) {
+                commitSavedPassword(sToken, it)
+                return@work
+            }
             val origin = autofillOrigin
             val token = autofillToken
             if (origin != null && token != null) {
@@ -150,6 +176,52 @@ open class PasswordActivity : Activity() {
             render()
             if (uri != null && op == IMPORT) importCsv(uri)
             if (uri != null && op == EXPORT) exportCsv(uri)
+        }
+    }
+
+    private fun commitSavedPassword(token: String, existing: List<Login>) {
+        saveToken = null
+        val grant = AutofillBridge.consumeSave(token)
+        if (grant == null) {
+            message("Запрос на сохранение истёк")
+            finish()
+            return
+        }
+        val entry = try {
+            Csv.login(grant.origin, grant.user, grant.passwordString())
+        } catch (_: Exception) {
+            null
+        } finally {
+            grant.wipe()
+        }
+        if (entry == null) {
+            message("Некорректные данные пароля")
+            finish()
+            return
+        }
+        val sameIdx = existing.indexOfFirst { it.origin == entry.origin && it.user == entry.user }
+        if (sameIdx >= 0 && existing[sameIdx].password == entry.password) {
+            message("Пароль уже сохранён")
+            setResult(RESULT_OK)
+            finish()
+            return
+        }
+        val next = if (sameIdx >= 0) {
+            existing.mapIndexed { idx, row -> if (idx == sameIdx) entry else row }
+        } else {
+            if (existing.size >= 5000) {
+                message("Достигнут лимит в 5000 записей")
+                finish()
+                return
+            }
+            existing + entry
+        }
+        val msg = if (sameIdx >= 0) "Пароль обновлён" else "Пароль сохранён"
+        work("Не удалось сохранить пароль", { vault.write(next) }) {
+            rows = next
+            message(msg)
+            setResult(RESULT_OK)
+            finish()
         }
     }
 
@@ -643,6 +715,7 @@ open class PasswordActivity : Activity() {
 
     companion object {
         const val EXTRA_TOKEN = "token"
+        const val EXTRA_SAVE_TOKEN = "save_token"
         private const val AUTH = 51
         private const val IMPORT = 52
         private const val EXPORT = 53

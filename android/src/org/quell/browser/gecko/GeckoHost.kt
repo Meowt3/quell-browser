@@ -103,6 +103,7 @@ class GeckoHost(
         fun onStoreInstallClick(pageUrl: String, action: String, isPrivate: Boolean)
         fun onAutofillFormState(origin: String, webTab: Int, docKey: String, stage: String, focused: Boolean, isPrivate: Boolean) {}
         fun onAutofillResult(request: String, status: String, isPrivate: Boolean) {}
+        fun onAutofillSaveCandidate(origin: String, username: String, password: String, isPrivate: Boolean) {}
         fun onScrollChanged(tabId: Long, scrollY: Int) {}
         fun onClosePopupTabRequest(tabId: Long) {}
         fun onTranslateBatch(reqId: String, targetLang: String, segments: JSONArray, isPrivate: Boolean) {}
@@ -1953,6 +1954,19 @@ class GeckoHost(
                                                         obj.optString("status"),
                                                         obj.optBoolean("isPrivate")
                                                     )
+                                                }
+                                                "autofill_save_candidate" -> {
+                                                    if (obj.opt("isPrivate") != false) return
+                                                    val origin = obj.optString("origin")
+                                                    val password = obj.optString("password")
+                                                    if (origin.isNotEmpty() && password.isNotEmpty() && password.length <= 512) {
+                                                        activeCallbacks?.onAutofillSaveCandidate(
+                                                            origin,
+                                                            obj.optString("username").take(256),
+                                                            password,
+                                                            false
+                                                        )
+                                                    }
                                                 }
                                                 "debug" -> {
                                                     val safe = stripControlsAndBidi(obj.optString("msg"), 240)

@@ -101,6 +101,84 @@ internal object AutofillBridge {
         return Grant(cur.tabId, cur.isPrivate, cur.origin, user, pass)
     }
 
+    class SaveGrant(
+        val origin: String,
+        val user: String,
+        private val passChars: CharArray
+    ) {
+        fun passwordString(): String = String(passChars)
+        fun wipe() {
+            passChars.fill('\u0000')
+        }
+    }
+
+    private class PendingSave(
+        val origin: String,
+        val user: String,
+        var passChars: CharArray?,
+        val expiresAt: Long
+    ) {
+        fun clear() {
+            passChars?.fill('\u0000')
+            passChars = null
+        }
+    }
+
+    private var activeSaveToken: String? = null
+    private var activePendingSave: PendingSave? = null
+
+    @Synchronized
+    fun beginSave(origin: String, user: String, passChars: CharArray): String {
+        activePendingSave?.clear()
+        val raw = ByteArray(16)
+        rng.nextBytes(raw)
+        val token = buildString(32) {
+            for (b in raw) {
+                val v = b.toInt() and 0xFF
+                append("0123456789abcdef"[v ushr 4])
+                append("0123456789abcdef"[v and 0x0F])
+            }
+        }
+        activeSaveToken = token
+        activePendingSave = PendingSave(origin, user, passChars.copyOf(), SystemClock.elapsedRealtime() + 90_000L)
+        return token
+    }
+
+    @Synchronized
+    fun expectSave(token: String?): String? {
+        val cur = activePendingSave ?: return null
+        if (token == null || token != activeSaveToken || SystemClock.elapsedRealtime() >= cur.expiresAt) {
+            cur.clear()
+            activeSaveToken = null
+            activePendingSave = null
+            return null
+        }
+        return cur.origin
+    }
+
+    @Synchronized
+    fun consumeSave(token: String?): SaveGrant? {
+        val cur = activePendingSave ?: return null
+        activePendingSave = null
+        val match = token != null && token == activeSaveToken
+        activeSaveToken = null
+        val pass = cur.passChars
+        if (!match || pass == null || SystemClock.elapsedRealtime() >= cur.expiresAt) {
+            cur.clear()
+            return null
+        }
+        return SaveGrant(cur.origin, cur.user, pass)
+    }
+
+    @Synchronized
+    fun cancelSave(token: String) {
+        if (token == activeSaveToken) {
+            activePendingSave?.clear()
+            activeSaveToken = null
+            activePendingSave = null
+        }
+    }
+
     @Synchronized
     fun cancel(token: String) {
         if (token == activeToken) {

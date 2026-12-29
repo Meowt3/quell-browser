@@ -211,6 +211,11 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
     private var pendingAutofillToken: String? = null
     private var pendingAutofillGrant: org.quell.browser.passwords.AutofillBridge.Grant? = null
     private var pendingAutofillExpiresAt: Long = 0L
+    private var pendingSavePasswordDialog: AlertDialog? = null
+    private var pendingSavePasswordChars: CharArray? = null
+    private var pendingSavePassView: TextView? = null
+    private var lastSavePromptOrigin: String? = null
+    private var lastSavePromptMs: Long = 0L
     private lateinit var autofillBar: LinearLayout
     private var cachedInstalledByStoreKey: Map<String, String> = emptyMap()
     private var cachedInstalledLegacyCrxIds: Set<String> = emptySet()
@@ -332,6 +337,7 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
     private var pendingPermCallback: ((Boolean) -> Unit)? = null
     @Volatile
     private var isDestroyedFlag: Boolean = false
+    private var isResumedFlag: Boolean = false
     private var isFullScreen: Boolean = false
     private var statusBarInsetPx: Int = 0
     private var navBarInsetPx: Int = 0
@@ -845,6 +851,7 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
 
     override fun onResume() {
         super.onResume()
+        isResumedFlag = true
         syncAutofillBar()
         // Wait for a fresh report from a visible document after device authentication.
         geckoHost.scanAutofill()
@@ -899,8 +906,19 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
         }
     }
 
+    private fun wipePendingSavePrompt() {
+        pendingSavePassView?.text = ""
+        pendingSavePassView = null
+        pendingSavePasswordChars?.fill('\u0000')
+        pendingSavePasswordChars = null
+        pendingSavePasswordDialog?.let { if (it.isShowing) it.dismiss() }
+        pendingSavePasswordDialog = null
+    }
+
     override fun onPause() {
+        isResumedFlag = false
         captureActiveTabThumbnail(force = true)
+        wipePendingSavePrompt()
         if (pendingAutofillToken == null) cancelFill()
         flushShieldCounter()
         super.onPause()
@@ -908,6 +926,7 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
 
     override fun onDestroy() {
         isDestroyedFlag = true
+        wipePendingSavePrompt()
         if (::rootContainer.isInitialized) rootContainer.removeCallbacks(storeFallbackTimer)
         cancelFill()
         resetPageGestures()
@@ -5647,6 +5666,147 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
                 return@runOnUiThread
             }
             handleStoreActionClick(tab.id, listing, action)
+        }
+    }
+
+    override fun onAutofillSaveCandidate(origin: String, username: String, password: String, isPrivate: Boolean) {
+        if (isPrivate || password.isEmpty() || password.length > 512) return
+        val passCopy = password.toCharArray()
+        runOnUiThread {
+            if (isDestroyedFlag || isFinishing || !isResumedFlag || activeTab?.isPrivate == true || activeTab?.id in homeTabs) {
+                passCopy.fill('\u0000')
+                return@runOnUiThread
+            }
+            val normOrigin = org.quell.browser.passwords.Vault.exactOrigin(origin)
+            if (normOrigin == null) {
+                passCopy.fill('\u0000')
+                return@runOnUiThread
+            }
+            val now = android.os.SystemClock.elapsedRealtime()
+            if (lastSavePromptOrigin == normOrigin && now - lastSavePromptMs < 4000L && pendingSavePasswordDialog?.isShowing == true) {
+                passCopy.fill('\u0000')
+                return@runOnUiThread
+            }
+            wipePendingSavePrompt()
+            lastSavePromptOrigin = normOrigin
+            lastSavePromptMs = now
+            pendingSavePasswordChars = passCopy
+
+            val pal = palette()
+            val hasExisting = vault.hasOrigin(normOrigin)
+            val cleanUser = GeckoHost.stripControlsAndBidi(username.trim(), 160)
+
+            val content = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(dp(20), dp(14), dp(20), dp(6))
+            }
+            content.addView(TextView(this).apply {
+                text = normOrigin
+                setTextColor(pal.textMuted)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+                setPadding(0, 0, 0, dp(10))
+            })
+            val userEdit = EditText(this).apply {
+                hint = t("Логин или e-mail", "Username or email")
+                setText(cleanUser)
+                isSingleLine = true
+                isSaveEnabled = false
+                inputType = InputType.TYPE_CLASS_TEXT or
+                    InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD or
+                    InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+                imeOptions = EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING or
+                    EditorInfo.IME_FLAG_NO_EXTRACT_UI
+                setTextColor(pal.textPrimary)
+                setHintTextColor(pal.textMuted)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f)
+                setPadding(dp(12), dp(10), dp(12), dp(10))
+                background = GradientDrawable().apply {
+                    setColor(pal.cardFill)
+                    cornerRadius = dp(12).toFloat()
+                    setStroke(dp(1), pal.dividerStrong)
+                }
+            }
+            content.addView(userEdit, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(10) })
+
+            val passRow = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(12), dp(10), dp(12), dp(10))
+                background = GradientDrawable().apply {
+                    setColor(pal.cardFill)
+                    cornerRadius = dp(12).toFloat()
+                    setStroke(dp(1), pal.dividerStrong)
+                }
+            }
+            var revealed = false
+            val passView = TextView(this).apply {
+                text = "•".repeat(passCopy.size.coerceIn(6, 16))
+                isSaveEnabled = false
+                setTextColor(pal.textPrimary)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f)
+                isSingleLine = true
+                ellipsize = TextUtils.TruncateAt.END
+                layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
+            }
+            pendingSavePassView = passView
+            val toggleBtn = TextView(this).apply {
+                text = t("Показать", "Show")
+                setTextColor(pal.accent)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+                setPadding(dp(10), dp(4), dp(2), dp(4))
+                setOnClickListener {
+                    val cur = pendingSavePasswordChars ?: return@setOnClickListener
+                    revealed = !revealed
+                    passView.text = if (revealed) String(cur) else "•".repeat(cur.size.coerceIn(6, 16))
+                    text = if (revealed) t("Скрыть", "Hide") else t("Показать", "Show")
+                }
+            }
+            passRow.addView(passView)
+            passRow.addView(toggleBtn)
+            content.addView(passRow)
+
+            val dlg = AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+                .setTitle(if (hasExisting) t("Сохранить или обновить пароль?", "Save or update password?") else t("Сохранить пароль?", "Save password?"))
+                .setView(content)
+                .setPositiveButton(t("Сохранить", "Save")) { _, _ ->
+                    val secret = pendingSavePasswordChars
+                    if (secret != null && secret.isNotEmpty()) {
+                        val chosenUser = userEdit.text?.toString().orEmpty().trim()
+                        val token = org.quell.browser.passwords.AutofillBridge.beginSave(
+                            normOrigin,
+                            chosenUser,
+                            secret
+                        )
+                        secret.fill('\u0000')
+                        pendingSavePasswordChars = null
+                        passView.text = ""
+                        val i = Intent(this, org.quell.browser.passwords.AutofillActivity::class.java)
+                            .putExtra(org.quell.browser.passwords.PasswordActivity.EXTRA_SAVE_TOKEN, token)
+                            .putExtra(org.quell.browser.passwords.AutofillActivity.EXTRA_THEME, themeConfig.theme)
+                        try {
+                            startActivity(i)
+                        } catch (_: Exception) {
+                            org.quell.browser.passwords.AutofillBridge.cancelSave(token)
+                            Toast.makeText(this, t("Не удалось открыть хранилище паролей", "Could not open password vault"), Toast.LENGTH_SHORT).show()
+                        }
+                    }
+                }
+                .setNegativeButton(t("Не сейчас", "Not now"), null)
+                .create()
+            dlg.window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+            dlg.window?.decorView?.filterTouchesWhenObscured = true
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                dlg.window?.decorView?.importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS
+            }
+            pendingSavePasswordDialog = dlg
+            trackUiDialog(dlg) {
+                passView.text = ""
+                if (pendingSavePassView === passView) pendingSavePassView = null
+                pendingSavePasswordChars?.fill('\u0000')
+                pendingSavePasswordChars = null
+                if (pendingSavePasswordDialog === dlg) pendingSavePasswordDialog = null
+            }
+            dlg.show()
         }
     }
 

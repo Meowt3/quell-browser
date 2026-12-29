@@ -10,6 +10,13 @@
     b => b.toString(16).padStart(2, "0")).join("");
   let lastStage = null;
   let scanTimer = null;
+  let lastAutofilled = null;
+  let lastEditedUser = "";
+  let lastEditedPwEl = null;
+  let lastEditedPwVal = "";
+  let lastReportedKey = "";
+  let lastReportedAt = 0;
+  let lastReportedClearTimer = null;
 
   function isUsableInput(el) {
     if (!el || el.nodeType !== 1 || el.tagName !== "INPUT") return false;
@@ -315,8 +322,150 @@
         !isUsableInput(pw) || pw.value || !sameTarget(pw) || detect().pw !== pw ||
         (user && username && user.value !== username) || wrongAccount(pw, username)) return no;
     setNativeValue(pw, msg.password);
-    return pw.value === msg.password ? {filled:true,status:"password"} : no;
+    if (pw.value === msg.password) {
+      if (!browser.extension.inIncognitoContext) {
+        lastAutofilled = { origin: location.origin, user: (user?.value || username || "").trim(), pw: msg.password };
+      }
+      lastEditedPwEl = null;
+      lastEditedPwVal = "";
+      return {filled:true,status:"password"};
+    }
+    return no;
   }
+
+  function isSaveIdentityCandidate(el) {
+    if (!el || el.tagName !== "INPUT") return false;
+    if (!["text", "email", "tel", "number"].includes(el.type)) return false;
+    const tokens = ac(el);
+    if (tokens.some(v => /^(?:one-time-code|new-password|current-password|cc-.*)$/.test(v)) ||
+        el.inputMode === "search" || el.closest('[role="search"],[role="searchbox"]') || el.name === "q") {
+      return false;
+    }
+    const hints = [el.name, el.id, el.placeholder, el.getAttribute("aria-label")].join(" ");
+    if (/(?:otp|verification|captcha|passcode|passw|парол|coupon|search|promo|cvv|cvc|card)/i.test(hints)) {
+      return false;
+    }
+    return true;
+  }
+
+  function scoreSaveIdentity(el) {
+    if (!isSaveIdentityCandidate(el)) return 0;
+    const tokens = ac(el);
+    const hints = [el.name, el.id, el.placeholder, el.getAttribute("aria-label")].join(" ");
+    if (tokens.includes("username") || /(?:username|user[_-]?id|identifier|логин|login)/i.test(hints)) return 4;
+    if (el.type === "email" || tokens.includes("email") || /(?:e-?mail|phone|account|почт|телефон)/i.test(hints)) return 3;
+    return 1;
+  }
+
+  function findSubmitUsername(pw) {
+    const scope = (pw && scopeOf(pw)) || document;
+    let bestEl = null, bestScore = 0;
+    for (const el of scope.querySelectorAll("input")) {
+      if (el === pw || el.type === "password" || el.type === "hidden") continue;
+      if (!isUsableInput(el)) continue;
+      const val = (el.value || "").trim();
+      if (!val || val.length > 256) continue;
+      const score = scoreSaveIdentity(el);
+      if (score > bestScore) {
+        bestScore = score;
+        bestEl = el;
+      }
+    }
+    // Prefer a remembered explicit identity from step 1 over a weak score=1 generic text field.
+    if (bestScore >= 3 && bestEl) return bestEl.value.trim().slice(0, 256);
+    if (lastEditedUser) return lastEditedUser.slice(0, 256);
+    return (bestEl ? bestEl.value.trim() : "").slice(0, 256);
+  }
+
+  function maybeOfferSave(formHint, fromPagehide = false) {
+    if (browser.extension.inIncognitoContext) return;
+    if (window.top !== window) return;
+    if (!fromPagehide && document.visibilityState !== "visible") return;
+    const scope = formHint || (lastEditedPwEl && scopeOf(lastEditedPwEl)) || document;
+    const pwInputs = Array.from(scope.querySelectorAll("input")).filter(el => el.type === "password" && el.value && isUsableInput(el));
+    const pwEl = (lastEditedPwEl && lastEditedPwEl.isConnected && lastEditedPwEl.value)
+      ? lastEditedPwEl
+      : (pwInputs.length ? pwInputs[pwInputs.length - 1] : null);
+    const password = (pwEl ? pwEl.value : lastEditedPwVal) || "";
+    if (!password || password.length > 512) return;
+    // Ignore one-time-code / PIN-only fields
+    if (pwEl && ac(pwEl).includes("one-time-code")) return;
+    const username = findSubmitUsername(pwEl);
+    if (lastAutofilled && lastAutofilled.origin === location.origin &&
+        lastAutofilled.pw === password && (!username || lastAutofilled.user === username)) {
+      return;
+    }
+    const key = location.origin + "\0" + username + "\0" + password;
+    const now = Date.now();
+    if (key === lastReportedKey && now - lastReportedAt < 10000) return;
+    lastReportedKey = key;
+    lastReportedAt = now;
+    if (lastReportedClearTimer) clearTimeout(lastReportedClearTimer);
+    lastReportedClearTimer = setTimeout(() => {
+      lastReportedKey = "";
+      lastReportedAt = 0;
+      lastReportedClearTimer = null;
+    }, 10500);
+    lastEditedPwEl = null;
+    lastEditedPwVal = "";
+    browser.runtime.sendMessage({
+      type: "autofill_save_candidate",
+      origin: location.origin,
+      username,
+      password
+    }).catch(() => {});
+  }
+
+  function trackUserInput(e) {
+    if (browser.extension.inIncognitoContext) return;
+    const el = e.target;
+    if (!el || el.tagName !== "INPUT") return;
+    if (el.type === "password") {
+      if (e.isTrusted && el.value) {
+        lastEditedPwEl = el;
+        lastEditedPwVal = el.value.slice(0, 512);
+        if (lastAutofilled && lastAutofilled.pw !== el.value) lastAutofilled = null;
+      } else if (!el.value && el === lastEditedPwEl) {
+        lastEditedPwVal = "";
+      }
+    } else if (scoreSaveIdentity(el) >= 3 && el.value) {
+      const v = el.value.trim().slice(0, 256);
+      if (v) {
+        lastEditedUser = v;
+        if (e.isTrusted) {
+          browser.runtime.sendMessage({
+            type: "autofill_remember_user",
+            origin: location.origin,
+            username: v
+          }).catch(() => {});
+        }
+      }
+    }
+  }
+  document.addEventListener("input", trackUserInput, true);
+  document.addEventListener("change", trackUserInput, true);
+  document.addEventListener("submit", e => {
+    if (lastEditedPwVal || (e.isTrusted && e.target && Array.from(e.target.querySelectorAll?.('input[type="password"]') || []).some(el => el.value && isUsableInput(el)))) {
+      maybeOfferSave(e.target, false);
+    }
+  }, true);
+  document.addEventListener("click", e => {
+    if (!e.isTrusted || !lastEditedPwVal) return;
+    const btn = e.target?.closest?.('button, input[type="submit"], input[type="button"], [role="button"]');
+    if (!btn) return;
+    if (btn.type === "submit" || /(?:log\s*in|sign\s*in|sign\s*up|register|submit|continue|next|save|войти|вход|зарегистр|создать|продолж|далее|сохранить)/i.test(stepLabel(btn))) {
+      const form = btn.form || (lastEditedPwEl && lastEditedPwEl.form) || null;
+      setTimeout(() => maybeOfferSave(form, false), 40);
+    }
+  }, true);
+  window.addEventListener("keydown", e => {
+    if (e.isTrusted && e.key === "Enter" && lastEditedPwVal && e.target?.tagName === "INPUT" && e.target.type === "password") {
+      setTimeout(() => maybeOfferSave(e.target.form || null, false), 40);
+    }
+  }, true);
+  window.addEventListener("pagehide", () => {
+    if (lastEditedPwVal) maybeOfferSave(null, true);
+  });
 
   browser.runtime.onMessage.addListener((msg, sender) => {
     if (!msg || !sender || sender.id !== browser.runtime.id || sender.tab) return undefined;

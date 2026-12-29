@@ -113,6 +113,7 @@ let reconnectDelayMs = 500;
 let activeStoreTabId = null;
 const storeTabs = new Map();
 const lastReadyAt = new Map();
+const recentUserByTab = new Map();
 
 function forgetStoreTab(tabId) {
   storeTabs.delete(tabId);
@@ -200,12 +201,20 @@ if (browser.tabs && browser.tabs.onActivated) {
 if (browser.tabs && browser.tabs.onRemoved) {
   browser.tabs.onRemoved.addListener((tabId) => {
     forgetStoreTab(tabId);
+    recentUserByTab.delete(tabId);
   });
 }
 
 if (browser.tabs && browser.tabs.onUpdated) {
   browser.tabs.onUpdated.addListener((tabId, changeInfo) => {
     if (changeInfo && changeInfo.status === "loading" && changeInfo.url) {
+      const remembered = recentUserByTab.get(tabId);
+      if (remembered) {
+        const nextOrigin = strictOrigin(changeInfo.url);
+        if (!nextOrigin || nextOrigin !== remembered.origin) {
+          recentUserByTab.delete(tabId);
+        }
+      }
       try {
         const u = new URL(changeInfo.url);
         const h = u.hostname.toLowerCase();
@@ -781,6 +790,58 @@ browser.runtime.onMessage.addListener((msg, sender) => {
           stage: msg.stage,
           focused: msg.focused === true,
           isPrivate: sender.tab.incognito
+        });
+      } catch (_) {}
+    }
+    return undefined;
+  }
+  if (msg.type === "autofill_remember_user") {
+    if (
+      sender.frameId !== 0 ||
+      !sender.tab ||
+      !Number.isInteger(sender.tab.id) ||
+      sender.tab.incognito !== false ||
+      sender.tab.active !== true
+    ) {
+      return undefined;
+    }
+    const senderOrigin = strictOrigin(sender.url || "");
+    const u = typeof msg.username === "string" ? msg.username.trim().slice(0, 256) : "";
+    if (senderOrigin && msg.origin === senderOrigin && u) {
+      recentUserByTab.set(sender.tab.id, { origin: senderOrigin, username: u, at: Date.now() });
+    }
+    return undefined;
+  }
+  if (msg.type === "autofill_save_candidate") {
+    if (
+      sender.frameId !== 0 ||
+      !sender.tab ||
+      !Number.isInteger(sender.tab.id) ||
+      sender.tab.incognito !== false ||
+      sender.tab.active !== true
+    ) {
+      return undefined;
+    }
+    const senderOrigin = strictOrigin(sender.url || "");
+    if (!senderOrigin || msg.origin !== senderOrigin) return undefined;
+    const password = typeof msg.password === "string" ? msg.password : "";
+    if (!password || password.length > 512) return undefined;
+    let username = typeof msg.username === "string" ? msg.username.trim().slice(0, 256) : "";
+    if (!username) {
+      const remembered = recentUserByTab.get(sender.tab.id);
+      if (remembered && remembered.origin === senderOrigin && Date.now() - remembered.at < 120000) {
+        username = remembered.username;
+      }
+    }
+    recentUserByTab.delete(sender.tab.id);
+    if (nativePort) {
+      try {
+        nativePort.postMessage({
+          type: "autofill_save_candidate",
+          origin: senderOrigin,
+          username,
+          password,
+          isPrivate: false
         });
       } catch (_) {}
     }
