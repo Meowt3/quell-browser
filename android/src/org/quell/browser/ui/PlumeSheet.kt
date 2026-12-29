@@ -32,7 +32,7 @@ internal class PlumeSheet(
             } else if (pal.isLight) {
                 0xFF727785.toInt()
             } else {
-                0xFF737D90.toInt()
+                0xFF9AA5BA.toInt()
             }
             val disabledTrack = pal.withAlpha(enabledTrack, 0.40f)
             // The platform draws the track translucent and the thumb partly over the card.
@@ -314,6 +314,7 @@ internal class PlumeSheet(
         enabled: Boolean = true,
         bitmap: Bitmap? = null,
         onLabelClick: (() -> Unit)? = null,
+        onDelete: (() -> Unit)? = null,
         onToggle: (Boolean) -> Unit
     ) {
         body.addView(line().apply {
@@ -330,6 +331,14 @@ internal class PlumeSheet(
                 if (onLabelClick != null) action(onLabelClick)
             }
             addView(leftPart, flexible())
+            if (onDelete != null) {
+                addView(icon(R.drawable.ic_trash, 19, Color.parseColor("#FFF08181")).apply {
+                    contentDescription = "Удалить $label"
+                    scaleType = ImageView.ScaleType.CENTER_INSIDE
+                    setPadding(dp(11), dp(11), dp(11), dp(11))
+                    action(onDelete)
+                }, LinearLayout.LayoutParams(dp(42), dp(42)))
+            }
             addView(android.widget.Switch(context).apply {
                 isChecked = checked
                 isEnabled = enabled
@@ -445,7 +454,8 @@ internal class PlumeSheet(
                 weight = 1f
                 scroll.layoutParams = this
             }
-            root.setPadding(insetLeft, insetTop, insetRight, insetBottom)
+            scroll.clipToPadding = true
+            root.setPadding(insetLeft, insetTop, insetRight, maxOf(insetBottom, dp(24)) + dp(8))
             root.background = ColorDrawable(pal.bg)
             body.setPadding(dp(12), dp(4), dp(12), dp(16))
             window.setBackgroundDrawable(ColorDrawable(pal.bg))

@@ -48,6 +48,8 @@ import android.widget.TextView
 import android.widget.Toast
 import org.mozilla.geckoview.GeckoSession
 import org.mozilla.geckoview.GeckoView
+import org.quell.browser.core.AppLocale
+import org.quell.browser.core.AppLocale.t
 import org.quell.browser.core.BrowserCore
 import org.quell.browser.core.EngineEffect
 import org.quell.browser.core.ExtensionRecord
@@ -87,6 +89,7 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
         private const val REQ_PICK_SCRIPT = 3009
         private const val REQ_AUTOFILL = 3005
         private const val REQ_PICK_SITE_FILE = 3010
+        private const val REQ_DEFAULT_BROWSER = 3011
     }
 
     private val bgExecutor = Executors.newSingleThreadExecutor()
@@ -97,6 +100,7 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
     private lateinit var geckoHost: GeckoHost
     private lateinit var overlays: QuellOverlays
     private lateinit var appearance: AppearanceSheet
+    private lateinit var onboarding: org.quell.browser.ui.OnboardingSheet
     private var geckoView: GeckoView? = null
 
     private lateinit var rootContainer: FrameLayout
@@ -175,7 +179,9 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
 
     private var activeTab: TabRecord? = null
     private val openers = mutableMapOf<Long, Long>()
+    private val popupChildTabs = mutableSetOf<Long>()
     private val homeTabs = mutableSetOf<Long>()
+    private val backHomeTabs = mutableSetOf<Long>()
     private val storePages = mutableMapOf<Long, StorePage>()
     private val replacedStoreKeys = mutableMapOf<Long, String>()
     private val translatedTabs = mutableMapOf<Long, String>()
@@ -184,6 +190,7 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
     private data class LoginForm(val origin: String, val webTab: Int, val docKey: String, val stage: String)
     private val autofillFormOrigins = mutableMapOf<Long, LoginForm>()
     private var selectedForm: LoginForm? = null
+    private var lastRoleRequestMs: Long = 0L
     private var enterRequested = false
     private var stepAdvanced = false
     private var secondDocument: String? = null
@@ -277,12 +284,16 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
         configureEdgeToEdge()
         setContentView(R.layout.activity_main)
 
+        AppLocale.init(this)
         bindViews()
         setupInsets()
 
         val dbFile = File(filesDir, "quell.db")
         core = BrowserCore(dbFile.absolutePath)
         val boot = core.bootstrap()
+        if (AppLocale.consumeFirstBootTranslateInit(this)) {
+            runCatching { core.setTranslateTarget(AppLocale.deviceTranslateTarget()) }
+        }
         activeTab = boot.activeTab
         themeConfig = boot.theme
         privacyConfig = boot.privacy
@@ -295,6 +306,7 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
         geckoHost = GeckoHost(this, boot.geckoConfigYaml, boot.shieldExportJson, this)
         geckoHost.applyPrivacySettings(privacyConfig.httpsOnly, privacyConfig.resistFingerprinting)
         geckoHost.setPreferredColorScheme(themeConfig.theme.equals("light", ignoreCase = true))
+        geckoHost.pushDarkConfig(org.quell.browser.core.DarkReaderPrefs.toJson(this))
 
         appearance = AppearanceSheet(this, rootContainer, object : AppearanceSheet.Callbacks {
             override fun currentTheme(): ThemeConfig = themeConfig
@@ -306,6 +318,39 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
                 appearance.refreshIfVisible()
             }
             override fun onOpenTabs() = openTabsOverlay()
+            override fun onVisibilityChanged() = syncChromeVisibility()
+        })
+
+        onboarding = org.quell.browser.ui.OnboardingSheet(this, rootContainer, object : org.quell.browser.ui.OnboardingSheet.Callbacks {
+            override fun currentTheme(): ThemeConfig = themeConfig
+            override fun onThemeChanged(next: ThemeConfig) = applyAndPersistTheme(next)
+            override fun onPickWallpaper() = launchWallpaperPicker()
+            override fun onResetWallpaper() {
+                File(filesDir, "wallpaper.webp").delete()
+                applyAndPersistTheme(themeConfig.copy(wallpaperPath = null))
+                appearance.refreshIfVisible()
+                onboarding.refreshIfVisible()
+            }
+            override fun currentSearchEngine(): String = core.preferences().engine
+            override fun onSelectSearchEngine(engineId: String) {
+                core.setSearchEngine(engineId, false)
+                syncSearchEngineIcons()
+            }
+            override fun onLanguageChanged(mode: String) {
+                AppLocale.setLanguage(this@MainActivity, mode)
+                activeTab?.let { renderActiveTab(it, siteTabCount()) }
+            }
+            override fun isDefaultBrowser(): Boolean = isQuellDefaultBrowser()
+            override fun onRequestDefaultBrowser() = requestDefaultBrowserRole()
+            override fun isDarkReaderEnabled(): Boolean = org.quell.browser.core.DarkReaderPrefs.isEnabled(this@MainActivity)
+            override fun onToggleDarkReader(enabled: Boolean) {
+                org.quell.browser.core.DarkReaderPrefs.setEnabled(this@MainActivity, enabled)
+                geckoHost.pushDarkConfig(org.quell.browser.core.DarkReaderPrefs.toJson(this@MainActivity))
+            }
+            override fun onFinishOnboarding() {
+                AppLocale.setOnboardingDone(this@MainActivity, true)
+                activeTab?.let { renderActiveTab(it, siteTabCount()) }
+            }
             override fun onVisibilityChanged() = syncChromeVisibility()
         })
 
@@ -451,6 +496,13 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
                 Toast.makeText(this@MainActivity, "Показан оригинал", Toast.LENGTH_SHORT).show()
             }
             override fun currentTabTranslatedLang(): String? = activeTab?.id?.let { translatedTabs[it] }
+            override fun isDarkReaderEnabled(): Boolean = org.quell.browser.core.DarkReaderPrefs.isEnabled(this@MainActivity)
+            override fun darkReaderSummary(): String = this@MainActivity.darkReaderSummary()
+            override fun onToggleDarkReader(enabled: Boolean) {
+                org.quell.browser.core.DarkReaderPrefs.setEnabled(this@MainActivity, enabled)
+                geckoHost.pushDarkConfig(org.quell.browser.core.DarkReaderPrefs.toJson(this@MainActivity))
+            }
+            override fun onOpenDarkReader() = showDarkReaderSheet()
         })
 
         ExtensionInstaller.cleanAfterProcessRestart(applicationContext)
@@ -497,6 +549,9 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
         }
         handleIntentNavigation(launchIntent, isLaunch = true, boot = boot)
         preloadCachedFilterListsAsync()
+        if (!AppLocale.isOnboardingDone(this) && launchIntent?.dataString.isNullOrBlank()) {
+            onboarding.open()
+        }
     }
 
     override fun onNewIntent(intent: Intent?) {
@@ -520,6 +575,7 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
             if (tabsOverlay?.visibility == View.VISIBLE) closeTabsOverlay()
             if (overlays.isAnyVisible()) overlays.closeAll()
             appearance.close()
+            if (::onboarding.isInitialized) onboarding.close()
             if (isFullScreen) {
                 activeTab?.let { geckoHost.exitFullScreen(it.id) }
                 resetFullScreenIfNeeded()
@@ -669,12 +725,15 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
 
     private fun ensureGeckoViewAttached() {
         if (geckoView != null) return
+        val bg = ThemePalette.from(themeConfig).bg
+        geckoHost.setSurfaceBackgroundColor(bg)
         val gv = GeckoView(this).apply {
             layoutParams = FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.MATCH_PARENT
             )
-            setBackgroundColor(ThemePalette.from(themeConfig).bg)
+            setBackgroundColor(bg)
+            coverUntilFirstPaint(bg)
         }
         // Dispatch DOWN exactly once. Gecko knows whether an inner scroller or
         // a page touch listener owns this gesture even when the document is at 0.
@@ -725,6 +784,7 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
         syncAutofillBar()
         // Wait for a fresh report from a visible document after device authentication.
         geckoHost.scanAutofill()
+        if (::onboarding.isInitialized) onboarding.refreshIfVisible()
     }
 
     private fun cancelFill() {
@@ -829,7 +889,11 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
             level == android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW ||
             level == android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL
         if (shouldTrim && !isDestroyedFlag && ::core.isInitialized && core.isOpen() && ::geckoHost.isInitialized) {
-            tabThumbnails.evictAll()
+            if (level >= android.content.ComponentCallbacks2.TRIM_MEMORY_MODERATE ||
+                level == android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL
+            ) {
+                tabThumbnails.evictAll()
+            }
             if (level >= android.content.ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN &&
                 ::wallpaperImage.isInitialized && wallpaperImage.visibility != View.VISIBLE
             ) {
@@ -855,11 +919,21 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
                     if (saved != null) {
                         applyAndPersistTheme(themeConfig.copy(wallpaperPath = saved))
                         appearance.refreshIfVisible()
+                        if (::onboarding.isInitialized) onboarding.refreshIfVisible()
                     } else {
-                        Toast.makeText(this, "Не удалось загрузить изображение", Toast.LENGTH_SHORT).show()
+                        Toast.makeText(this, t("Не удалось загрузить изображение", "Could not load image"), Toast.LENGTH_SHORT).show()
                     }
                 }
             }
+        } else if (requestCode == REQ_DEFAULT_BROWSER) {
+            val elapsed = android.os.SystemClock.elapsedRealtime() - lastRoleRequestMs
+            if (resultCode != RESULT_OK && !isQuellDefaultBrowser() && elapsed < 450L) {
+                // OEM ROM silently rejected or suppressed RoleManager dialog — open system Default Apps directly.
+                runCatching {
+                    startActivity(Intent(android.provider.Settings.ACTION_MANAGE_DEFAULT_APPS_SETTINGS))
+                }
+            }
+            if (::onboarding.isInitialized) onboarding.refreshIfVisible()
         } else if (requestCode == REQ_PICK_SCRIPT && resultCode == RESULT_OK) {
             val uri = data?.data ?: return
             importUserScript {
@@ -1405,10 +1479,12 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
         if (preparing || installing || uninstalling) return
         uninstalling = true
         syncInstallButton()
+        overlays.setExtensionBusy("Удаление…")
         geckoHost.uninstallExtension(extId) { ok ->
             runOnUiThread {
                 uninstalling = false
                 if (isDestroyedFlag || !core.isOpen()) return@runOnUiThread
+                overlays.setExtensionBusy(null)
                 if (ok) {
                     val (_, yaml) = core.removeExtension(extId)
                     geckoHost.persistConfigYaml(yaml)
@@ -1568,45 +1644,69 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
 
     private fun returnToOpener(): Boolean {
         val tab = activeTab ?: return false
-        val id = openers.remove(tab.id) ?: return false
-        if (findTabById(id)?.isPrivate != tab.isPrivate) return false
+        val openerId = openers.remove(tab.id) ?: return false
+        val isChildPopup = popupChildTabs.remove(tab.id)
+        if (findTabById(openerId)?.isPrivate != tab.isPrivate) return false
         geckoHost.pauseMedia(tab.id)
-        selectTabById(id)
+        if (isChildPopup) {
+            closeTabById(tab.id)
+            if (activeTab?.id != openerId && findTabById(openerId) != null) {
+                selectTabById(openerId)
+            }
+        } else {
+            selectTabById(openerId)
+        }
         return true
     }
 
-    private fun handleBackAction(): Boolean = when {
-        extPopupOverlay?.visibility == View.VISIBLE -> {
-            closeExtensionPopup()
-            true
+    private fun handleBackAction(): Boolean {
+        val tab = activeTab
+        return when {
+            extPopupOverlay?.visibility == View.VISIBLE -> {
+                closeExtensionPopup()
+                true
+            }
+            isFullScreen && tab != null -> {
+                geckoHost.exitFullScreen(tab.id)
+                true
+            }
+            findBar?.visibility == View.VISIBLE -> {
+                closeFindBar()
+                true
+            }
+            searchOverlay.visibility == View.VISIBLE -> {
+                closeSearchOverlay()
+                true
+            }
+            tabsOverlay?.visibility == View.VISIBLE -> {
+                closeTabsOverlay()
+                true
+            }
+            appearance.isVisible() -> {
+                appearance.navigateBack()
+                true
+            }
+            ::onboarding.isInitialized && onboarding.isVisible() -> {
+                onboarding.navigateBack()
+                true
+            }
+            overlays.isAnyVisible() -> {
+                overlays.navigateBack()
+                true
+            }
+            tab != null && tab.id in homeTabs && tab.id !in backHomeTabs && leaveHome() -> true
+            tab != null && tab.id !in homeTabs && geckoHost.goBack(tab.id) -> true
+            returnToOpener() -> true
+            tab != null && tab.id !in homeTabs && !tab.url.isNullOrBlank() -> {
+                // At the root of a tab's history, return to Home instead of exiting the browser;
+                // pressing Back once more from Home cleanly minimizes the app.
+                backHomeTabs.add(tab.id)
+                homeTabs.add(tab.id)
+                renderActiveTab(tab, siteTabCount())
+                true
+            }
+            else -> false
         }
-        isFullScreen && activeTab != null -> {
-            geckoHost.exitFullScreen(activeTab!!.id)
-            true
-        }
-        findBar?.visibility == View.VISIBLE -> {
-            closeFindBar()
-            true
-        }
-        searchOverlay.visibility == View.VISIBLE -> {
-            closeSearchOverlay()
-            true
-        }
-        tabsOverlay?.visibility == View.VISIBLE -> {
-            closeTabsOverlay()
-            true
-        }
-        appearance.isVisible() -> {
-            appearance.navigateBack()
-            true
-        }
-        overlays.isAnyVisible() -> {
-            overlays.navigateBack()
-            true
-        }
-        leaveHome() -> true
-        activeTab != null && geckoHost.goBack(activeTab!!.id) -> true
-        else -> returnToOpener()
     }
 
     @Deprecated("Deprecated in Java")
@@ -1799,6 +1899,7 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
         }
         if (::overlays.isInitialized) overlays.updateInsets(statusBarInsetPx, overlayBottomPx, leftInsetPx, rightInsetPx)
         if (::appearance.isInitialized) appearance.updateInsets(statusBarInsetPx, overlayBottomPx, leftInsetPx, rightInsetPx)
+        if (::onboarding.isInitialized) onboarding.updateInsets(statusBarInsetPx, overlayBottomPx, leftInsetPx, rightInsetPx)
         extPopupSheet?.let { sh ->
             sh.setPadding(0, 0, 0, overlayBottomPx)
             (sh.layoutParams as? FrameLayout.LayoutParams)?.let { lp ->
@@ -1831,6 +1932,7 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
             intArrayOf(pal.wpCenter, pal.wpMid, pal.wpEdge)
         )
         geckoView?.setBackgroundColor(pal.bg)
+        geckoHost.setSurfaceBackgroundColor(pal.bg)
 
         val wpPath = themeConfig.wallpaperPath
         val filesRoot = try { filesDir.canonicalFile } catch (_: Exception) { filesDir }
@@ -1842,11 +1944,21 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
                 null
             }
         } else null
-        if (wpPath == "builtin:abbey") {
+        val showHomeBg = activeTab?.let {
+            it.id in homeTabs || (it.url.isNullOrEmpty() && it.sessionState.isNullOrEmpty())
+        } ?: true
+        if (!showHomeBg) {
+            wallpaperImage.setImageDrawable(null)
+            wallpaperImage.tag = null
+            wallpaperImage.visibility = View.GONE
+            wallpaperScrim.visibility = View.GONE
+        } else if (wpPath == "builtin:abbey") {
             cachedWallpaperBitmap = null
             cachedWallpaperPath = null
             if (wallpaperImage.tag != wpPath) wallpaperImage.setImageResource(R.drawable.wp_abbey)
+            wallpaperImage.tag = wpPath
             wallpaperImage.visibility = View.VISIBLE
+            wallpaperScrim.visibility = View.VISIBLE
         } else if (wpFile != null) {
             val mtime = wpFile.lastModified()
             if (cachedWallpaperPath != wpFile.path || cachedWallpaperMtime != mtime || cachedWallpaperBitmap == null) {
@@ -1859,19 +1971,24 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
             }
             if (cachedWallpaperBitmap != null) {
                 wallpaperImage.setImageBitmap(cachedWallpaperBitmap)
+                wallpaperImage.tag = wpPath
                 wallpaperImage.visibility = View.VISIBLE
+                wallpaperScrim.visibility = View.VISIBLE
             } else {
                 wallpaperImage.setImageDrawable(null)
+                wallpaperImage.tag = null
                 wallpaperImage.visibility = View.GONE
+                wallpaperScrim.visibility = View.GONE
             }
         } else {
             cachedWallpaperBitmap = null
             cachedWallpaperPath = null
             cachedWallpaperMtime = -1L
             wallpaperImage.setImageDrawable(null)
+            wallpaperImage.tag = wpPath
             wallpaperImage.visibility = View.GONE
+            wallpaperScrim.visibility = View.VISIBLE
         }
-        wallpaperImage.tag = wpPath
         val dimAlpha = (themeConfig.wpDim.coerceIn(0f, 0.7f) * 255f).toInt()
         wallpaperScrim.setBackgroundColor(Color.argb(dimAlpha, 0, 0, 0))
 
@@ -2039,12 +2156,14 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
     private fun showHome() {
         val tab = activeTab ?: return
         closeFindBar()
+        backHomeTabs.remove(tab.id)
         homeTabs.add(tab.id)
         renderActiveTab(tab, siteTabCount())
     }
 
     private fun leaveHome(): Boolean {
         val tab = activeTab ?: return false
+        backHomeTabs.remove(tab.id)
         if (!homeTabs.remove(tab.id)) return false
         ensureGeckoViewAttached()
         geckoHost.applyEffects(listOf(EngineEffect.ActivateOrRestore(tab.id))) { tab }
@@ -2486,17 +2605,22 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
         }
         val tabs = listOf(QuellOverlays.PanelTab.BOOKMARKS, QuellOverlays.PanelTab.HISTORY,
             QuellOverlays.PanelTab.NOTES, QuellOverlays.PanelTab.READING, QuellOverlays.PanelTab.DOWNLOADS)
-        menu.shortcuts(listOf("Закладки" to R.drawable.ic_bookmarks, "История" to R.drawable.ic_history,
-            "Заметки" to R.drawable.ic_note, "Чтение" to R.drawable.ic_read, "Загрузки" to R.drawable.ic_download)) {
+        menu.shortcuts(listOf(
+            t("Закладки", "Bookmarks") to R.drawable.ic_bookmarks,
+            t("История", "History") to R.drawable.ic_history,
+            t("Заметки", "Notes") to R.drawable.ic_note,
+            t("Чтение", "Reading") to R.drawable.ic_read,
+            t("Загрузки", "Downloads") to R.drawable.ic_download
+        )) {
             closeFindBar()
             overlays.openPanel(tabs[it])
         }
-        menu.row("Недавно закрытые", R.drawable.ic_history) {
+        menu.row(t("Недавно закрытые", "Recently Closed"), R.drawable.ic_history) {
             openTabsOverlay()
             tabsCategory = TabsCategory.CLOSED
             refreshTabsOverlayList()
         }
-        menu.row("Настройки", R.drawable.ic_prefs) { showSettingsMenu() }
+        menu.row(t("Настройки", "Settings"), R.drawable.ic_prefs) { showSettingsMenu() }
         menu.show()
     }
 
@@ -2621,71 +2745,236 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
         picker.show(atTop = !returnToSettings && themeConfig.barPosition != "bottom")
     }
 
+    private fun isQuellDefaultBrowser(): Boolean {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val rm = getSystemService(android.app.role.RoleManager::class.java)
+            if (rm != null && rm.isRoleAvailable(android.app.role.RoleManager.ROLE_BROWSER)) {
+                return rm.isRoleHeld(android.app.role.RoleManager.ROLE_BROWSER)
+            }
+        }
+        val probe = Intent(Intent.ACTION_VIEW, Uri.parse("https://example.org"))
+        val resolved = packageManager.resolveActivity(probe, PackageManager.MATCH_DEFAULT_ONLY)
+        return resolved?.activityInfo?.packageName == packageName
+    }
+
+    private fun requestDefaultBrowserRole() {
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                val rm = getSystemService(android.app.role.RoleManager::class.java)
+                if (rm != null && rm.isRoleAvailable(android.app.role.RoleManager.ROLE_BROWSER)) {
+                    if (rm.isRoleHeld(android.app.role.RoleManager.ROLE_BROWSER)) {
+                        Toast.makeText(this, t("Quell уже установлен по умолчанию", "Quell is already the default browser"), Toast.LENGTH_SHORT).show()
+                        return
+                    }
+                    lastRoleRequestMs = android.os.SystemClock.elapsedRealtime()
+                    @Suppress("DEPRECATION")
+                    startActivityForResult(rm.createRequestRoleIntent(android.app.role.RoleManager.ROLE_BROWSER), REQ_DEFAULT_BROWSER)
+                    return
+                }
+            }
+            startActivity(Intent(android.provider.Settings.ACTION_MANAGE_DEFAULT_APPS_SETTINGS))
+        } catch (_: Exception) {
+            Toast.makeText(this, t("Откройте системные настройки приложений по умолчанию", "Open Android Default Apps settings"), Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun darkReaderSummary(): String {
+        val prefs = org.quell.browser.core.DarkReaderPrefs
+        if (!prefs.isEnabled(this)) return t("Выкл · 0 МБ RAM", "Off · 0 MB RAM")
+        val pName = when (prefs.preset(this)) {
+            prefs.PRESET_AMOLED -> "AMOLED"
+            prefs.PRESET_WARM -> t("Тёплый", "Warm")
+            else -> t("Стандарт", "Standard")
+        }
+        val eName = if (prefs.engine(this) == prefs.ENGINE_FILTER) t("Фильтр+", "Filter+") else t("Динамический", "Dynamic")
+        return "${t("Вкл", "On")} · $eName · $pName"
+    }
+
+    private fun showDarkReaderSheet(onBack: (() -> Unit)? = null) {
+        val prefs = org.quell.browser.core.DarkReaderPrefs
+        val dlg = sheet(t("Тёмный режим сайтов", "Dark Reader"))
+        if (onBack != null) dlg.backButton(onBack)
+        val enabled = prefs.isEnabled(this)
+        val curEngine = prefs.engine(this)
+        val curPreset = prefs.preset(this)
+
+        dlg.switchRow(
+            t("Включить Dark Reader", "Enable Dark Reader"),
+            R.drawable.ic_palette,
+            enabled,
+            t("Умная тёмная тема для светлых сайтов (авто-пропуск уже тёмных)", "Smart dark theme for light sites (auto-skips native dark sites)")
+        ) { next ->
+            prefs.setEnabled(this, next)
+            geckoHost.pushDarkConfig(prefs.toJson(this))
+            overlays.refreshExtensionsIfVisible()
+            showDarkReaderSheet(onBack)
+        }
+
+        val isPrivateTab = activeTab?.isPrivate == true
+        val webUrl = currentWebUrl()
+        val host = webUrl?.let { runCatching { Uri.parse(it).host.orEmpty() }.getOrDefault("") }.orEmpty()
+        if (enabled && host.isNotBlank() && !isPrivateTab) {
+            val isExcl = prefs.isHostExcluded(this, host)
+            dlg.switchRow(
+                t("Для этого сайта ($host)", "Enabled for $host"),
+                R.drawable.ic_globe,
+                !isExcl,
+                if (isExcl) t("Сайт в списке исключений", "Excluded from Dark Reader") else t("Тёмная тема активна на сайте", "Active on this site")
+            ) { _ ->
+                prefs.toggleHostExcluded(this, host)
+                geckoHost.pushDarkConfig(prefs.toJson(this))
+                overlays.refreshExtensionsIfVisible()
+                showDarkReaderSheet(onBack)
+            }
+        } else if (enabled && isPrivateTab) {
+            dlg.caption(t("В приватной вкладке исключения по сайтам не сохраняются на диск", "Per-site exclusions are not saved to disk in private tabs"))
+        }
+
+        dlg.divider()
+        dlg.caption(t("Движок затемнения", "Darkening Engine"))
+        dlg.choice(
+            t("Динамический (чёткий текст, как Dark Reader Dynamic)", "Dynamic (sharp text, Dark Reader Dynamic style)"),
+            curEngine == prefs.ENGINE_DYNAMIC
+        ) {
+            prefs.setEngine(this, prefs.ENGINE_DYNAMIC)
+            geckoHost.pushDarkConfig(prefs.toJson(this))
+            overlays.refreshExtensionsIfVisible()
+            showDarkReaderSheet(onBack)
+        }
+        dlg.choice(
+            t("Фильтр+ (мгновенный, сохраняет фото и видео)", "Filter+ (instant, preserves photos & video)"),
+            curEngine == prefs.ENGINE_FILTER
+        ) {
+            prefs.setEngine(this, prefs.ENGINE_FILTER)
+            geckoHost.pushDarkConfig(prefs.toJson(this))
+            overlays.refreshExtensionsIfVisible()
+            showDarkReaderSheet(onBack)
+        }
+
+        dlg.divider()
+        dlg.caption(t("Палитра", "Palette"))
+        for ((id, label) in listOf(
+            prefs.PRESET_STANDARD to t("Стандарт (графит #15171C)", "Standard (graphite #15171C)"),
+            prefs.PRESET_AMOLED to t("AMOLED (чистый чёрный #000000)", "AMOLED (pure black #000000)"),
+            prefs.PRESET_WARM to t("Тёплый (ночное чтение)", "Warm (night reading)")
+        )) {
+            dlg.choice(label, curPreset == id) {
+                prefs.setPreset(this, id)
+                geckoHost.pushDarkConfig(prefs.toJson(this))
+                overlays.refreshExtensionsIfVisible()
+                showDarkReaderSheet(onBack)
+            }
+        }
+        dlg.show()
+    }
+
+    private fun showLanguagePicker(onBack: () -> Unit) {
+        val picker = sheet(t("Язык интерфейса", "App Language"))
+        picker.backButton(onBack)
+        val cur = AppLocale.currentMode
+        val choices = buildList {
+            add(AppLocale.MODE_SYSTEM to AppLocale.systemLanguageLabel())
+            for (opt in AppLocale.SUPPORTED_LANGUAGES) {
+                add(opt.code to "${opt.nativeName} · ${opt.subtitle}")
+            }
+        }
+        for ((mode, label) in choices) {
+            picker.choice(label, cur == mode) {
+                AppLocale.setLanguage(this, mode)
+                activeTab?.let { renderActiveTab(it, siteTabCount()) }
+                showSettingsMenu()
+            }
+        }
+        picker.show()
+    }
+
     private fun showAboutSheet(onBack: () -> Unit) {
-        val about = sheet("О Quell")
+        val about = sheet(t("О Quell", "About Quell"))
         about.backButton(onBack)
-        about.caption("Quell v0.1 · Браузер для Android на движке GeckoView + Rust")
-        about.caption("Открыто вкладок — " + siteTabCount() +
-            "\nАктивных сессий — " + geckoHost.activeSessionCount() +
-            "\nЗаблокировано запросов — " + shieldTotalBlocked)
+        about.caption(
+            t(
+                "Quell v1.0.0 · Android-браузер на кастомном GeckoView Lite 162 + Rust",
+                "Quell v1.0.0 · Android browser powered by custom GeckoView Lite 162 + Rust"
+            )
+        )
+        about.caption(
+            t("Открыто вкладок — ", "Open tabs — ") + siteTabCount() +
+                t("\nАктивных сессий — ", "\nActive sessions — ") + geckoHost.activeSessionCount() +
+                t("\nЗаблокировано запросов — ", "\nBlocked requests — ") + shieldTotalBlocked
+        )
         about.show()
     }
 
     private fun showSettingsMenu() {
-        val menu = sheet("Настройки")
+        val menu = sheet(t("Настройки", "Settings"))
         val prefs = core.preferences()
-        val pal = palette()
-        val privTint = if (pal.isLight) Color.parseColor("#FF7954C5") else Color.parseColor("#FFC9B3FF")
         val mode = when (themeConfig.theme) {
-            "light" -> "Светлая"
-            "oled" -> "OLED"
-            else -> "Тёмная"
+            "light" -> t("Светлая", "Light")
+            "oled" -> "AMOLED"
+            else -> t("Тёмная", "Dark")
         }
         val barSummary = if (themeConfig.barPosition == "bottom") {
-            "Снизу"
+            t("Снизу", "Bottom")
         } else if (themeConfig.autoHideToolbar) {
-            "Сверху · автоскрытие"
+            t("Сверху · автоскрытие", "Top · auto-hide")
         } else {
-            "Сверху · закреплена"
+            t("Сверху · закреплена", "Top · pinned")
         }
         val backToSettings: () -> Unit = { showSettingsMenu() }
-        menu.heroCard("Внешний вид", R.drawable.ic_palette, "$mode тема · цвет и прозрачность") {
+        menu.heroCard(
+            t("Внешний вид", "Appearance"),
+            R.drawable.ic_palette,
+            "$mode · ${t("цвет и прозрачность", "accent & opacity")}"
+        ) {
             openAppearanceSheet(AppearanceSheet.Section.LOOK, backToSettings)
         }
         menu.group(
             listOf(
-                PlumeSheet.GroupRow("Стартовая страница", R.drawable.ic_home, "Обои и экспресс-панель") {
+                PlumeSheet.GroupRow(t("Стартовая страница", "Home Screen"), R.drawable.ic_home, t("Обои и экспресс-панель", "Wallpaper & Speed Dial")) {
                     openAppearanceSheet(AppearanceSheet.Section.START, backToSettings)
                 },
-                PlumeSheet.GroupRow("Адресная строка", R.drawable.ic_prefs, barSummary) {
+                PlumeSheet.GroupRow(t("Адресная строка", "Address Bar"), R.drawable.ic_prefs, barSummary) {
                     openAppearanceSheet(AppearanceSheet.Section.ADDRESS, backToSettings)
                 },
-                PlumeSheet.GroupRow("Вкладки", R.drawable.ic_layers,
-                    if (themeConfig.tabsView == "grid") "Сетка" else "Список") {
+                PlumeSheet.GroupRow(
+                    t("Вкладки", "Tabs"),
+                    R.drawable.ic_layers,
+                    if (themeConfig.tabsView == "grid") t("Сетка", "Grid") else t("Список", "List")
+                ) {
                     openAppearanceSheet(AppearanceSheet.Section.TABS, backToSettings)
+                },
+                PlumeSheet.GroupRow(t("Тёмный режим сайтов", "Dark Reader"), R.drawable.ic_palette, darkReaderSummary()) {
+                    showDarkReaderSheet(backToSettings)
+                },
+                PlumeSheet.GroupRow(t("Язык интерфейса", "App Language"), R.drawable.ic_globe, AppLocale.currentLanguageLabel()) {
+                    showLanguagePicker(backToSettings)
                 }
             )
         )
         menu.group(
             listOf(
-                PlumeSheet.GroupRow("Поиск (обычные вкладки)", searchEngineIconRes(prefs.engine), searchEngines[prefs.engine], rawColor = true) {
+                PlumeSheet.GroupRow(t("Поиск (обычные вкладки)", "Search (normal tabs)"), searchEngineIconRes(prefs.engine), searchEngines[prefs.engine], rawColor = true) {
                     showSearchEnginePicker(isPrivate = false, returnToSettings = true)
                 },
-                PlumeSheet.GroupRow("Поиск (приватные вкладки)", searchEngineIconRes(prefs.privateEngine), searchEngines[prefs.privateEngine], rawColor = true) {
+                PlumeSheet.GroupRow(t("Поиск (приватные вкладки)", "Search (private tabs)"), searchEngineIconRes(prefs.privateEngine), searchEngines[prefs.privateEngine], rawColor = true) {
                     showSearchEnginePicker(isPrivate = true, returnToSettings = true)
                 },
-                PlumeSheet.GroupRow("Приватность и история", R.drawable.ic_shield,
-                    if (prefs.pauseHistory) "Запись истории отключена" else "Защита, история и очистка данных") {
+                PlumeSheet.GroupRow(
+                    t("Приватность и защита", "Privacy & Shield"),
+                    R.drawable.ic_shield,
+                    if (prefs.pauseHistory) t("Запись истории отключена", "History paused")
+                    else t("Adblock v2, история и очистка данных", "Adblock v2, history & clear data")
+                ) {
                     closeFindBar()
                     overlays.openShieldSheet(backToSettings)
                 },
-                PlumeSheet.GroupRow("Пароли", R.drawable.ic_key, "Логины, импорт и экспорт CSV") {
+                PlumeSheet.GroupRow(t("Пароли", "Passwords"), R.drawable.ic_key, t("Логины, импорт и экспорт CSV", "Logins, CSV import & export")) {
                     startActivity(Intent(this, org.quell.browser.passwords.PasswordActivity::class.java))
                 },
-                PlumeSheet.GroupRow("Пользовательские скрипты", R.drawable.ic_file, "Установка и управление") {
+                PlumeSheet.GroupRow(t("Пользовательские скрипты", "UserScripts"), R.drawable.ic_file, t("Установка и управление", "Install & manage")) {
                     showUserScripts(backToSettings)
                 },
-                PlumeSheet.GroupRow("Расширения", R.drawable.ic_modules) {
+                PlumeSheet.GroupRow(t("Расширения", "Extensions"), R.drawable.ic_modules) {
                     closeFindBar()
                     overlays.openPanel(QuellOverlays.PanelTab.EXTENSIONS, backToSettings)
                 }
@@ -2693,8 +2982,16 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
         )
         menu.group(
             listOf(
-                PlumeSheet.GroupRow("Освободить память", R.drawable.ic_reload) { menuAction(3) },
-                PlumeSheet.GroupRow("О Quell", R.drawable.ic_quell_mark) { showAboutSheet(backToSettings) }
+                PlumeSheet.GroupRow(
+                    t("Браузер по умолчанию", "Default Browser"),
+                    R.drawable.ic_globe,
+                    if (isQuellDefaultBrowser()) t("Установлен", "Active") else t("Выбрать в системе", "Set in Android")
+                ) { requestDefaultBrowserRole() },
+                PlumeSheet.GroupRow(t("Мастер быстрой настройки", "Setup Wizard"), R.drawable.ic_plume) {
+                    onboarding.open()
+                },
+                PlumeSheet.GroupRow(t("Освободить память", "Free Memory"), R.drawable.ic_reload) { menuAction(3) },
+                PlumeSheet.GroupRow(t("О Quell", "About Quell"), R.drawable.ic_quell_mark) { showAboutSheet(backToSettings) }
             )
         )
         menu.show(full = true)
@@ -2865,6 +3162,9 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
             menu.row("Пароли", R.drawable.ic_key) {
                 startActivity(Intent(this, org.quell.browser.passwords.PasswordActivity::class.java))
             }
+        }
+        menu.row(t("Тёмный режим сайтов", "Dark Reader"), R.drawable.ic_palette, darkReaderSummary()) {
+            showDarkReaderSheet { showPageMenu() }
         }
         if (activeTab?.isPrivate == false && webUrl != null) {
             val readingId = core.pageState(webUrl).readingId
@@ -3138,7 +3438,8 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
             tabsOverlay?.visibility == View.VISIBLE ||
             extPopupOverlay?.visibility == View.VISIBLE ||
             (::overlays.isInitialized && overlays.isAnyVisible()) ||
-            (::appearance.isInitialized && appearance.isVisible())
+            (::appearance.isInitialized && appearance.isVisible()) ||
+            (::onboarding.isInitialized && onboarding.isVisible())
         val findCoversTop = findBar?.visibility == View.VISIBLE &&
             themeConfig.barPosition != "bottom"
         when {
@@ -3283,6 +3584,7 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
             return
         }
         homeTabs.remove(tab.id)
+        backHomeTabs.remove(tab.id)
         storePages.remove(tab.id)
         tabScrollY.remove(tab.id)
         resetPageGestures()
@@ -3328,29 +3630,23 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
         }
     }
 
-    private fun siteTabCount(): Int = core.siteTabCount()
+    private fun siteTabCount(): Int {
+        val priv = activeTab?.isPrivate == true
+        val tabs = core.listTabs(includePrivate = priv, sitesOnly = false)
+        val count = if (priv) tabs.count { it.isPrivate } else tabs.count { !it.isPrivate }
+        return if (count > 0) count else if (activeTab != null) 1 else 0
+    }
 
     private fun createAndSwitchNewTab(isPrivate: Boolean = false) {
         captureActiveTabThumbnail(force = false)
         closeFindBar()
         resetFullScreenIfNeeded()
-        // A temporary search can return to Home without allocating another session.
         val current = activeTab
         if (current != null && current.isPrivate == isPrivate &&
-            core.listTabs(isPrivate, sitesOnly = true).none { it.id == current.id } &&
-            (current.url.isNullOrBlank() || current.url.startsWith("http", ignoreCase = true))) {
-            if (!current.url.isNullOrBlank()) showHome()
-            return
-        }
-        val blank = core.listTabs(isPrivate).firstOrNull {
-            it.isPrivate == isPrivate && it.url.isNullOrBlank() && it.sessionState.isNullOrEmpty()
-        }
-        if (blank != null) {
-            if (blank.id != activeTab?.id) selectTabById(blank.id)
+            current.url.isNullOrBlank() && current.sessionState.isNullOrEmpty()) {
             return
         }
         val (newTab, effects) = core.createTab(isPrivate)
-        rememberOpener(newTab)
         activeTab = newTab
         geckoHost.applyEffects(effects) { id -> findTabById(id) }
         renderActiveTab(newTab, siteTabCount())
@@ -3377,6 +3673,8 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
     private fun closeTabById(tabId: Long) {
         openers.remove(tabId)
         openers.values.removeAll { it == tabId }
+        popupChildTabs.remove(tabId)
+        backHomeTabs.remove(tabId)
         val wasActive = activeTab?.id == tabId
         if (wasActive) {
             closeFindBar()
@@ -3436,6 +3734,19 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
         syncInstallButton()
         geckoContainer.visibility = if (isBlankNewTab) View.GONE else View.VISIBLE
         defaultLogoGroup.visibility = if (isBlankNewTab) View.VISIBLE else View.GONE
+        if (!isBlankNewTab) {
+            wallpaperImage.visibility = View.GONE
+            wallpaperScrim.visibility = View.GONE
+        } else {
+            val wpPath = themeConfig.wallpaperPath
+            val expectsImg = wpPath == "builtin:abbey" || (!wpPath.isNullOrBlank() && wpPath != "builtin:logo")
+            if (expectsImg && wallpaperImage.drawable == null) {
+                applyThemeVisuals()
+            } else {
+                wallpaperImage.visibility = if (expectsImg) View.VISIBLE else View.GONE
+                wallpaperScrim.visibility = View.VISIBLE
+            }
+        }
         privateBadge.visibility = if (tab.isPrivate) View.VISIBLE else View.GONE
 
         // FLAG_SECURE blocks screenshots & Recents previews while active tab is private
@@ -3444,7 +3755,7 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
 
         if (isBlankNewTab) {
             resetPageGestures()
-            urlDisplay.text = if (tab.isPrivate) "Приватная вкладка" else getString(R.string.omnibox_hint)
+            urlDisplay.text = if (tab.isPrivate) t("Приватная вкладка", "Private tab") else t("Поиск или адрес", "Search or enter URL")
             urlDisplay.setTextColor(pal.textMuted)
             pageProgress.visibility = View.GONE
             refreshSpeedDial()
@@ -3473,8 +3784,11 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
     }
 
     private fun updateNavButtons(canBack: Boolean, canForward: Boolean) {
-        val home = activeTab?.id in homeTabs
-        navBack.alpha = if (home || canBack || activeTab?.id in openers) 1.0f else 0.34f
+        val tab = activeTab
+        val home = tab != null && tab.id in homeTabs
+        val canLeaveBack = home && tab != null && tab.id !in backHomeTabs
+        val canStepBack = !home && tab != null && (canBack || tab.id in openers || !tab.url.isNullOrBlank())
+        navBack.alpha = if (canLeaveBack || canStepBack) 1.0f else 0.34f
         navForward.alpha = if (!home && canForward) 1.0f else 0.34f
     }
 
@@ -3520,7 +3834,9 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
                 }
                 if (thumb != null) {
                     runOnUiThread {
-                        if (isDestroyedFlag || !core.isOpen() || tabUrls[tabId] == null) {
+                        if (isDestroyedFlag || !core.isOpen() ||
+                            (tabUrls[tabId].isNullOrBlank() && findTabById(tabId)?.url.isNullOrBlank())
+                        ) {
                             try { thumb.recycle() } catch (_: Exception) {}
                             return@runOnUiThread
                         }
@@ -3604,12 +3920,14 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
                         val closed = core.listClosedTabs().firstOrNull() ?: return@setOnClickListener
                         val (restored, effects) = core.restoreClosedTab(closed.id)
                         if (restored != null) {
+                            closeTabsOverlay()
                             activeTab = restored
                             ensureGeckoViewAttached()
                             geckoHost.applyEffects(effects) { id -> findTabById(id) }
                             renderActiveTab(restored, siteTabCount())
+                        } else {
+                            refreshTabsOverlayList()
                         }
-                        refreshTabsOverlayList()
                     }
                 }
             }
@@ -3732,10 +4050,15 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
         syncWindowSecurityFlag()
         when (tabsCategory) {
             TabsCategory.NORMAL -> {
-                val tabs = core.listTabs(sitesOnly = true)
+                val tabs = core.listTabs(includePrivate = false, sitesOnly = false).map { t ->
+                    t.copy(
+                        url = tabUrls[t.id] ?: t.url,
+                        title = tabTitles[t.id]?.takeIf { it.isNotBlank() } ?: t.title
+                    )
+                }
                 if (tabs.isEmpty()) {
                     list.addView(TextView(this).apply {
-                        text = "Нет открытых сайтов"
+                        text = t("Нет открытых вкладок", "No open tabs")
                         setTextColor(pal.textMuted)
                         textSize = 14f
                         gravity = Gravity.CENTER
@@ -3744,7 +4067,14 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
                 } else renderTabsCollection(pal, list, tabs)
             }
             TabsCategory.PRIVATE -> {
-                val privTabs = core.listTabs(includePrivate = true, sitesOnly = true).filter { it.isPrivate }
+                val privTabs = core.listTabs(includePrivate = true, sitesOnly = false)
+                    .filter { it.isPrivate }
+                    .map { t ->
+                        t.copy(
+                            url = tabUrls[t.id] ?: t.url,
+                            title = tabTitles[t.id]?.takeIf { it.isNotBlank() } ?: t.title
+                        )
+                    }
                 if (privTabs.isNotEmpty() || core.listTabs(true).any { it.isPrivate }) {
                     val wipeBtn = TextView(this).apply {
                         text = "Закрыть все приватные"
@@ -3770,7 +4100,11 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
                             tabProgress.keys.removeAll { it < 0L }
                             tabScrollY.keys.removeAll { it < 0L }
                             openers.keys.removeAll { it < 0L }
+                            popupChildTabs.removeAll { it < 0L }
                             homeTabs.removeAll { it < 0L }
+                            backHomeTabs.removeAll { it < 0L }
+                            translatedTabs.keys.removeAll { it < 0L }
+                            dismissedTranslateBar.removeAll { it < 0L }
                             storePages.keys.removeAll { it < 0L }
                             replacedStoreKeys.keys.removeAll { it < 0L }
                             autofillFormOrigins.keys.removeAll { it < 0L }
@@ -3940,6 +4274,7 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
             setOnClickListener {
                 closeTabsOverlay()
                 homeTabs.remove(tab.id)
+                backHomeTabs.remove(tab.id)
                 selectTabById(tab.id)
             }
 
@@ -3961,6 +4296,13 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
                             outline.setRoundRect(0, 0, v.width, v.height, dp(12).toFloat())
                         }
                     }
+                }
+                tab.url.isNullOrBlank() -> ImageView(context).apply {
+                    setImageResource(R.drawable.ic_quell_mark)
+                    setColorFilter(pal.textMuted)
+                    scaleType = ImageView.ScaleType.FIT_CENTER
+                    val inset = dp(if (isGrid) 28 else 10)
+                    setPadding(inset, inset, inset, inset)
                 }
                 else -> TextView(context).apply {
                     text = displayHost(tab.url.orEmpty()).take(1).uppercase()
@@ -4074,6 +4416,8 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
                         geckoContainer.visibility = View.VISIBLE
                         defaultLogoGroup.visibility = View.GONE
                         speedDialContainer.visibility = View.GONE
+                        wallpaperImage.visibility = View.GONE
+                        wallpaperScrim.visibility = View.GONE
                     }
                 }
                 return@runOnUiThread
@@ -4086,6 +4430,7 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
                 tabTitles[tabId].orEmpty()
             } else {
                 tabTitles.remove(tabId)
+                tabThumbnails.remove(tabId)
                 translatedTabs.remove(tabId)
                 dismissedTranslateBar.remove(tabId)
                 ""
@@ -4108,6 +4453,8 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
                 urlDisplay.setTextColor(palette().textPrimary)
                 geckoContainer.visibility = View.VISIBLE
                 defaultLogoGroup.visibility = View.GONE
+                wallpaperImage.visibility = View.GONE
+                wallpaperScrim.visibility = View.GONE
             }
         }
     }
@@ -4169,6 +4516,7 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
         if (isDestroyedFlag || !core.isOpen()) return 0L
         val (newTab, effects) = core.createTab(isPrivate, isPopup = true, initialUrl = url)
         rememberOpener(newTab)
+        popupChildTabs.add(newTab.id)
         val createdTab = newTab.copy(url = url)
         activeTab = createdTab
         tabUrls[newTab.id] = url
@@ -4386,6 +4734,7 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
             tabsOverlay?.visibility == View.VISIBLE ||
             extPopupOverlay?.visibility == View.VISIBLE ||
             findBar?.visibility == View.VISIBLE ||
+            (::onboarding.isInitialized && onboarding.isVisible()) ||
             (::overlays.isInitialized && overlays.isAnyVisible()) ||
             (::appearance.isInitialized && appearance.isVisible())
 
@@ -4464,7 +4813,7 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
             // APZ may deliver the end of a fling after the next DOWN. Keep
             // the viewport stable until Gecko receives UP or CANCEL.
             if (gestureTab != null) return@runOnUiThread
-            if (scrollY <= 0 || imeInsetPx > 0) {
+            if ((previous > 0 && scrollY <= 0) || imeInsetPx > 0) {
                 settleToolbar(false)
             } else if (previous != scrollY &&
                 topBarOffsetPx > 0f && topBarOffsetPx < toolbarMaxPx && toolbarSnap?.isRunning != true) {
@@ -4625,7 +4974,7 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
                 }
                 val handled = super.dispatchTouchEvent(ev)
                 if (sameTab && activeTab?.id == tab?.id && !isDestroyedFlag) {
-                    settleToolbar((tabScrollY[tab?.id] ?: 0) > 0 && topBarOffsetPx > toolbarMaxPx / 2f)
+                    settleToolbar(topBarOffsetPx > toolbarMaxPx / 2f)
                 }
                 return handled
             }

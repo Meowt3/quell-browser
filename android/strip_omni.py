@@ -129,6 +129,34 @@ def filter_components_manifest(raw: bytes) -> bytes:
     return "".join(kept_lines).encode("utf-8")
 
 
+TRANSLATIONS_PARENT_STUB = (
+    b"/* Quell no-op stub: Quell uses its own Rust inline translator; prevents "
+    b"GeckoViewNavigation.onLocationChange from throwing before dispatching GeckoView:LocationChange. */\n"
+    b"export class TranslationsParent {\n"
+    b"  static onLocationChange() {}\n"
+    b"  static getSupportedLanguages() { return Promise.resolve({ languagePairs: [] }); }\n"
+    b"  static getIsTranslationsEngineSupported() { return Promise.resolve(false); }\n"
+    b"}\n"
+)
+
+
+def patch_geckoview_navigation(raw: bytes) -> bytes:
+    txt = raw.decode("utf-8", errors="replace")
+    needle = "    lazy.TranslationsParent.onLocationChange(\n"
+    if needle in txt and "try {\n      lazy.TranslationsParent.onLocationChange(" not in txt:
+        txt = txt.replace(
+            "    lazy.TranslationsParent.onLocationChange(\n"
+            "      this.window,\n"
+            "      aLocationURI,\n"
+            "      aWebProgress\n"
+            "    );",
+            "    try {\n"
+            "      lazy.TranslationsParent.onLocationChange(this.window, aLocationURI, aWebProgress);\n"
+            "    } catch (_) {}",
+        )
+    return txt.encode("utf-8")
+
+
 def main() -> int:
     if len(sys.argv) != 3:
         print(f"Usage: {sys.argv[0]} <src_omni.ja> <dst_omni.ja>", file=sys.stderr)
@@ -164,10 +192,19 @@ def main() -> int:
                 payload = filter_chrome_manifest(payload)
             elif name == "components/components.manifest":
                 payload = filter_components_manifest(payload)
+            elif name == "modules/GeckoViewNavigation.sys.mjs":
+                payload = patch_geckoview_navigation(payload)
             zi = zipfile.ZipInfo(name, date_time=(2025, 1, 1, 0, 0, 0))
             zi.compress_type = zipfile.ZIP_DEFLATED
             zout.writestr(zi, payload, compress_type=zipfile.ZIP_DEFLATED, compresslevel=9)
             kept += 1
+
+        # Always provide a tiny no-op TranslationsParent stub so GeckoViewNavigation &
+        # GeckoViewTranslations never log Missing resource URL or abort onLocationChange.
+        zi_stub = zipfile.ZipInfo("actors/TranslationsParent.sys.mjs", date_time=(2025, 1, 1, 0, 0, 0))
+        zi_stub.compress_type = zipfile.ZIP_DEFLATED
+        zout.writestr(zi_stub, TRANSLATIONS_PARENT_STUB, compress_type=zipfile.ZIP_DEFLATED, compresslevel=9)
+        kept += 1
 
     os.replace(tmp, dst)
     with open(stamp_path, "w") as f:

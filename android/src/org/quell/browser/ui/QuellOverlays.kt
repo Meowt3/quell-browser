@@ -85,6 +85,10 @@ class QuellOverlays(
         fun onTranslatePageInline(targetLang: String) {}
         fun onRestorePageTranslation() {}
         fun currentTabTranslatedLang(): String? = null
+        fun isDarkReaderEnabled(): Boolean = false
+        fun darkReaderSummary(): String = ""
+        fun onToggleDarkReader(enabled: Boolean) {}
+        fun onOpenDarkReader() {}
     }
 
     enum class PanelTab { BOOKMARKS, HISTORY, NOTES, READING, EXTENSIONS, TRANSLATE, DOWNLOADS }
@@ -913,6 +917,32 @@ class QuellOverlays(
             else -> "Сайт: $safeHost · Обязательный доступ задан манифестом"
         }
         quick.caption(captionText)
+        val shieldState = runCatching { core.getShieldState(null) }.getOrNull()
+        val shieldOn = shieldState?.enabled == true
+        val shieldRules = shieldState?.ruleCount ?: 0
+        quick.switchRow(
+            label = "Quell Shield (Adblock)",
+            image = R.drawable.ic_shield,
+            checked = shieldOn,
+            detail = if (shieldOn) "Встроенный · $shieldRules правил" else "Выключен",
+            onLabelClick = { openShieldSheet() }
+        ) { _ ->
+            val updated = core.toggleShieldGlobal()
+            callbacks.onShieldStateChanged(updated, reloadActivePage = true)
+            openExtensions()
+        }
+        val darkOn = callbacks.isDarkReaderEnabled()
+        quick.switchRow(
+            label = "Quell Dark Reader",
+            image = R.drawable.ic_palette,
+            checked = darkOn,
+            detail = callbacks.darkReaderSummary().ifBlank { if (darkOn) "Встроенный · Вкл" else "Встроенный · Выкл" },
+            onLabelClick = { callbacks.onOpenDarkReader() }
+        ) { next ->
+            callbacks.onToggleDarkReader(next)
+            openExtensions()
+        }
+        quick.divider()
         quick.row("Пользовательские скрипты", R.drawable.ic_script,
             if (isPriv) "Только в обычных вкладках" else "Открыть панель"
         ) { callbacks.onOpenUserScripts(true) }
@@ -960,21 +990,29 @@ class QuellOverlays(
                     image = if (id in pins) R.drawable.ic_pin else R.drawable.ic_modules,
                     checked = coveringGranted,
                     detail = detailText,
+                    enabled = extBusyStatus == null,
                     bitmap = info.iconBitmap,
                     onLabelClick = {
                         openExtensionActionOrDetails(id, info)
-                    }
+                    },
+                    onDelete = { confirmUninstallExtension(id, name) }
                 ) { grant ->
                     changeSiteAccess(id, name, affected, grant)
                 }
             } else {
-                quick.row(
-                    name,
-                    if (id in pins) R.drawable.ic_pin else R.drawable.ic_modules,
-                    status,
-                    bitmap = info?.iconBitmap
-                ) {
-                    openExtensionActionOrDetails(id, info)
+                quick.switchRow(
+                    label = name,
+                    image = if (id in pins) R.drawable.ic_pin else R.drawable.ic_modules,
+                    checked = enabled,
+                    detail = status,
+                    enabled = extBusyStatus == null,
+                    bitmap = info?.iconBitmap,
+                    onLabelClick = {
+                        openExtensionActionOrDetails(id, info)
+                    },
+                    onDelete = { confirmUninstallExtension(id, name) }
+                ) { next ->
+                    callbacks.onToggleExtension(id, next)
                 }
             }
         }
@@ -1132,11 +1170,100 @@ class QuellOverlays(
             setOnClickListener { onClick() }
         }
 
+    private fun confirmUninstallExtension(extId: String, name: String) {
+        if (extBusyStatus != null) {
+            message(extBusyStatus!!)
+            return
+        }
+        val dlg = AlertDialog.Builder(context, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+            .setTitle("Удалить расширение?")
+            .setMessage("«$name» будет удалено из Quell.")
+            .setPositiveButton("Удалить") { _, _ ->
+                if (callbacks.isCoreOpen()) callbacks.onUninstallExtension(extId)
+            }
+            .setNegativeButton("Отмена", null).create()
+        if (callbacks.isCurrentTabPrivate()) dlg.window?.addFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE)
+        dlg.show()
+        callbacks.trackDialog(dlg)
+    }
+
+    private fun buildBuiltinModuleCard(
+        pal: ThemePalette,
+        iconRes: Int,
+        title: String,
+        subtitle: String,
+        checked: Boolean,
+        onClick: () -> Unit,
+        onToggle: (Boolean) -> Unit
+    ): View = LinearLayout(context).apply {
+        gravity = Gravity.CENTER_VERTICAL
+        setPadding(dp(13), dp(10), dp(10), dp(10))
+        background = cardDrawable(pal, false)
+        layoutParams = cardLayoutParams()
+        setOnClickListener { onClick() }
+        addView(ImageView(context).apply {
+            setImageResource(iconRes)
+            setColorFilter(if (checked) pal.accent else pal.textMuted)
+        }, dp(26), dp(26))
+        addView(LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(12), dp(4), dp(6), dp(4))
+            addView(TextView(context).apply {
+                text = title
+                textSize = 15f
+                setTextColor(pal.textPrimary)
+            })
+            addView(TextView(context).apply {
+                text = subtitle
+                textSize = 12f
+                setTextColor(pal.textMuted)
+            })
+        }, LinearLayout.LayoutParams(0, -2, 1f))
+        addView(android.widget.Switch(context).apply {
+            isChecked = checked
+            PlumeSheet.styleSwitch(this, pal, checked)
+            minimumWidth = dp(48)
+            minimumHeight = dp(48)
+            contentDescription = title
+            setOnCheckedChangeListener { _, next ->
+                if (next != checked) onToggle(next)
+            }
+        })
+    }
+
     private fun renderExtensionsTab(pal: ThemePalette, list: LinearLayout, query: String) {
         val saved = core.listExtensions().first.associateBy { it.extId }
         val live = callbacks.listLiveExtensions().associateBy { it.id }
         val pins = core.preferences().pinned
         extBusyStatus?.let { list.addView(emptyStateText(pal, it)) }
+
+        val shieldState = runCatching { core.getShieldState(null) }.getOrNull()
+        val shieldOn = shieldState?.enabled == true
+        val shieldRules = shieldState?.ruleCount ?: 0
+        val builtinShield = buildBuiltinModuleCard(
+            pal, R.drawable.ic_shield, "Quell Shield (Adblock)",
+            if (shieldOn) "Встроенный · $shieldRules правил" else "Встроенный · Выключен",
+            shieldOn,
+            onClick = { openShieldSheet { openPanel(PanelTab.EXTENSIONS) } },
+            onToggle = { _ ->
+                val updated = core.toggleShieldGlobal()
+                callbacks.onShieldStateChanged(updated, reloadActivePage = true)
+                refreshExtensionsIfVisible()
+            }
+        )
+        val darkOn = callbacks.isDarkReaderEnabled()
+        val builtinDark = buildBuiltinModuleCard(
+            pal, R.drawable.ic_palette, "Quell Dark Reader",
+            callbacks.darkReaderSummary().ifBlank { if (darkOn) "Встроенный · Вкл" else "Встроенный · Выкл" },
+            darkOn,
+            onClick = { callbacks.onOpenDarkReader() },
+            onToggle = { next ->
+                callbacks.onToggleDarkReader(next)
+                refreshExtensionsIfVisible()
+            }
+        )
+        list.addView(builtinShield)
+        list.addView(builtinDark)
         val cards = (live.keys + saved.keys).sortedByDescending { it in pins }.map { id ->
             val info = live[id]
             val record = saved[id]
@@ -1376,12 +1503,19 @@ class QuellOverlays(
                 })
             }, LinearLayout.LayoutParams(0, -2, 1f))
             addView(ImageView(context).apply {
+                setImageResource(R.drawable.ic_trash)
+                setColorFilter(Color.parseColor("#FFF08181"))
+                setPadding(dp(11), dp(11), dp(11), dp(11))
+                contentDescription = "Удалить: $name"
+                setOnClickListener { confirmUninstallExtension(extId, name) }
+            }, dp(44), dp(44))
+            addView(ImageView(context).apply {
                 setImageResource(R.drawable.ic_menu_dots)
                 setColorFilter(pal.textPrimary)
-                setPadding(dp(13), dp(13), dp(13), dp(13))
+                setPadding(dp(11), dp(11), dp(11), dp(11))
                 contentDescription = "Управление: $name"
                 setOnClickListener { showExtensionDetails(extId) }
-            }, dp(48), dp(48))
+            }, dp(42), dp(42))
             addView(android.widget.Switch(context).apply {
                 isChecked = enabled
                 PlumeSheet.styleSwitch(this, pal, enabled)

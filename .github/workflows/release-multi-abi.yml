@@ -1,0 +1,475 @@
+name: Build Multi-ABI Release APKs
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to build & upload APKs to (e.g. v1.0.0)"
+        required: true
+        default: "v1.0.0"
+
+permissions:
+  contents: write
+
+env:
+  GECKOVIEW_VER: "162.0.20261218144139"
+  CUSTOM_GV_URL: "https://github.com/Meowt3/quell-geckoview/releases/download/geckoview-162.0.2-quell/geckoview-quell-arm64-v8a-162.0.2.aar"
+  KOTLIN_VER: "2.1.20"
+  R8_VER: "9.6.3"
+  R8_SHA256: "1b6a1ae2e088c7821256c71e1e5df7b0d0b1e4ed397bede779bfe116754895ac"
+  NDK_API: "26"
+
+jobs:
+  build-release-apks:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout Quell Browser
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Install Rust Android targets
+        run: |
+          rustup target add aarch64-linux-android armv7-linux-androideabi x86_64-linux-android
+
+      - name: Locate Android SDK, Build-Tools, NDK & install kotlinc
+        run: |
+          SDK="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
+          BT_DIR="$(ls -d "$SDK/build-tools/"* | sort -V | tail -n 1)"
+          NDK_DIR="$(ls -d "$SDK/ndk/"* 2>/dev/null | sort -V | tail -n 1 || true)"
+          if [ -z "$NDK_DIR" ]; then
+            yes | "$SDK/cmdline-tools/latest/bin/sdkmanager" "ndk;27.2.12479018" >/dev/null
+            NDK_DIR="$SDK/ndk/27.2.12479018"
+          fi
+          PLATFORM_JAR="$(ls "$SDK/platforms/android-"*/android.jar | sort -V | tail -n 1)"
+          echo "SDK=$SDK" >> "$GITHUB_ENV"
+          echo "BT_DIR=$BT_DIR" >> "$GITHUB_ENV"
+          echo "NDK_DIR=$NDK_DIR" >> "$GITHUB_ENV"
+          echo "PLATFORM_JAR=$PLATFORM_JAR" >> "$GITHUB_ENV"
+          echo "$BT_DIR" >> "$GITHUB_PATH"
+          echo "$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64/bin" >> "$GITHUB_PATH"
+
+          curl -fsSL "https://github.com/JetBrains/kotlin/releases/download/v${KOTLIN_VER}/kotlin-compiler-${KOTLIN_VER}.zip" -o /tmp/kotlin.zip
+          unzip -q /tmp/kotlin.zip -d /tmp/kotlin
+          echo "/tmp/kotlin/kotlinc/bin" >> "$GITHUB_PATH"
+          echo "KOTLIN_STDLIB=/tmp/kotlin/kotlinc/lib/kotlin-stdlib.jar" >> "$GITHUB_ENV"
+
+          mkdir -p android/sdk
+          cp "$PLATFORM_JAR" android/sdk/android.jar
+          curl -fsSL "https://dl.google.com/dl/android/maven2/com/android/tools/r8/${R8_VER}/r8-${R8_VER}.jar" -o "android/sdk/r8-${R8_VER}.jar"
+          echo "${R8_SHA256}  android/sdk/r8-${R8_VER}.jar" | sha256sum -c -
+
+      - name: Build Rust libquell_core.so for arm64-v8a, armeabi-v7a, x86_64
+        run: |
+          TOOLCHAIN="$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          JNI_INC="$JAVA_HOME/include"
+          mkdir -p android/build/multi_lib/{arm64-v8a,armeabi-v7a,x86_64}
+
+          build_abi() {
+            local ABI="$1"
+            local RUST_TARGET="$2"
+            local CLANG_TARGET="$3"
+            local EXTRA_CFLAGS="$4"
+            local ENV_TARGET="${RUST_TARGET//-/_}"
+
+            echo "=== Building Rust staticlib for $ABI ($RUST_TARGET) ==="
+            (
+              cd rust
+              export "CC_${ENV_TARGET}=${TOOLCHAIN}/${CLANG_TARGET}-clang"
+              export "AR_${ENV_TARGET}=${TOOLCHAIN}/llvm-ar"
+              export "CFLAGS_${ENV_TARGET}=-Os -fno-asynchronous-unwind-tables -ffunction-sections -fdata-sections ${EXTRA_CFLAGS}"
+              export "CARGO_TARGET_${ENV_TARGET^^}_LINKER=${TOOLCHAIN}/${CLANG_TARGET}-clang"
+              RUSTFLAGS="-C force-unwind-tables=no" cargo build --locked --release --target "$RUST_TARGET" -p ffi-bridge
+            )
+
+            local STATIC_LIB="rust/target/${RUST_TARGET}/release/libquell_core.a"
+            local OUT_SO="android/build/multi_lib/${ABI}/libquell_core.so"
+            "${TOOLCHAIN}/${CLANG_TARGET}-clang" \
+              ${EXTRA_CFLAGS} \
+              -O2 -fPIC -shared \
+              -ffunction-sections -fdata-sections \
+              -I"$JNI_INC" -I"$JNI_INC/linux" \
+              -Wl,-z,max-page-size=16384 \
+              -Wl,--gc-sections -Wl,--as-needed \
+              -Wl,--exclude-libs,ALL \
+              -Wl,--version-script="android/native/jni_exports.map" \
+              "android/native/jni_bridge.c" \
+              "$STATIC_LIB" \
+              -llog -ldl -lm \
+              -o "$OUT_SO"
+            "${TOOLCHAIN}/llvm-strip" --strip-unneeded "$OUT_SO"
+            ls -lh "$OUT_SO"
+          }
+
+          build_abi "arm64-v8a"   "aarch64-linux-android"   "aarch64-linux-android${NDK_API}" ""
+          build_abi "armeabi-v7a" "armv7-linux-androideabi" "armv7a-linux-androideabi${NDK_API}" "-march=armv7-a -mthumb"
+          build_abi "x86_64"      "x86_64-linux-android"    "x86_64-linux-android${NDK_API}" ""
+
+      - name: Fetch AndroidX, Media3, FIDO & GeckoView AARs (all 3 ABIs)
+        run: |
+          mkdir -p android/deps/{cache,extracted,geckoview_abls}
+          python3 - <<'PY'
+          import os, subprocess, zipfile
+          from pathlib import Path
+
+          cache = Path("android/deps/cache")
+          extracted = Path("android/deps/extracted")
+          gv_ver = os.environ["GECKOVIEW_VER"]
+
+          DEPS = [
+              # Google Maven
+              ("https://dl.google.com/dl/android/maven2", "androidx.annotation", "annotation-experimental", "1.6.0", "aar"),
+              ("https://dl.google.com/dl/android/maven2", "androidx.annotation", "annotation-jvm", "1.11.0", "jar"),
+              ("https://dl.google.com/dl/android/maven2", "androidx.arch.core", "core-common", "2.2.0", "jar"),
+              ("https://dl.google.com/dl/android/maven2", "androidx.arch.core", "core-runtime", "2.2.0", "aar"),
+              ("https://dl.google.com/dl/android/maven2", "androidx.collection", "collection-jvm", "1.7.0", "jar"),
+              ("https://dl.google.com/dl/android/maven2", "androidx.concurrent", "concurrent-futures", "1.0.0", "jar"),
+              ("https://dl.google.com/dl/android/maven2", "androidx.core", "core-viewtree", "1.0.0", "aar"),
+              ("https://dl.google.com/dl/android/maven2", "androidx.core", "core", "1.19.1", "aar"),
+              ("https://dl.google.com/dl/android/maven2", "androidx.exifinterface", "exifinterface", "1.3.6", "aar"),
+              ("https://dl.google.com/dl/android/maven2", "androidx.interpolator", "interpolator", "1.0.0", "aar"),
+              ("https://dl.google.com/dl/android/maven2", "androidx.lifecycle", "lifecycle-common-jvm", "2.10.0", "jar"),
+              ("https://dl.google.com/dl/android/maven2", "androidx.lifecycle", "lifecycle-process", "2.11.0", "aar"),
+              ("https://dl.google.com/dl/android/maven2", "androidx.lifecycle", "lifecycle-runtime-android", "2.10.0", "aar"),
+              ("https://dl.google.com/dl/android/maven2", "androidx.media3", "media3-common", "1.11.1", "aar"),
+              ("https://dl.google.com/dl/android/maven2", "androidx.media3", "media3-container", "1.11.1", "aar"),
+              ("https://dl.google.com/dl/android/maven2", "androidx.media3", "media3-database", "1.11.1", "aar"),
+              ("https://dl.google.com/dl/android/maven2", "androidx.media3", "media3-datasource", "1.11.1", "aar"),
+              ("https://dl.google.com/dl/android/maven2", "androidx.media3", "media3-decoder", "1.11.1", "aar"),
+              ("https://dl.google.com/dl/android/maven2", "androidx.media3", "media3-exoplayer-hls", "1.11.1", "aar"),
+              ("https://dl.google.com/dl/android/maven2", "androidx.media3", "media3-exoplayer", "1.11.1", "aar"),
+              ("https://dl.google.com/dl/android/maven2", "androidx.media3", "media3-extractor", "1.11.1", "aar"),
+              ("https://dl.google.com/dl/android/maven2", "androidx.profileinstaller", "profileinstaller", "1.4.0", "aar"),
+              ("https://dl.google.com/dl/android/maven2", "androidx.startup", "startup-runtime", "1.1.1", "aar"),
+              ("https://dl.google.com/dl/android/maven2", "androidx.tracing", "tracing", "1.2.0", "aar"),
+              ("https://dl.google.com/dl/android/maven2", "androidx.versionedparcelable", "versionedparcelable", "1.1.1", "aar"),
+              # Maven Central
+              ("https://repo1.maven.org/maven2", "com.google.guava", "failureaccess", "1.0.2", "jar"),
+              ("https://repo1.maven.org/maven2", "com.google.guava", "guava", "33.3.1-android", "jar"),
+              ("https://repo1.maven.org/maven2", "org.jetbrains.kotlinx", "kotlinx-coroutines-android", "1.9.0", "jar"),
+              ("https://repo1.maven.org/maven2", "org.jetbrains.kotlinx", "kotlinx-coroutines-core-jvm", "1.9.0", "jar"),
+              ("https://repo1.maven.org/maven2", "org.jetbrains", "annotations", "23.0.0", "jar"),
+              ("https://repo1.maven.org/maven2", "org.jspecify", "jspecify", "1.0.0", "jar"),
+              ("https://repo1.maven.org/maven2", "org.yaml", "snakeyaml", "2.2", "jar"),
+          ]
+
+          for repo, group, art, ver, ext in DEPS:
+              dest = cache / f"{group}_{art}_{ver}.{ext}"
+              url = f"{repo}/{group.replace('.', '/')}/{art}/{ver}/{art}-{ver}.{ext}"
+              subprocess.run(["curl", "-fsSL", "--retry", "3", url, "-o", str(dest)], check=True)
+              if ext == "aar":
+                  out_dir = extracted / f"{group}_{art}"
+                  out_dir.mkdir(parents=True, exist_ok=True)
+                  with zipfile.ZipFile(dest) as zf:
+                      zf.extractall(out_dir)
+
+          # Download custom ThinLTO arm64-v8a GeckoView + matching official Maven AARs for all 3 ABIs
+          abi_urls = {
+              "arm64-v8a": os.environ["CUSTOM_GV_URL"],
+              "arm64-v8a-stock": f"https://maven.mozilla.org/maven2/org/mozilla/geckoview/geckoview-arm64-v8a/{gv_ver}/geckoview-arm64-v8a-{gv_ver}.aar",
+              "armeabi-v7a": f"https://maven.mozilla.org/maven2/org/mozilla/geckoview/geckoview-armeabi-v7a/{gv_ver}/geckoview-armeabi-v7a-{gv_ver}.aar",
+              "x86_64": f"https://maven.mozilla.org/maven2/org/mozilla/geckoview/geckoview-x86_64/{gv_ver}/geckoview-x86_64-{gv_ver}.aar",
+          }
+          for abi, url in abi_urls.items():
+              aar = Path(f"android/deps/geckoview_abls/geckoview-{abi}.aar")
+              print(f"Downloading GeckoView {abi} ...")
+              subprocess.run(["curl", "-fsSL", "--retry", "3", url, "-o", str(aar)], check=True)
+              out_dir = Path(f"android/deps/geckoview_abls/{abi}")
+              out_dir.mkdir(parents=True, exist_ok=True)
+              with zipfile.ZipFile(aar) as zf:
+                  zf.extractall(out_dir)
+
+          # Install arm64-v8a GeckoView as primary extracted AAR for manifest/resources/Java compile
+          primary = extracted / "org.mozilla.geckoview_geckoview-arm64-v8a"
+          primary.mkdir(parents=True, exist_ok=True)
+          with zipfile.ZipFile("android/deps/geckoview_abls/geckoview-arm64-v8a.aar") as zf:
+              zf.extractall(primary)
+          PY
+          python3 android/prepare_fido.py
+
+      - name: Compile Resources, Kotlin & R8 DEX (shared across all APKs)
+        run: |
+          BUILD_DIR="android/build"
+          DEPS_DIR="android/deps"
+          ANDROID_DIR="android"
+          ANDROID_JAR="$ANDROID_DIR/sdk/android.jar"
+          APP_ID="org.quell.browser"
+          mkdir -p "$BUILD_DIR"/{gen,classes,dex,res_flat,release_apks}
+
+          # Merge manifests (same logic as android/build.sh)
+          MERGED_MANIFEST="$BUILD_DIR/AndroidManifest.merged.xml"
+          python3 - "$ANDROID_DIR/AndroidManifest.xml" "$DEPS_DIR/extracted" "$MERGED_MANIFEST" "$APP_ID" <<'PY'
+          import os, sys, xml.etree.ElementTree as ET
+          ANDROID_NS = "http://schemas.android.com/apk/res/android"
+          TOOLS_NS = "http://schemas.android.com/tools"
+          ET.register_namespace("android", ANDROID_NS)
+          base_path, extracted_dir, out_path, app_id = sys.argv[1:5]
+          base_tree = ET.parse(base_path)
+          base_app = base_tree.getroot().find("application")
+          def clean_elem(elem):
+              for k in list(elem.attrib.keys()):
+                  if k.startswith(f"{{{TOOLS_NS}}}"):
+                      del elem.attrib[k]
+                  else:
+                      elem.attrib[k] = elem.attrib[k].replace("${applicationId}", app_id)
+              for c in elem:
+                  clean_elem(c)
+          existing_providers, existing_services, existing_receivers = {}, set(), set()
+          for child in list(base_app):
+              name = child.attrib.get(f"{{{ANDROID_NS}}}name")
+              if child.tag == "provider" and name: existing_providers[name] = child
+              elif child.tag == "service" and name: existing_services.add(name)
+              elif child.tag == "receiver" and name: existing_receivers.add(name)
+          for lib_name in sorted(os.listdir(extracted_dir)):
+              mf = os.path.join(extracted_dir, lib_name, "AndroidManifest.xml")
+              if not os.path.isfile(mf): continue
+              lib_app = ET.parse(mf).getroot().find("application")
+              if lib_app is None: continue
+              for child in list(lib_app):
+                  clean_elem(child)
+                  name = child.attrib.get(f"{{{ANDROID_NS}}}name")
+                  if child.tag == "provider" and name:
+                      if name in existing_providers:
+                          target = existing_providers[name]
+                          em = {m.attrib.get(f"{{{ANDROID_NS}}}name") for m in target.findall("meta-data")}
+                          for m in list(child.findall("meta-data")):
+                              mn = m.attrib.get(f"{{{ANDROID_NS}}}name")
+                              if mn and mn not in em:
+                                  target.append(m); em.add(mn)
+                      else:
+                          existing_providers[name] = child; base_app.append(child)
+                  elif child.tag == "service" and name:
+                      if name == "org.mozilla.gecko.crashhelper.CrashHelper": continue
+                      if name not in existing_services:
+                          existing_services.add(name); base_app.append(child)
+                  elif child.tag == "receiver" and name:
+                      if name not in existing_receivers:
+                          existing_receivers.add(name); base_app.append(child)
+                  elif child.tag == "activity" and name == "com.google.android.gms.common.api.GoogleApiActivity":
+                      base_app.append(child)
+                  elif child.tag in ("meta-data", "uses-library"):
+                      base_app.append(child)
+          base_tree.write(out_path, encoding="utf-8", xml_declaration=True)
+          PY
+
+          aapt2 compile --dir "$ANDROID_DIR/res" -o "$BUILD_DIR/res_flat/app_res.zip"
+          EXTRA_RES_ZIPS=()
+          EXTRA_PACKAGES=()
+          for aar_dir in "$DEPS_DIR/extracted"/*; do
+            [ -d "$aar_dir" ] || continue
+            res_dir="$aar_dir/res"
+            if [ -d "$res_dir" ] && [ -n "$(find "$res_dir" -type f | head -n 1)" ]; then
+              base_name="$(basename "$aar_dir")"
+              out_zip="$BUILD_DIR/res_flat/${base_name}.zip"
+              if aapt2 compile --dir "$res_dir" -o "$out_zip"; then
+                EXTRA_RES_ZIPS+=("$out_zip")
+                pkg_name="$(python3 -c 'import re,sys; m=re.search(r"package=\"([^\"]+)\"", open(sys.argv[1]).read()); print(m.group(1) if m else "")' "$aar_dir/AndroidManifest.xml" 2>/dev/null || true)"
+                if [ -n "$pkg_name" ] && [ "$pkg_name" != "$APP_ID" ]; then
+                  EXTRA_PACKAGES+=("--extra-packages" "$pkg_name")
+                fi
+              fi
+            fi
+          done
+
+          AAPT_LINK_ARGS=(
+            -I "$ANDROID_JAR"
+            --manifest "$MERGED_MANIFEST"
+            --java "$BUILD_DIR/gen"
+            --proguard "$BUILD_DIR/aapt_rules.pro"
+            --auto-add-overlay
+            --min-sdk-version 26
+            --target-sdk-version 34
+            -o "$BUILD_DIR/resources.apk"
+            "$BUILD_DIR/res_flat/app_res.zip"
+          )
+          for z in "${EXTRA_RES_ZIPS[@]}"; do AAPT_LINK_ARGS+=(-R "$z"); done
+          for p in "${EXTRA_PACKAGES[@]}"; do AAPT_LINK_ARGS+=("$p"); done
+          aapt2 link "${AAPT_LINK_ARGS[@]}"
+
+          DEP_JARS=()
+          while IFS= read -r -d '' j; do DEP_JARS+=("$j"); done < <(find "$DEPS_DIR/cache" -maxdepth 1 -name '*.jar' -print0)
+          while IFS= read -r -d '' j; do DEP_JARS+=("$j"); done < <(find "$DEPS_DIR/extracted" -name 'classes.jar' -print0)
+          while IFS= read -r -d '' j; do DEP_JARS+=("$j"); done < <(find "$DEPS_DIR/extracted" -path '*/libs/*.jar' -print0)
+
+          CLASSPATH="$ANDROID_JAR"
+          for j in "${DEP_JARS[@]}"; do CLASSPATH="$CLASSPATH:$j"; done
+
+          mapfile -d '' R_FILES < <(find "$BUILD_DIR/gen" -name '*.java' -print0)
+          javac --release 17 -cp "$CLASSPATH" -d "$BUILD_DIR/classes" "${R_FILES[@]}"
+
+          mapfile -d '' KT_FILES < <(find "$ANDROID_DIR/src" -name '*.kt' -print0)
+          kotlinc -jvm-target 17 -cp "$CLASSPATH:$BUILD_DIR/classes" -d "$BUILD_DIR/classes" "${KT_FILES[@]}"
+
+          jar cf "$BUILD_DIR/app_classes.jar" -C "$BUILD_DIR/classes" .
+          D8_INPUTS=("$BUILD_DIR/app_classes.jar" "$KOTLIN_STDLIB")
+          for j in "${DEP_JARS[@]}"; do
+            base_j="$(basename "$j")"
+            [[ "$base_j" == kotlin-stdlib* ]] && continue
+            [[ "$base_j" == com.google.guava_listenablefuture_* ]] && continue
+            D8_INPUTS+=("$j")
+          done
+
+          R8_PG_ARGS=(--pg-conf "$ANDROID_DIR/proguard-rules.pro" --pg-conf "$BUILD_DIR/aapt_rules.pro")
+          while IFS= read -r -d '' pg; do R8_PG_ARGS+=(--pg-conf "$pg"); done < <(find "$DEPS_DIR/extracted" -name 'proguard.txt' -print0)
+
+          mkdir -p "$BUILD_DIR/dex-custom" "$BUILD_DIR/dex-stock"
+          java -Xmx2048m -cp "$ANDROID_DIR/sdk/r8-${R8_VER}.jar" com.android.tools.r8.R8 \
+            --min-api 26 --release \
+            --lib "$ANDROID_JAR" \
+            "${R8_PG_ARGS[@]}" \
+            --output "$BUILD_DIR/dex-custom" \
+            "${D8_INPUTS[@]}"
+
+          # Build stock-GeckoView DEX so armeabi-v7a, x86_64, and universal APKs use 100% ABI-matched classes.dex + libxul.so + omni.ja
+          D8_STOCK=()
+          for inp in "${D8_INPUTS[@]}"; do
+            if [[ "$inp" == *"/org.mozilla.geckoview_geckoview-arm64-v8a/classes.jar" ]]; then
+              D8_STOCK+=("$DEPS_DIR/geckoview_abls/arm64-v8a-stock/classes.jar")
+            else
+              D8_STOCK+=("$inp")
+            fi
+          done
+          java -Xmx2048m -cp "$ANDROID_DIR/sdk/r8-${R8_VER}.jar" com.android.tools.r8.R8 \
+            --min-api 26 --release \
+            --lib "$ANDROID_JAR" \
+            "${R8_PG_ARGS[@]}" \
+            --output "$BUILD_DIR/dex-stock" \
+            "${D8_STOCK[@]}"
+
+          python3 "$ANDROID_DIR/strip_omni.py" "$DEPS_DIR/geckoview_abls/arm64-v8a/assets/omni.ja" "$BUILD_DIR/omni-arm64-v8a.ja"
+          python3 "$ANDROID_DIR/strip_omni.py" "$DEPS_DIR/geckoview_abls/arm64-v8a-stock/assets/omni.ja" "$BUILD_DIR/omni-arm64-v8a-stock.ja"
+          python3 "$ANDROID_DIR/strip_omni.py" "$DEPS_DIR/geckoview_abls/armeabi-v7a/assets/omni.ja" "$BUILD_DIR/omni-armeabi-v7a.ja"
+          python3 "$ANDROID_DIR/strip_omni.py" "$DEPS_DIR/geckoview_abls/x86_64/assets/omni.ja" "$BUILD_DIR/omni-x86_64.ja"
+
+      - name: Package, 16KB Align & Sign Multi-ABI APKs
+        env:
+          TAG: ${{ github.event.inputs.tag }}
+          QUELL_KEYSTORE_B64: ${{ secrets.QUELL_KEYSTORE_B64 }}
+          QUELL_KEYSTORE_PASS: ${{ secrets.QUELL_KEYSTORE_PASS }}
+          QUELL_KEY_ALIAS: ${{ secrets.QUELL_KEY_ALIAS }}
+          QUELL_KEY_PASS: ${{ secrets.QUELL_KEY_PASS }}
+        run: |
+          if [[ ! "$TAG" =~ ^v?[0-9A-Za-z._-]+$ ]]; then
+            echo "Invalid release tag: $TAG" >&2
+            exit 1
+          fi
+          BUILD_DIR="android/build"
+          KEYSTORE="$BUILD_DIR/quell-release.jks"
+          KS_PASS="${QUELL_KEYSTORE_PASS:-quell123}"
+          KEY_ALIAS="${QUELL_KEY_ALIAS:-quell}"
+          KEY_PASS="${QUELL_KEY_PASS:-$KS_PASS}"
+          if [ -n "$QUELL_KEYSTORE_B64" ]; then
+            printf '%s' "$QUELL_KEYSTORE_B64" | base64 -d > "$KEYSTORE"
+          else
+            echo "::warning::QUELL_KEYSTORE_B64 secret not set; generating ephemeral signing key (set secrets for persistent upgrades)."
+            keytool -genkeypair -v \
+              -keystore "$KEYSTORE" \
+              -storepass "$KS_PASS" \
+              -alias "$KEY_ALIAS" \
+              -keypass "$KEY_PASS" \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -dname "CN=Quell Release,O=Quell,C=XX"
+          fi
+
+          package_apk() {
+            local VARIANT="$1"
+            local DEX_DIR="$2"
+            local OMNI_FILE="$3"
+            local GV_ARM64_SRC="$4"
+            shift 4
+            local ABIS=("$@")
+            local UNALIGNED="$BUILD_DIR/Quell-${VARIANT}-unaligned.apk"
+            local ALIGNED="$BUILD_DIR/Quell-${VARIANT}-aligned.apk"
+            local FINAL="$BUILD_DIR/release_apks/Quell-${TAG}-${VARIANT}.apk"
+
+            python3 - "$BUILD_DIR/resources.apk" "$DEX_DIR" "$BUILD_DIR/multi_lib" "android/deps/geckoview_abls" "android/deps/extracted" "android/assets" "$UNALIGNED" "$OMNI_FILE" "$GV_ARM64_SRC" "${ABIS[@]}" <<'PY'
+          import os, sys, zipfile
+          res_apk, dex_dir, our_lib_dir, gv_abls_dir, extracted_dir, app_assets_dir, out_apk, stripped_omni, gv_arm64_src = sys.argv[1:10]
+          abis = sys.argv[10:]
+          SKIP_NATIVE_LIBS = {"libcrashhelper.so", "libcrashtools.so"}
+
+          with zipfile.ZipFile(res_apk, "r") as zin, zipfile.ZipFile(out_apk, "w", compresslevel=9) as zout:
+              seen = set()
+              for info in zin.infolist():
+                  data = zin.read(info.filename)
+                  compress = zipfile.ZIP_STORED if info.filename == "resources.arsc" else info.compress_type
+                  zout.writestr(info.filename, data, compress_type=compress, compresslevel=9)
+                  seen.add(info.filename)
+              for fn in sorted(os.listdir(dex_dir)):
+                  if fn.endswith(".dex"):
+                      zout.write(os.path.join(dex_dir, fn), fn, compress_type=zipfile.ZIP_DEFLATED, compresslevel=9)
+                      seen.add(fn)
+              for abi in abis:
+                  so_path = os.path.join(our_lib_dir, abi, "libquell_core.so")
+                  arc = f"lib/{abi}/libquell_core.so"
+                  if os.path.isfile(so_path) and arc not in seen:
+                      zout.write(so_path, arc, compress_type=zipfile.ZIP_STORED)
+                      seen.add(arc)
+                  src_abi_dir = gv_arm64_src if abi == "arm64-v8a" else abi
+                  gv_jni = os.path.join(gv_abls_dir, src_abi_dir, "jni", abi)
+                  if os.path.isdir(gv_jni):
+                      for fn in sorted(os.listdir(gv_jni)):
+                          if fn.endswith(".so") and fn not in SKIP_NATIVE_LIBS:
+                              arc = f"lib/{abi}/{fn}"
+                              if arc not in seen:
+                                  zout.write(os.path.join(gv_jni, fn), arc, compress_type=zipfile.ZIP_STORED)
+                                  seen.add(arc)
+              if os.path.isdir(app_assets_dir):
+                  for root, _, files in os.walk(app_assets_dir):
+                      for fn in sorted(files):
+                          full = os.path.join(root, fn)
+                          rel = os.path.relpath(full, app_assets_dir)
+                          arc = f"assets/{rel}"
+                          if arc not in seen:
+                              zout.write(full, arc, compress_type=zipfile.ZIP_DEFLATED, compresslevel=9)
+                              seen.add(arc)
+              for name in sorted(os.listdir(extracted_dir)):
+                  assets_dir = os.path.join(extracted_dir, name, "assets")
+                  if os.path.isdir(assets_dir):
+                      for root, _, files in os.walk(assets_dir):
+                          for fn in sorted(files):
+                              full = os.path.join(root, fn)
+                              rel = os.path.relpath(full, assets_dir)
+                              arc = f"assets/{rel}"
+                              if arc == "assets/omni.ja" and os.path.isfile(stripped_omni):
+                                  full = stripped_omni
+                              if arc not in seen:
+                                  ctype = zipfile.ZIP_STORED if fn.endswith(".ja") else zipfile.ZIP_DEFLATED
+                                  zout.write(full, arc, compress_type=ctype, compresslevel=9)
+                                  seen.add(arc)
+          print(f"Packaged {len(seen)} entries -> {out_apk} (ABIs={abis})")
+          PY
+
+            zipalign -f -P 16 4 "$UNALIGNED" "$ALIGNED"
+            apksigner sign --ks "$KEYSTORE" --ks-key-alias "$KEY_ALIAS" --ks-pass "pass:$KS_PASS" --key-pass "pass:$KEY_PASS" --out "$FINAL" "$ALIGNED"
+            apksigner verify --verbose "$FINAL"
+            python3 android/tests/check_webauthn.py "$FINAL"
+            rm -f "$UNALIGNED" "$ALIGNED"
+          }
+
+          package_apk "arm64-v8a"   "$BUILD_DIR/dex-custom" "$BUILD_DIR/omni-arm64-v8a.ja"       "arm64-v8a"       arm64-v8a
+          package_apk "armeabi-v7a" "$BUILD_DIR/dex-stock"  "$BUILD_DIR/omni-armeabi-v7a.ja"     "arm64-v8a-stock" armeabi-v7a
+          package_apk "x86_64"      "$BUILD_DIR/dex-stock"  "$BUILD_DIR/omni-x86_64.ja"          "arm64-v8a-stock" x86_64
+          package_apk "universal"   "$BUILD_DIR/dex-stock"  "$BUILD_DIR/omni-arm64-v8a-stock.ja" "arm64-v8a-stock" arm64-v8a armeabi-v7a x86_64
+
+          (cd "$BUILD_DIR/release_apks" && sha256sum *.apk > SHA256SUMS.txt && cat SHA256SUMS.txt)
+          ls -lh "$BUILD_DIR/release_apks"
+
+      - name: Upload Multi-ABI APKs to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.event.inputs.tag }}
+        run: |
+          if [[ ! "$TAG" =~ ^v?[0-9A-Za-z._-]+$ ]]; then
+            echo "Invalid release tag: $TAG" >&2
+            exit 1
+          fi
+          gh release upload "$TAG" android/build/release_apks/*.apk android/build/release_apks/SHA256SUMS.txt --clobber

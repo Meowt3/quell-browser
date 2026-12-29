@@ -153,8 +153,11 @@ class GeckoHost(
     fun isShieldConfigLoaded(): Boolean = shieldPort != null && lastConfigPushedPort === shieldPort
     private val canGoBackMap = HashMap<Long, Boolean>()
     private val canGoForwardMap = HashMap<Long, Boolean>()
+    private val historyIndexMap = HashMap<Long, Int>()
+    private val historySizeMap = HashMap<Long, Int>()
     private val scrollYMap = HashMap<Long, Double>()
     private var geckoView: GeckoView? = null
+    private var surfaceBgColor: Int = 0xFF0D0E12.toInt()
     // Normal tab IDs are >= 1, private tab IDs are <= -1; 0L means no tab attached.
     private var attachedTabId: Long = 0L
     private var activeExtSession: GeckoSession? = null
@@ -500,8 +503,14 @@ class GeckoHost(
         return err?.message ?: "Неизвестная ошибка установки"
     }
 
+    fun setSurfaceBackgroundColor(color: Int) {
+        surfaceBgColor = color
+        geckoView?.setBackgroundColor(color)
+    }
+
     fun attachView(view: GeckoView) {
         geckoView = view
+        view.setBackgroundColor(surfaceBgColor)
         if (attachedTabId != 0L) {
             val session = sessions[attachedTabId]
             if (session != null) {
@@ -595,6 +604,11 @@ class GeckoHost(
     fun pushStoreState(state: JSONObject) {
         latestStoreState = if (state.optBoolean("isPrivate", true)) null else state
         pushStoreStateToPort(shieldPort, state)
+    }
+
+    fun pushDarkConfig(config: JSONObject) {
+        latestDarkConfig = config
+        pushDarkConfigToPort(shieldPort, config)
     }
 
     fun cancelAutofill(webTab: Int, docKey: String, request: String?) {
@@ -841,22 +855,19 @@ class GeckoHost(
     }
 
     fun goBack(tabId: Long): Boolean {
-        if (canGoBack(tabId)) {
-            val session = sessions[tabId]?.takeIf { it.isOpen } ?: return false
-            // Pass userInteraction=false so Gecko's history-manipulation intervention never
-            // skips past legitimate gallery/list pages and throws the user off the site.
-            session.goBack(false)
-            return true
-        }
-        return false
+        val session = sessions[tabId]?.takeIf { it.isOpen } ?: return false
+        if (!canGoBack(tabId)) return false
+        // userInteraction=false steps back by exact 1 entry in Gecko's authoritative shistory
+        // without triggering history-manipulation skipping or relying on stale cached indices.
+        session.goBack(false)
+        return true
     }
 
     fun goForward(tabId: Long): Boolean {
-        if (canGoForward(tabId)) {
-            sessions[tabId]?.goForward(false)
-            return true
-        }
-        return false
+        val session = sessions[tabId]?.takeIf { it.isOpen } ?: return false
+        if (!canGoForward(tabId)) return false
+        session.goForward(false)
+        return true
     }
 
     fun reload(tabId: Long) {
@@ -883,6 +894,8 @@ class GeckoHost(
         popupTabIds.clear()
         canGoBackMap.clear()
         canGoForwardMap.clear()
+        historyIndexMap.clear()
+        historySizeMap.clear()
         scrollYMap.clear()
         attachedTabId = 0L
     }
@@ -933,6 +946,7 @@ class GeckoHost(
 
     private fun clearSessionDelegates(session: GeckoSession) {
         session.navigationDelegate = null
+        session.historyDelegate = null
         session.contentDelegate = null
         session.progressDelegate = null
         session.permissionDelegate = null
@@ -960,11 +974,14 @@ class GeckoHost(
         callbacks.onAudioStateChanged(tabId, false)
         canGoBackMap.remove(tabId)
         canGoForwardMap.remove(tabId)
+        historyIndexMap.remove(tabId)
+        historySizeMap.remove(tabId)
         scrollYMap.remove(tabId)
     }
 
     private fun bindSessionToView(view: GeckoView, session: GeckoSession) {
         if (view.session !== session) {
+            view.coverUntilFirstPaint(surfaceBgColor)
             if (view.session != null) {
                 view.releaseSession()
             }
@@ -1070,13 +1087,13 @@ class GeckoHost(
             override fun onCanGoBack(s: GeckoSession, canGoBack: Boolean) {
                 if (sessions[tabId] !== s) return
                 canGoBackMap[tabId] = canGoBack
-                callbacks.onNavigationStateChange(tabId, canGoBack, canGoForward(tabId))
+                callbacks.onNavigationStateChange(tabId, canGoBack(tabId), canGoForward(tabId))
             }
 
             override fun onCanGoForward(s: GeckoSession, canGoForward: Boolean) {
                 if (sessions[tabId] !== s) return
                 canGoForwardMap[tabId] = canGoForward
-                callbacks.onNavigationStateChange(tabId, canGoBack(tabId), canGoForward)
+                callbacks.onNavigationStateChange(tabId, canGoBack(tabId), canGoForward(tabId))
             }
 
             override fun onNewSession(s: GeckoSession, uri: String): GeckoResult<GeckoSession> {
@@ -1199,6 +1216,8 @@ class GeckoHost(
                 popupTabIds.remove(tabId)
                 canGoBackMap.remove(tabId)
                 canGoForwardMap.remove(tabId)
+                historyIndexMap.remove(tabId)
+                historySizeMap.remove(tabId)
                 scrollYMap.remove(tabId)
                 callbacks.onAudioStateChanged(tabId, false)
                 callbacks.onContentProcessKilled(tabId)
@@ -1218,6 +1237,8 @@ class GeckoHost(
                 popupTabIds.remove(tabId)
                 canGoBackMap.remove(tabId)
                 canGoForwardMap.remove(tabId)
+                historyIndexMap.remove(tabId)
+                historySizeMap.remove(tabId)
                 scrollYMap.remove(tabId)
                 callbacks.onAudioStateChanged(tabId, false)
                 callbacks.onContentProcessKilled(tabId)
@@ -1337,6 +1358,23 @@ class GeckoHost(
             }
         }
 
+        session.historyDelegate = object : GeckoSession.HistoryDelegate {
+            override fun onHistoryStateChange(
+                s: GeckoSession,
+                historyList: GeckoSession.HistoryDelegate.HistoryList
+            ) {
+                if (sessions[tabId] !== s) return
+                historyIndexMap[tabId] = historyList.currentIndex
+                historySizeMap[tabId] = historyList.size
+                canGoBackMap[tabId] = historyList.currentIndex > 0
+                canGoForwardMap[tabId] = historyList.currentIndex + 1 < historyList.size
+                if (tabId > 0L) {
+                    android.util.Log.i("QuellDiag", "hist tab=$tabId idx=${historyList.currentIndex} size=${historyList.size} back=${canGoBack(tabId)} fwd=${canGoForward(tabId)}")
+                }
+                callbacks.onNavigationStateChange(tabId, canGoBack(tabId), canGoForward(tabId))
+            }
+        }
+
         session.progressDelegate = object : GeckoSession.ProgressDelegate {
             override fun onProgressChange(s: GeckoSession, progress: Int) {
                 callbacks.onProgressChange(tabId, progress)
@@ -1432,6 +1470,8 @@ class GeckoHost(
         private var latestShieldConfig: JSONObject = JSONObject()
         @Volatile
         private var latestStoreState: JSONObject? = null
+        @Volatile
+        private var latestDarkConfig: JSONObject? = null
         @Volatile
         private var activeCallbacks: Callbacks? = null
         @Volatile
@@ -1848,6 +1888,7 @@ class GeckoHost(
                                                         pushShieldConfigToPort(p, latestShieldConfig)
                                                     }
                                                     latestStoreState?.let { pushStoreStateToPort(p, it) }
+                                                    latestDarkConfig?.let { pushDarkConfigToPort(p, it) }
                                                     activeCallbacks?.onUserScriptsReady()
                                                 }
                                                 "script_status" -> {
@@ -1936,6 +1977,7 @@ class GeckoHost(
                                         }
                                     })
                                     pushShieldConfigToPort(port, latestShieldConfig)
+                                    latestDarkConfig?.let { pushDarkConfigToPort(port, it) }
                                 }
                             },
                             "quell_shield"
@@ -1958,6 +2000,14 @@ class GeckoHost(
             } catch (e: Exception) {
                 android.util.Log.e("QuellDiag", "pushShieldConfig failed: ${e.message}", e)
             }
+        }
+
+        private fun pushDarkConfigToPort(port: WebExtension.Port?, config: JSONObject) {
+            if (port == null) return
+            try {
+                port.postMessage(JSONObject().put("type", "dark_config").put("config", config))
+                android.util.Log.i("QuellDiag", "pushDarkConfig en=${config.optBoolean("enabled")} eng=${config.optString("engine")} pre=${config.optString("preset")}")
+            } catch (_: Exception) {}
         }
 
         private fun pushStoreStateToPort(port: WebExtension.Port?, state: JSONObject) {

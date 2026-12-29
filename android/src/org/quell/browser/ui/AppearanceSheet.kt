@@ -1,8 +1,13 @@
 package org.quell.browser.ui
 
 import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.graphics.Color
+import android.graphics.Outline
 import android.graphics.drawable.GradientDrawable
+import android.view.ViewOutlineProvider
+import java.io.File
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
@@ -228,11 +233,7 @@ class AppearanceSheet(
         }
         if (section == Section.START || section == Section.LOOK) {
             b.addView(sectionCard(pal, "Обои").apply {
-                addView(optionRow(pal, listOf("default" to "Перо", "builtin:abbey" to "Собор",
-                    "builtin:logo" to "Логотип"), cfg.wallpaperPath ?: "default") { value ->
-                    callbacks.onThemeChanged(callbacks.currentTheme().copy(wallpaperPath = value.takeUnless { it == "default" }))
-                    render()
-                })
+                addView(buildWallpaperPreviewStrip(pal, cfg))
                 val row = LinearLayout(context).apply {
                     orientation = LinearLayout.HORIZONTAL
                     layoutParams = LinearLayout.LayoutParams(
@@ -331,6 +332,173 @@ class AppearanceSheet(
     }
 
     private data class ModifierWeight(val weight: Float)
+
+    private var cachedAbbeyThumb: Bitmap? = null
+
+    private fun decodeDownsampledDrawable(resId: Int, targetPx: Int): Bitmap? {
+        return try {
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeResource(context.resources, resId, bounds)
+            var sample = 1
+            while (bounds.outWidth / (sample * 2) >= targetPx && bounds.outHeight / (sample * 2) >= targetPx) {
+                sample *= 2
+            }
+            val opts = BitmapFactory.Options().apply {
+                inSampleSize = sample
+                inPreferredConfig = Bitmap.Config.RGB_565
+            }
+            BitmapFactory.decodeResource(context.resources, resId, opts)
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    private var cachedCustomThumbPath: String? = null
+    private var cachedCustomThumbMtime: Long = -1L
+    private var cachedCustomThumb: Bitmap? = null
+
+    private fun decodeDownsampledFile(path: String, targetPx: Int): Bitmap? {
+        return try {
+            val f = File(path)
+            if (!f.isFile) return null
+            val mtime = f.lastModified()
+            if (cachedCustomThumbPath == path && cachedCustomThumbMtime == mtime && cachedCustomThumb?.isRecycled == false) {
+                return cachedCustomThumb
+            }
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeFile(path, bounds)
+            var sample = 1
+            while (bounds.outWidth / (sample * 2) >= targetPx && bounds.outHeight / (sample * 2) >= targetPx) {
+                sample *= 2
+            }
+            val opts = BitmapFactory.Options().apply {
+                inSampleSize = sample
+                inPreferredConfig = Bitmap.Config.RGB_565
+            }
+            BitmapFactory.decodeFile(path, opts)?.also {
+                cachedCustomThumbPath = path
+                cachedCustomThumbMtime = mtime
+                cachedCustomThumb = it
+            }
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    private fun buildWallpaperPreviewStrip(pal: ThemePalette, cfg: ThemeConfig): LinearLayout {
+        val current = cfg.wallpaperPath ?: "default"
+        val isCustom = cfg.wallpaperPath != null &&
+            cfg.wallpaperPath != "builtin:abbey" &&
+            cfg.wallpaperPath != "builtin:logo"
+        if (cachedAbbeyThumb == null || cachedAbbeyThumb?.isRecycled == true) {
+            cachedAbbeyThumb = decodeDownsampledDrawable(R.drawable.wp_abbey, dp(110))
+        }
+        val strip = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+        }
+        val items = mutableListOf(
+            Triple("default", "Перо", "plume"),
+            Triple("builtin:abbey", "Собор", "abbey"),
+            Triple("builtin:logo", "Логотип", "logo")
+        )
+        if (isCustom && !cfg.wallpaperPath.isNullOrBlank()) {
+            items.add(Triple(cfg.wallpaperPath, "Фото", "custom"))
+        }
+        items.forEachIndexed { idx, (value, label, kind) ->
+            val selected = current == value
+            val card = LinearLayout(context).apply {
+                orientation = LinearLayout.VERTICAL
+                gravity = Gravity.CENTER_HORIZONTAL
+                setPadding(dp(4), dp(4), dp(4), dp(6))
+                background = GradientDrawable().apply {
+                    setColor(pal.cardBase)
+                    cornerRadius = dp(16).toFloat()
+                    setStroke(dp(if (selected) 2 else 1), if (selected) pal.accent else pal.divider)
+                }
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                    if (idx < items.lastIndex) marginEnd = dp(8)
+                }
+                setOnClickListener {
+                    callbacks.onThemeChanged(
+                        callbacks.currentTheme().copy(wallpaperPath = value.takeUnless { it == "default" })
+                    )
+                    render()
+                }
+            }
+            val preview = FrameLayout(context).apply {
+                background = GradientDrawable().apply {
+                    setColor(pal.bg)
+                    cornerRadius = dp(12).toFloat()
+                }
+                clipToOutline = true
+                outlineProvider = object : ViewOutlineProvider() {
+                    override fun getOutline(v: View, outline: Outline) {
+                        outline.setRoundRect(0, 0, v.width, v.height, dp(12).toFloat())
+                    }
+                }
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    dp(92)
+                ).apply { bottomMargin = dp(5) }
+            }
+            when (kind) {
+                "plume" -> preview.addView(ImageView(context).apply {
+                    setImageResource(R.drawable.ic_plume)
+                    setColorFilter(pal.textPrimary)
+                    scaleType = ImageView.ScaleType.CENTER_CROP
+                    alpha = 0.85f
+                }, FrameLayout.LayoutParams(-1, -1))
+                "abbey" -> preview.addView(ImageView(context).apply {
+                    val bmp = cachedAbbeyThumb
+                    if (bmp != null) setImageBitmap(bmp) else setImageResource(R.drawable.wp_abbey)
+                    scaleType = ImageView.ScaleType.CENTER_CROP
+                }, FrameLayout.LayoutParams(-1, -1))
+                "logo" -> preview.addView(ImageView(context).apply {
+                    setImageResource(R.drawable.ic_quell_mark)
+                    setColorFilter(pal.textPrimary)
+                    scaleType = ImageView.ScaleType.FIT_CENTER
+                    alpha = 0.85f
+                }, FrameLayout.LayoutParams(dp(38), dp(38), Gravity.CENTER))
+                "custom" -> {
+                    val bmp = decodeDownsampledFile(value, dp(110))
+                    preview.addView(ImageView(context).apply {
+                        if (bmp != null) setImageBitmap(bmp) else setImageResource(R.drawable.ic_file)
+                        scaleType = ImageView.ScaleType.CENTER_CROP
+                    }, FrameLayout.LayoutParams(-1, -1))
+                }
+            }
+            if (selected) {
+                preview.addView(TextView(context).apply {
+                    text = "✓"
+                    setTextColor(pal.accentOn)
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+                    gravity = Gravity.CENTER
+                    background = GradientDrawable().apply {
+                        shape = GradientDrawable.OVAL
+                        setColor(pal.accent)
+                    }
+                }, FrameLayout.LayoutParams(dp(20), dp(20), Gravity.TOP or Gravity.END).apply {
+                    topMargin = dp(5)
+                    marginEnd = dp(5)
+                })
+            }
+            card.addView(preview)
+            card.addView(TextView(context).apply {
+                text = label
+                setTextColor(if (selected) pal.textPrimary else pal.textMuted)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+                paint.isFakeBoldText = selected
+                gravity = Gravity.CENTER
+                maxLines = 1
+            })
+            strip.addView(card)
+        }
+        return strip
+    }
 
     private fun sectionCard(pal: ThemePalette, heading: String): LinearLayout =
         LinearLayout(context).apply {
