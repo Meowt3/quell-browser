@@ -14,7 +14,7 @@ permissions:
 env:
   GECKOVIEW_VER: "162.0.20261218144139"
   CUSTOM_GV_URL: "https://github.com/Meowt3/quell-geckoview/releases/download/geckoview-162.0.2-quell/geckoview-quell-arm64-v8a-162.0.2.aar"
-  KOTLIN_VER: "2.1.20"
+  KOTLIN_VER: "2.5.0"
   R8_VER: "9.6.3"
   R8_SHA256: "1b6a1ae2e088c7821256c71e1e5df7b0d0b1e4ed397bede779bfe116754895ac"
   NDK_API: "26"
