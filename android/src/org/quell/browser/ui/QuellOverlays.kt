@@ -647,25 +647,86 @@ class QuellOverlays(
                             subtitle = "Автоопределение с любого языка → выбор из ${allLangs.size} языков",
                             pillText = "Выбрать",
                             onClick = {
-                                val labels = allLangs.map { "${it.second} (${it.first})" }.toTypedArray()
-                                val checked = allLangs.indexOfFirst { it.first == savedLang }.coerceAtLeast(0)
-                                val dlg = AlertDialog.Builder(context, android.R.style.Theme_DeviceDefault_Dialog_Alert)
-                                    .setTitle("Язык перевода")
-                                    .setSingleChoiceItems(labels, checked) { d, which ->
-                                        val chosen = allLangs[which].first
-                                        if (callbacks.isCoreOpen()) {
-                                            try { core.setTranslateTarget(chosen) } catch (_: Exception) {}
-                                        }
-                                        d.dismiss()
-                                        if (activeTranslated != null && !isPriv) {
-                                            closeAll()
-                                            callbacks.onTranslatePageInline(chosen)
-                                        } else {
-                                            refreshPanel()
-                                        }
+                                val container = LinearLayout(context).apply {
+                                    orientation = LinearLayout.VERTICAL
+                                    setPadding(dp(16), dp(12), dp(16), dp(4))
+                                }
+                                val searchBox = EditText(context).apply {
+                                    hint = "Поиск языка (${allLangs.size})…"
+                                    isSingleLine = true
+                                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+                                    setTextColor(pal.textPrimary)
+                                    setHintTextColor(pal.textMuted)
+                                    setPadding(dp(14), dp(10), dp(14), dp(10))
+                                    background = GradientDrawable().apply {
+                                        setColor(pal.cardFill)
+                                        cornerRadius = dp(12).toFloat()
+                                        setStroke(dp(1), pal.dividerStrong)
                                     }
+                                    layoutParams = LinearLayout.LayoutParams(
+                                        LinearLayout.LayoutParams.MATCH_PARENT,
+                                        LinearLayout.LayoutParams.WRAP_CONTENT
+                                    ).apply { bottomMargin = dp(8) }
+                                }
+                                val listView = android.widget.ListView(context).apply {
+                                    dividerHeight = dp(1)
+                                    layoutParams = LinearLayout.LayoutParams(
+                                        LinearLayout.LayoutParams.MATCH_PARENT,
+                                        dp(360)
+                                    )
+                                }
+                                container.addView(searchBox)
+                                container.addView(listView)
+
+                                var filtered: List<Pair<String, String>> = allLangs
+                                val adapter = object : android.widget.BaseAdapter() {
+                                    override fun getCount(): Int = filtered.size
+                                    override fun getItem(position: Int): Any = filtered[position]
+                                    override fun getItemId(position: Int): Long = position.toLong()
+                                    override fun getView(position: Int, convertView: View?, parent: android.view.ViewGroup?): View {
+                                        val tv = (convertView as? TextView) ?: TextView(context).apply {
+                                            setPadding(dp(12), dp(13), dp(12), dp(13))
+                                            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f)
+                                        }
+                                        val (code, label) = filtered[position]
+                                        val isCur = code == savedLang
+                                        tv.text = if (isCur) "✓  $label [$code]" else "$label [$code]"
+                                        tv.setTextColor(if (isCur) pal.accent else pal.textPrimary)
+                                        tv.paint.isFakeBoldText = isCur
+                                        return tv
+                                    }
+                                }
+                                listView.adapter = adapter
+                                searchBox.addTextChangedListener(object : android.text.TextWatcher {
+                                    override fun beforeTextChanged(s: CharSequence?, st: Int, c: Int, a: Int) = Unit
+                                    override fun onTextChanged(s: CharSequence?, st: Int, b: Int, c: Int) {
+                                        val q = s?.toString().orEmpty().trim().lowercase()
+                                        filtered = if (q.isEmpty()) allLangs else allLangs.filter { (code, label) ->
+                                            code.lowercase().contains(q) || label.lowercase().contains(q)
+                                        }
+                                        adapter.notifyDataSetChanged()
+                                    }
+                                    override fun afterTextChanged(s: android.text.Editable?) = Unit
+                                })
+
+                                val dlg = AlertDialog.Builder(context, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+                                    .setTitle("Язык перевода (${allLangs.size})")
+                                    .setView(container)
                                     .setNegativeButton("Отмена", null)
                                     .create()
+                                listView.setOnItemClickListener { _, _, pos, _ ->
+                                    val chosen = filtered.getOrNull(pos)?.first ?: return@setOnItemClickListener
+                                    if (callbacks.isCoreOpen()) {
+                                        try { core.setTranslateTarget(chosen) } catch (_: Exception) {}
+                                    }
+                                    dlg.dismiss()
+                                    if (activeTranslated != null && !isPriv) {
+                                        closeAll()
+                                        callbacks.onTranslatePageInline(chosen)
+                                    } else {
+                                        refreshPanel()
+                                    }
+                                }
                                 dlg.show()
                                 callbacks.trackDialog(dlg)
                             }

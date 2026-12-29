@@ -421,6 +421,14 @@ impl Storage {
     }
 
     pub fn close_tab(&self, id: i64) -> Result<Option<TabRecord>> {
+        let closed_private: Option<bool> = self
+            .conn
+            .query_row(
+                "SELECT is_private FROM tabs WHERE id = ?1",
+                params![id],
+                |r| Ok(r.get::<_, i64>(0)? != 0),
+            )
+            .ok();
         let tx = self.conn.unchecked_transaction()?;
         tx.execute("DELETE FROM tabs WHERE id = ?1", params![id])?;
         tx.commit()?;
@@ -431,9 +439,22 @@ impl Storage {
         if let Some(active) = remaining.iter().find(|t| t.is_active) {
             return self.get_tab(active.id);
         }
-        if let Some(last) = remaining.last() {
-            self.set_active_tab(last.id)?;
-            return self.get_tab(last.id);
+        // Chrome / Firefox / Vivaldi standard: stay in the same group (Normal vs Private)
+        // and switch to the most recently active tab in that group first.
+        let same_group_mru = closed_private.and_then(|was_priv| {
+            remaining
+                .iter()
+                .filter(|t| t.is_private == was_priv)
+                .max_by_key(|t| (t.last_active_ms, t.id))
+        });
+        let next = same_group_mru.or_else(|| {
+            remaining
+                .iter()
+                .max_by_key(|t| (t.last_active_ms, t.id))
+        });
+        if let Some(target) = next {
+            self.set_active_tab(target.id)?;
+            return self.get_tab(target.id);
         }
         Ok(None)
     }

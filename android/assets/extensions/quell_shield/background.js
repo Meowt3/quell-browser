@@ -44,7 +44,6 @@ function syncDarkPrepaintCss(cfg) {
   if (prev) prev.unregister().catch(() => {});
   if (!enabled) return;
   const excludeMatches = [
-    "*://chromewebstore.google.com/*",
     "*://accounts.firefox.com/*",
     "*://oauth.accounts.firefox.com/*",
     "*://addons.mozilla.org/*"
@@ -104,7 +103,7 @@ function waitForDarkConfig() {
       const idx = darkConfigWaiters.indexOf(onReady);
       if (idx !== -1) darkConfigWaiters.splice(idx, 1);
       resolve(darkConfig);
-    }, 350);
+    }, 2500);
     darkConfigWaiters.push(onReady);
   });
 }
@@ -851,13 +850,17 @@ function connectToApp() {
             browser.storage.local.set({ quell_dark_config: darkConfig }).catch(() => {});
           }
         } catch (_) {}
-        browser.tabs.query({}).then(tabs => {
-          for (const t of tabs) {
-            if (t && typeof t.id === "number") {
-              browser.tabs.sendMessage(t.id, { type: "quell_dark_update", config: darkConfig }, { frameId: 0 }).catch(() => {});
+        const pushToAllTabs = () => {
+          browser.tabs.query({}).then(tabs => {
+            for (const t of tabs) {
+              if (t && typeof t.id === "number") {
+                browser.tabs.sendMessage(t.id, { type: "quell_dark_update", config: darkConfig }, { frameId: 0 }).catch(() => {});
+              }
             }
-          }
-        }).catch(() => {});
+          }).catch(() => {});
+        };
+        pushToAllTabs();
+        setTimeout(pushToAllTabs, 700);
       } else if (msg?.type === "user_scripts" && Array.isArray(msg.items)) {
         applyUserScripts(msg.items, msg.changedId).then(failed => {
           if (port === nativePort) port.postMessage({type:"script_status", failed});

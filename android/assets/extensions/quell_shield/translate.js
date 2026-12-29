@@ -41,9 +41,12 @@
 
   const MAX_BLOCK_MARKUP_CHARS = 2400;
 
+  const RTL_LANGS = new Set(["ar", "he", "fa", "ur", "ps", "sd", "ug", "yi"]);
+
   let activeSession = 0;
   let activeLang = null;
   let originalTitle = null;
+  let originalDir = null;
   let nextEntryId = 1;
   let scrollObserver = null;
   let scrollTimer = null;
@@ -465,6 +468,11 @@
         document.title = originalTitle;
         originalTitle = null;
       }
+      if (originalDir !== null && document.documentElement) {
+        if (originalDir === "") document.documentElement.removeAttribute("dir");
+        else document.documentElement.setAttribute("dir", originalDir);
+        originalDir = null;
+      }
     } finally {
       isMutating = false;
     }
@@ -480,6 +488,13 @@
     }
     const session = ++activeSession;
     activeLang = targetLang;
+    const baseLang = (targetLang || "").toLowerCase().split("-")[0];
+    if (document.documentElement) {
+      if (originalDir === null) originalDir = document.documentElement.getAttribute("dir") || "";
+      if (RTL_LANGS.has(baseLang)) {
+        document.documentElement.setAttribute("dir", "rtl");
+      }
+    }
 
     // 1. Translate visible viewport blocks + document.title first for instant reading
     const first = collectBatch(true);
@@ -490,8 +505,8 @@
     let total = await translateBatch(session, targetLang, first);
     if (session !== activeSession) return { ok: false };
 
-    // 2. Background pass for off-screen blocks (up to 2 passes so long articles load seamlessly)
-    for (let pass = 0; pass < 2 && session === activeSession; pass++) {
+    // 2. Background passes for off-screen blocks (up to 4 passes so long articles load completely)
+    for (let pass = 0; pass < 4 && session === activeSession; pass++) {
       const more = collectBatch(false);
       if (!more.length) break;
       total += await translateBatch(session, targetLang, more);

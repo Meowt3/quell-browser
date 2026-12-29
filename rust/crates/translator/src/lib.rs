@@ -4,10 +4,10 @@ use std::collections::HashMap;
 /// Maximum cached `(target_lang, normalized_markup)` entries kept in RAM.
 /// At ~140 bytes average per entry, 4000 entries uses ~560 KB max and 0 bytes when unused.
 const MAX_CACHE_ENTRIES: usize = 4000;
-/// Maximum UTF-8 characters packed into a single GTX HTTP POST batch request.
-const MAX_BATCH_CHARS: usize = 4200;
+/// Maximum UTF-8 characters packed into a single HTML-native GTX POST batch request.
+const MAX_BATCH_CHARS: usize = 4600;
 /// Maximum individual blocks packed into one POST batch request.
-const MAX_BATCH_SEGMENTS: usize = 24;
+const MAX_BATCH_SEGMENTS: usize = 32;
 /// Maximum single block length sent to the translator.
 const MAX_SEGMENT_CHARS: usize = 3000;
 
@@ -18,26 +18,93 @@ pub struct LanguageInfo {
 }
 
 pub const SUPPORTED_LANGUAGES: &[LanguageInfo] = &[
-    LanguageInfo { code: "ru", label: "Русский" },
-    LanguageInfo { code: "en", label: "English" },
-    LanguageInfo { code: "uk", label: "Українська" },
-    LanguageInfo { code: "de", label: "Deutsch" },
-    LanguageInfo { code: "fr", label: "Français" },
-    LanguageInfo { code: "es", label: "Español" },
-    LanguageInfo { code: "it", label: "Italiano" },
-    LanguageInfo { code: "pt", label: "Português" },
-    LanguageInfo { code: "pl", label: "Polski" },
-    LanguageInfo { code: "tr", label: "Türkçe" },
-    LanguageInfo { code: "zh-CN", label: "中文 (简体)" },
-    LanguageInfo { code: "ja", label: "日本語" },
-    LanguageInfo { code: "ko", label: "한국어" },
-    LanguageInfo { code: "ar", label: "العربية" },
-    LanguageInfo { code: "hi", label: "हिन्दी" },
-    LanguageInfo { code: "kk", label: "Қазақша" },
-    LanguageInfo { code: "be", label: "Беларуская" },
-    LanguageInfo { code: "cs", label: "Čeština" },
-    LanguageInfo { code: "nl", label: "Nederlands" },
-    LanguageInfo { code: "vi", label: "Tiếng Việt" },
+    // Primary / CIS
+    LanguageInfo { code: "ru", label: "Русский (Russian)" },
+    LanguageInfo { code: "en", label: "English (Английский)" },
+    LanguageInfo { code: "uk", label: "Українська (Украинский)" },
+    LanguageInfo { code: "be", label: "Беларуская (Белорусский)" },
+    LanguageInfo { code: "kk", label: "Қазақша (Казахский)" },
+    LanguageInfo { code: "uz", label: "Oʻzbekcha (Узбекский)" },
+    LanguageInfo { code: "az", label: "Azərbaycanca (Азербайджанский)" },
+    LanguageInfo { code: "hy", label: "Հայերեն (Армянский)" },
+    LanguageInfo { code: "ka", label: "ქართული (Грузинский)" },
+    LanguageInfo { code: "ky", label: "Кыргызча (Киргизский)" },
+    LanguageInfo { code: "tg", label: "Тоҷикӣ (Таджикский)" },
+    LanguageInfo { code: "tk", label: "Türkmençe (Туркменский)" },
+    // Major European
+    LanguageInfo { code: "de", label: "Deutsch (Немецкий)" },
+    LanguageInfo { code: "fr", label: "Français (Французский)" },
+    LanguageInfo { code: "es", label: "Español (Испанский)" },
+    LanguageInfo { code: "it", label: "Italiano (Итальянский)" },
+    LanguageInfo { code: "pt", label: "Português (Португальский)" },
+    LanguageInfo { code: "pl", label: "Polski (Польский)" },
+    LanguageInfo { code: "nl", label: "Nederlands (Нидерландский)" },
+    LanguageInfo { code: "cs", label: "Čeština (Чешский)" },
+    LanguageInfo { code: "sk", label: "Slovenčina (Словацкий)" },
+    LanguageInfo { code: "bg", label: "Български (Болгарский)" },
+    LanguageInfo { code: "sr", label: "Српски (Сербский)" },
+    LanguageInfo { code: "hr", label: "Hrvatski (Хорватский)" },
+    LanguageInfo { code: "bs", label: "Bosanski (Боснийский)" },
+    LanguageInfo { code: "sl", label: "Slovenščina (Словенский)" },
+    LanguageInfo { code: "mk", label: "Македонски (Македонский)" },
+    LanguageInfo { code: "ro", label: "Română (Румынский)" },
+    LanguageInfo { code: "hu", label: "Magyar (Венгерский)" },
+    LanguageInfo { code: "el", label: "Ελληνικά (Греческий)" },
+    LanguageInfo { code: "sv", label: "Svenska (Шведский)" },
+    LanguageInfo { code: "no", label: "Norsk (Норвежский)" },
+    LanguageInfo { code: "da", label: "Dansk (Датский)" },
+    LanguageInfo { code: "fi", label: "Suomi (Финский)" },
+    LanguageInfo { code: "et", label: "Eesti (Эстонский)" },
+    LanguageInfo { code: "lv", label: "Latviešu (Латышский)" },
+    LanguageInfo { code: "lt", label: "Lietuvių (Литовский)" },
+    LanguageInfo { code: "is", label: "Íslenska (Исландский)" },
+    LanguageInfo { code: "ga", label: "Gaeilge (Ирландский)" },
+    LanguageInfo { code: "cy", label: "Cymraeg (Валлийский)" },
+    LanguageInfo { code: "sq", label: "Shqip (Албанский)" },
+    LanguageInfo { code: "ca", label: "Català (Каталанский)" },
+    LanguageInfo { code: "eu", label: "Euskara (Баскский)" },
+    LanguageInfo { code: "gl", label: "Galego (Галисийский)" },
+    LanguageInfo { code: "mt", label: "Malti (Мальтийский)" },
+    // Middle East & Turkic
+    LanguageInfo { code: "tr", label: "Türkçe (Турецкий)" },
+    LanguageInfo { code: "ar", label: "العربية (Арабский)" },
+    LanguageInfo { code: "fa", label: "فارسی (Персидский)" },
+    LanguageInfo { code: "he", label: "עברית (Иврит)" },
+    LanguageInfo { code: "ur", label: "اردو (Урду)" },
+    LanguageInfo { code: "ps", label: "پښتو (Пушту)" },
+    LanguageInfo { code: "ku", label: "Kurdî (Курдский)" },
+    // East & Southeast Asia
+    LanguageInfo { code: "zh-CN", label: "中文 (简体) (Китайский упр.)" },
+    LanguageInfo { code: "zh-TW", label: "中文 (繁體) (Китайский трад.)" },
+    LanguageInfo { code: "ja", label: "日本語 (Японский)" },
+    LanguageInfo { code: "ko", label: "한국어 (Корейский)" },
+    LanguageInfo { code: "vi", label: "Tiếng Việt (Вьетнамский)" },
+    LanguageInfo { code: "th", label: "ไทย (Тайский)" },
+    LanguageInfo { code: "id", label: "Bahasa Indonesia (Индонезийский)" },
+    LanguageInfo { code: "ms", label: "Bahasa Melayu (Малайский)" },
+    LanguageInfo { code: "tl", label: "Filipino / Tagalog (Филиппинский)" },
+    LanguageInfo { code: "my", label: "မြန်မာ (Бирманский)" },
+    LanguageInfo { code: "km", label: "ខ្មែរ (Кхмерский)" },
+    LanguageInfo { code: "lo", label: "ລາວ (Лаосский)" },
+    LanguageInfo { code: "mn", label: "Монгол (Монгольский)" },
+    // South Asia
+    LanguageInfo { code: "hi", label: "हिन्दी (Хинди)" },
+    LanguageInfo { code: "bn", label: "বাংলা (Бенгальский)" },
+    LanguageInfo { code: "ta", label: "தமிழ் (Тамильский)" },
+    LanguageInfo { code: "te", label: "తెలుగు (Телугу)" },
+    LanguageInfo { code: "mr", label: "मराठी (Маратхи)" },
+    LanguageInfo { code: "gu", label: "ગુજરાતી (Гуджарати)" },
+    LanguageInfo { code: "kn", label: "ಕನ್ನಡ (Каннада)" },
+    LanguageInfo { code: "ml", label: "മലയാളം (Малаялам)" },
+    LanguageInfo { code: "pa", label: "ਪੰਜਾਬੀ (Панджаби)" },
+    LanguageInfo { code: "ne", label: "नेपाली (Непальский)" },
+    LanguageInfo { code: "si", label: "සිංහල (Сингальский)" },
+    // Africa & International
+    LanguageInfo { code: "sw", label: "Kiswahili (Суахили)" },
+    LanguageInfo { code: "af", label: "Afrikaans (Африкаанс)" },
+    LanguageInfo { code: "am", label: "አማርኛ (Амхарский)" },
+    LanguageInfo { code: "eo", label: "Esperanto (Эсперанто)" },
+    LanguageInfo { code: "la", label: "Latina (Латынь)" },
 ];
 
 pub fn normalize_target_lang(raw: &str) -> String {
@@ -223,6 +290,10 @@ enum ScriptBucket {
     Greek,
     Hebrew,
     Thai,
+    Armenian,
+    Georgian,
+    Bengali,
+    Tamil,
     Other,
 }
 
@@ -241,6 +312,10 @@ fn char_script(ch: char) -> Option<ScriptBucket> {
         0x0370..=0x03FF => ScriptBucket::Greek,
         0x0590..=0x05FF => ScriptBucket::Hebrew,
         0x0E00..=0x0E7F => ScriptBucket::Thai,
+        0x0530..=0x058F => ScriptBucket::Armenian,
+        0x10A0..=0x10FF => ScriptBucket::Georgian,
+        0x0980..=0x09FF => ScriptBucket::Bengali,
+        0x0B80..=0x0BFF => ScriptBucket::Tamil,
         _ => ScriptBucket::Other,
     };
     Some(bucket)
@@ -259,8 +334,15 @@ struct ScriptStats {
     greek: usize,
     hebrew: usize,
     thai: usize,
+    armenian: usize,
+    georgian: usize,
+    bengali: usize,
+    tamil: usize,
     other: usize,
-    has_uk_be_only_cyr: bool,
+    has_non_ru_cyr: bool,
+    has_uk_cyr: bool,
+    has_be_cyr: bool,
+    has_kk_cyr: bool,
     has_ru_only_cyr: bool,
 }
 
@@ -276,8 +358,20 @@ impl ScriptStats {
                 ScriptBucket::Latin => s.latin += 1,
                 ScriptBucket::Cyrillic => {
                     s.cyrillic += 1;
-                    if matches!(ch, 'і' | 'І' | 'ї' | 'Ї' | 'є' | 'Є' | 'ґ' | 'Ґ' | 'ў' | 'Ў') {
-                        s.has_uk_be_only_cyr = true;
+                    if matches!(ch, 'і' | 'І' | 'ї' | 'Ї' | 'є' | 'Є' | 'ґ' | 'Ґ') {
+                        s.has_uk_cyr = true;
+                        s.has_non_ru_cyr = true;
+                    }
+                    if matches!(ch, 'ў' | 'Ў' | 'і' | 'І') {
+                        s.has_be_cyr = true;
+                        s.has_non_ru_cyr = true;
+                    }
+                    if matches!(ch, 'ә' | 'Ә' | 'ғ' | 'Ғ' | 'қ' | 'Қ' | 'ң' | 'Ң' | 'ө' | 'Ө' | 'ұ' | 'Ұ' | 'ү' | 'Ү' | 'һ' | 'Һ') {
+                        s.has_kk_cyr = true;
+                        s.has_non_ru_cyr = true;
+                    }
+                    if matches!(ch, 'ј' | 'Ј' | 'љ' | 'Љ' | 'њ' | 'Њ' | 'ћ' | 'Ћ' | 'ђ' | 'Ђ' | 'џ' | 'Џ' | 'ѕ' | 'Ѕ' | 'ѓ' | 'Ѓ' | 'ќ' | 'Ќ') {
+                        s.has_non_ru_cyr = true;
                     }
                     if matches!(ch, 'ы' | 'Ы' | 'э' | 'Э' | 'ъ' | 'Ъ' | 'ё' | 'Ё') {
                         s.has_ru_only_cyr = true;
@@ -296,6 +390,10 @@ impl ScriptStats {
                 ScriptBucket::Greek => s.greek += 1,
                 ScriptBucket::Hebrew => s.hebrew += 1,
                 ScriptBucket::Thai => s.thai += 1,
+                ScriptBucket::Armenian => s.armenian += 1,
+                ScriptBucket::Georgian => s.georgian += 1,
+                ScriptBucket::Bengali => s.bengali += 1,
+                ScriptBucket::Tamil => s.tamil += 1,
                 ScriptBucket::Other => s.other += 1,
             }
         }
@@ -313,6 +411,10 @@ impl ScriptStats {
             (ScriptBucket::Greek, self.greek),
             (ScriptBucket::Hebrew, self.hebrew),
             (ScriptBucket::Thai, self.thai),
+            (ScriptBucket::Armenian, self.armenian),
+            (ScriptBucket::Georgian, self.georgian),
+            (ScriptBucket::Bengali, self.bengali),
+            (ScriptBucket::Tamil, self.tamil),
             (ScriptBucket::Other, self.other),
         ];
         counts
@@ -333,16 +435,21 @@ impl ScriptStats {
             target_count > 0 && target_count * 100 >= self.total_letters * 82
         };
         match target_lang {
-            "ru" => {
-                non_target_ratio(self.cyrillic) && !self.has_uk_be_only_cyr
-            }
-            "uk" => {
-                non_target_ratio(self.cyrillic) && self.has_uk_be_only_cyr && !self.has_ru_only_cyr
-            }
+            "ru" => non_target_ratio(self.cyrillic) && !self.has_non_ru_cyr,
+            "uk" => non_target_ratio(self.cyrillic) && self.has_uk_cyr && !self.has_ru_only_cyr,
+            "be" => non_target_ratio(self.cyrillic) && self.has_be_cyr && !self.has_ru_only_cyr,
+            "kk" => non_target_ratio(self.cyrillic) && self.has_kk_cyr,
             "ja" => self.kana > 0 && non_target_ratio(self.cjk),
             "ko" => non_target_ratio(self.hangul),
             "ar" => non_target_ratio(self.arabic),
-            "hi" => non_target_ratio(self.devanagari),
+            "hi" | "mr" | "ne" => non_target_ratio(self.devanagari),
+            "el" => non_target_ratio(self.greek),
+            "he" => non_target_ratio(self.hebrew),
+            "th" => non_target_ratio(self.thai),
+            "hy" => non_target_ratio(self.armenian),
+            "ka" => non_target_ratio(self.georgian),
+            "bn" => non_target_ratio(self.bengali),
+            "ta" => non_target_ratio(self.tamil),
             "zh-CN" | "zh-TW" => self.kana == 0 && non_target_ratio(self.cjk),
             _ => false,
         }
@@ -366,26 +473,46 @@ fn is_translatable(plain: &str, stats: &ScriptStats) -> bool {
     true
 }
 
-/// Builds a Google GTX POST URL + `application/x-www-form-urlencoded` body
-/// wrapping each block in an explicit `<div id="K">...</div>` frame.
+/// Builds an HTML-native multi-`q` Google Translate POST request (`translate_a/t?format=html`)
+/// so Google's neural engine treats `<i id="N">...</i>` and `<x id="N"></x>` as true inline HTML,
+/// preserving natural sentence grammar, exact 1-to-1 block alignment, and per-segment detection.
 fn build_gtx_post(target_lang: &str, items: &[PendingBatchItem]) -> (String, String) {
-    let mut payload = String::new();
+    let mut body = String::new();
     for (idx, item) in items.iter().enumerate() {
         if idx > 0 {
-            payload.push('\n');
+            body.push('&');
         }
-        payload.push_str("<div id=\"");
-        payload.push_str(&idx.to_string());
-        payload.push_str("\">");
-        payload.push_str(&item.norm_text);
-        payload.push_str("</div>");
+        body.push_str("q=");
+        let encoded: String = url::form_urlencoded::byte_serialize(item.norm_text.as_bytes()).collect();
+        body.push_str(&encoded);
     }
-    let encoded: String = url::form_urlencoded::byte_serialize(payload.as_bytes()).collect();
     let url = format!(
-        "https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl={target_lang}&dt=t"
+        "https://translate.googleapis.com/translate_a/t?client=gtx&sl=auto&tl={target_lang}&format=html"
     );
-    let body = format!("q={encoded}");
     (url, body)
+}
+
+/// Cleans stray whitespace that Google NMT occasionally inserts right before punctuation
+/// following a closing inline tag (e.g. `</i> ,` -> `</i>,`).
+fn clean_translated_markup(raw: &str) -> String {
+    let mut s = raw.trim().to_string();
+    for (bad, good) in [
+        ("</i> ,", "</i>,"),
+        ("</i> .", "</i>."),
+        ("</i> ;", "</i>;"),
+        ("</i> :", "</i>:"),
+        ("</i> !", "</i>!"),
+        ("</i> ?", "</i>?"),
+        ("</i> )", "</i>)"),
+        ("( <i ", "(<i "),
+        ("« <i ", "«<i "),
+        ("</i> »", "</i>»"),
+    ] {
+        if s.contains(bad) {
+            s = s.replace(bad, good);
+        }
+    }
+    s
 }
 
 /// Plans translation for extracted DOM blocks:
@@ -557,8 +684,11 @@ fn extract_framed_blocks(full_translated: &str) -> HashMap<usize, String> {
     out
 }
 
-/// Parses a Google GTX JSON response (`[[[translated, orig, ...], ...], null, detected_lang]`),
-/// maps `<div id="K">...</div>` blocks back to original DOM entries preserving whitespace,
+/// Parses either:
+/// 1. HTML-native `translate_a/t?format=html` multi-`q` JSON array:
+///    `[[translated_0, detected_0], [translated_1, detected_1], ...]` (or `["tr0", "tr1"]`), OR
+/// 2. Legacy `translate_a/single` JSON response (`[[[tr, orig, ...], ...], null, detected]`).
+/// Maps translated blocks back to original DOM entries preserving whitespace,
 /// and populates `cache` when `is_private == false`.
 pub fn apply_gtx_response(
     cache: &mut TranslationCache,
@@ -570,8 +700,91 @@ pub fn apply_gtx_response(
     let target_lang = normalize_target_lang(target_lang_raw);
     let root: serde_json::Value =
         serde_json::from_str(raw_json).map_err(|e| format!("invalid gtx json: {e}"))?;
-    let chunks = root
-        .get(0)
+    let arr = root
+        .as_array()
+        .ok_or_else(|| "expected json array from gtx".to_string())?;
+
+    // Detect legacy `translate_a/single` shape: `root[0]` is an array of arrays (`[[tr, orig, ...], ...]`).
+    let is_legacy_single = arr
+        .first()
+        .and_then(|v| v.as_array())
+        .and_then(|a| a.first())
+        .is_some_and(|v| v.is_array());
+
+    if !is_legacy_single {
+        // HTML-native `translate_a/t` shape:
+        // - multi-q with `sl=auto`: `[[translated, detected_lang], ...]`
+        // - single-q with `sl=auto`: `[translated, detected_lang]`
+        // - multi-q with explicit `sl`: `[translated_0, translated_1, ...]`
+        let mut translations = Vec::new();
+        let mut detected_lang: Option<String> = None;
+
+        let push_item = |idx: usize,
+                         tr_raw: &str,
+                         cache: &mut TranslationCache,
+                         translations: &mut Vec<TranslatedSegment>| {
+            let Some(item) = items.get(idx) else { return };
+            let tr = clean_translated_markup(tr_raw);
+            if tr.is_empty() {
+                return;
+            }
+            if !is_private {
+                cache.put(&target_lang, &item.norm_text, &tr);
+            }
+            for ((id, lead), trail) in item
+                .ids
+                .iter()
+                .zip(item.lead_ws.iter())
+                .zip(item.trail_ws.iter())
+            {
+                translations.push(TranslatedSegment {
+                    id: *id,
+                    text: format!("{lead}{tr}{trail}"),
+                });
+            }
+        };
+
+        if items.len() == 1
+            && arr.len() == 2
+            && arr[0].is_string()
+            && arr[1].is_string()
+        {
+            if let Some(tr) = arr[0].as_str() {
+                push_item(0, tr, cache, &mut translations);
+            }
+            detected_lang = arr[1]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+        } else {
+            for (idx, entry) in arr.iter().enumerate() {
+                if let Some(pair) = entry.as_array() {
+                    if let Some(tr) = pair.first().and_then(|v| v.as_str()) {
+                        push_item(idx, tr, cache, &mut translations);
+                    }
+                    if detected_lang.is_none() {
+                        detected_lang = pair
+                            .get(1)
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToString::to_string);
+                    }
+                } else if let Some(tr) = entry.as_str() {
+                    push_item(idx, tr, cache, &mut translations);
+                }
+            }
+        }
+
+        return Ok(AppliedTranslation {
+            translations,
+            detected_lang,
+        });
+    }
+
+    let chunks = arr
+        .first()
         .and_then(|v| v.as_array())
         .ok_or_else(|| "missing translation chunks".to_string())?;
 
@@ -582,7 +795,7 @@ pub fn apply_gtx_response(
         }
     }
 
-    let detected_lang = root
+    let detected_lang = arr
         .get(2)
         .and_then(|v| v.as_str())
         .map(str::trim)
@@ -594,11 +807,15 @@ pub fn apply_gtx_response(
 
     if !framed.is_empty() {
         for (idx, item) in items.iter().enumerate() {
-            let Some(tr) = framed.get(&idx) else {
+            let Some(tr_raw) = framed.get(&idx) else {
                 continue;
             };
+            let tr = clean_translated_markup(tr_raw);
+            if tr.is_empty() {
+                continue;
+            }
             if !is_private {
-                cache.put(&target_lang, &item.norm_text, tr);
+                cache.put(&target_lang, &item.norm_text, &tr);
             }
             for ((id, lead), trail) in item
                 .ids
@@ -613,10 +830,10 @@ pub fn apply_gtx_response(
             }
         }
     } else if items.len() == 1 {
-        let tr = full_translated.trim();
+        let tr = clean_translated_markup(&full_translated);
         if !tr.is_empty() {
             if !is_private {
-                cache.put(&target_lang, &items[0].norm_text, tr);
+                cache.put(&target_lang, &items[0].norm_text, &tr);
             }
             for ((id, lead), trail) in items[0]
                 .ids
@@ -710,6 +927,34 @@ mod tests {
         let plan = plan_translation(&mut cache, "ru", &segs);
         assert_eq!(plan.skipped, 1); // Only Russian skipped
         assert_eq!(plan.batches.len(), 4); // Latin, Arabic, CJK, Cyrillic(UK)
+    }
+
+    #[test]
+    fn html_native_multi_q_format_and_80_languages() {
+        assert!(SUPPORTED_LANGUAGES.len() >= 80);
+        let mut seen = std::collections::HashSet::new();
+        for l in SUPPORTED_LANGUAGES {
+            assert!(seen.insert(l.code), "duplicate language code {}", l.code);
+        }
+
+        let mut cache = TranslationCache::new();
+        let segs = vec![
+            TranslateSegment {
+                id: 10,
+                text: r#"Click <i id="0">Install</i> , now."#.into(),
+            },
+            TranslateSegment {
+                id: 11,
+                text: "Қазақ тіліндегі мәтін.".into(), // Kazakh must NOT be skipped when translating to ru!
+            },
+        ];
+        let plan = plan_translation(&mut cache, "ru", &segs);
+        assert_eq!(plan.skipped, 0);
+        assert!(plan.batches[0].url.contains("/translate_a/t?client=gtx&sl=auto&tl=ru&format=html"));
+        let resp = r#"[["Нажмите <i id=\"0\">Установить</i> , сейчас.","en"]]"#;
+        let applied = apply_gtx_response(&mut cache, "ru", &plan.batches[0].items, resp, false).unwrap();
+        assert_eq!(applied.detected_lang.as_deref(), Some("en"));
+        assert_eq!(applied.translations[0].text, r#"Нажмите <i id="0">Установить</i>, сейчас."#);
     }
 
     #[test]

@@ -228,9 +228,61 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
     private var shieldDirty: Boolean = false
     private val tabTitles = HashMap<Long, String>()
     private val tabUrls = HashMap<Long, String>()
-    private val tabThumbnails = android.util.LruCache<Long, android.graphics.Bitmap>(12)
+    private val tabThumbnails = android.util.LruCache<Long, android.graphics.Bitmap>(24)
+    private val thumbDiskLoading = java.util.Collections.synchronizedSet(HashSet<Long>())
     private var lastThumbCaptureTabId: Long = 0L
     private var lastThumbCaptureMs: Long = 0L
+
+    private fun thumbCacheDir(): File = File(cacheDir, "tab_thumbs")
+
+    private fun thumbFile(tabId: Long): File = File(thumbCacheDir(), "tab_$tabId.jpg")
+
+    private fun deleteTabThumbFile(tabId: Long) {
+        if (tabId <= 0L) return
+        bgExecutor.execute {
+            runCatching { thumbFile(tabId).delete() }
+        }
+    }
+
+    private fun clearAllTabThumbFiles() {
+        bgExecutor.execute {
+            runCatching { thumbCacheDir().listFiles()?.forEach { it.delete() } }
+        }
+    }
+
+    private fun loadTabThumbFromDiskAsync(tabId: Long) {
+        if (tabId <= 0L || tabThumbnails.get(tabId) != null) return
+        if (!thumbDiskLoading.add(tabId)) return
+        bgExecutor.execute {
+            val bmp = try {
+                val f = thumbFile(tabId)
+                if (f.isFile && f.length() in 100L..512_000L) {
+                    val opts = BitmapFactory.Options().apply {
+                        inPreferredConfig = android.graphics.Bitmap.Config.RGB_565
+                    }
+                    BitmapFactory.decodeFile(f.path, opts)
+                } else null
+            } catch (_: Throwable) {
+                null
+            } finally {
+                thumbDiskLoading.remove(tabId)
+            }
+            if (bmp != null) {
+                runOnUiThread {
+                    if (isDestroyedFlag || !core.isOpen()) {
+                        runCatching { bmp.recycle() }
+                        return@runOnUiThread
+                    }
+                    if (tabThumbnails.get(tabId) == null) {
+                        tabThumbnails.put(tabId, bmp)
+                        if (tabsOverlay?.visibility == View.VISIBLE) refreshTabsOverlayList()
+                    } else {
+                        runCatching { bmp.recycle() }
+                    }
+                }
+            }
+        }
+    }
     // Only the UI thread accesses the map. Jobs retain their own cancellation flag.
     private val tabWrites = HashMap<Long, java.util.concurrent.atomic.AtomicBoolean>()
 
@@ -608,13 +660,16 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
                 dlg.show()
                 return
             }
+            val reuseTab = intent.getBooleanExtra("org.quell.browser.REUSE_TAB", false)
+            val cur = activeTab
+            val hasOpenSite = cur != null && (cur.isPrivate || !cur.url.isNullOrBlank() || !cur.sessionState.isNullOrBlank())
+            val sameUrl = cur != null && !cur.isPrivate && cur.url.equals(incoming.trim(), ignoreCase = false)
+            // Chrome / Firefox / Vivaldi standard: external links open in a NEW tab when an active
+            // site is already open, instead of overwriting the user's current page.
             val openNew = intent.getBooleanExtra("org.quell.browser.OPEN_NEW_TAB", false) ||
-                activeTab?.isPrivate == true
-            if (openNew) {
-                val cur = activeTab
-                if (cur != null && (cur.isPrivate || !cur.url.isNullOrBlank() || !cur.sessionState.isNullOrBlank())) {
-                    createAndSwitchNewTab(isPrivate = false)
-                }
+                cur?.isPrivate == true || (!reuseTab && hasOpenSite && !sameUrl)
+            if (openNew && hasOpenSite) {
+                createAndSwitchNewTab(isPrivate = false)
             }
             navigateInput(incoming)
         } else if (isLaunch && boot != null) {
@@ -710,6 +765,7 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
 
     private fun performClearAllData() {
         tabThumbnails.evictAll()
+        clearAllTabThumbFiles()
         core.clearAllBrowserData()
         val clearedShield = core.getShieldState(currentWebUrl()?.let { extractCleanHost(it) })
         shieldWhitelist = parseWhitelist(clearedShield.exportJson)
@@ -844,6 +900,7 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
     }
 
     override fun onPause() {
+        captureActiveTabThumbnail(force = true)
         if (pendingAutofillToken == null) cancelFill()
         flushShieldCounter()
         super.onPause()
@@ -2164,6 +2221,7 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
 
     private fun showHome() {
         val tab = activeTab ?: return
+        captureActiveTabThumbnail(force = true)
         closeFindBar()
         backHomeTabs.remove(tab.id)
         homeTabs.add(tab.id)
@@ -3662,7 +3720,7 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
     }
 
     private fun createAndSwitchNewTab(isPrivate: Boolean = false) {
-        captureActiveTabThumbnail(force = false)
+        captureActiveTabThumbnail(force = true)
         closeFindBar()
         resetFullScreenIfNeeded()
         val current = activeTab
@@ -3677,7 +3735,7 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
     }
 
     private fun selectTabById(tabId: Long) {
-        if (activeTab?.id != tabId) captureActiveTabThumbnail(force = false)
+        if (activeTab?.id != tabId) captureActiveTabThumbnail(force = true)
         closeFindBar()
         resetFullScreenIfNeeded()
         resetPageGestures()
@@ -3695,17 +3753,20 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
     }
 
     private fun closeTabById(tabId: Long) {
+        val parentOpenerId = openers[tabId]
         openers.remove(tabId)
         openers.values.removeAll { it == tabId }
         popupChildTabs.remove(tabId)
         backHomeTabs.remove(tabId)
         val wasActive = activeTab?.id == tabId
+        val closedWasPrivate = tabId < 0L
         if (wasActive) {
             closeFindBar()
             resetFullScreenIfNeeded()
         }
         invalidateTabWrites(tabId)
         tabThumbnails.remove(tabId)
+        deleteTabThumbFile(tabId)
         tabTitles.remove(tabId)
         tabUrls.remove(tabId)
         tabAudioPlaying.remove(tabId)
@@ -3720,7 +3781,17 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
         tabScrollY.remove(tabId)
         lastRecoveryMs.remove(tabId)
         geckoHost.removeDesktopMode(tabId)
-        val (nextActive, effects) = core.closeTab(tabId)
+        val (closedNextActive, closedEffects) = core.closeTab(tabId)
+        // Chrome / Firefox / Vivaldi standard: closing a child tab returns to its opener if still open in the same group.
+        val openerCandidate = if (wasActive && parentOpenerId != null && parentOpenerId != tabId) {
+            core.listTabs(true).firstOrNull { it.id == parentOpenerId && it.isPrivate == closedWasPrivate }
+        } else null
+        val (nextActive, effects) = if (openerCandidate != null && closedNextActive?.id != openerCandidate.id) {
+            val (sel, selEffects) = core.selectTab(openerCandidate.id)
+            (sel ?: closedNextActive) to (closedEffects.filter { it is EngineEffect.EvictAndClose } + selEffects)
+        } else {
+            closedNextActive to closedEffects
+        }
         if (tabId < 0L && core.listTabs(true).none { it.isPrivate }) {
             privateShieldWhitelist = emptySet()
             val fresh = core.getShieldState(null)
@@ -3857,6 +3928,22 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
                     try { raw.recycle() } catch (_: Exception) {}
                 }
                 if (thumb != null) {
+                    // Persist compressed thumbnail to cacheDir for normal tabs so previews survive restarts!
+                    if (tabId > 0L) {
+                        runCatching {
+                            val dir = thumbCacheDir()
+                            if (!dir.exists()) dir.mkdirs()
+                            val tmp = File(dir, "tab_$tabId.tmp")
+                            java.io.FileOutputStream(tmp).use { fos ->
+                                thumb.compress(android.graphics.Bitmap.CompressFormat.JPEG, 76, fos)
+                            }
+                            val dst = thumbFile(tabId)
+                            if (!tmp.renameTo(dst)) {
+                                tmp.copyTo(dst, overwrite = true)
+                                tmp.delete()
+                            }
+                        }
+                    }
                     runOnUiThread {
                         if (isDestroyedFlag || !core.isOpen() ||
                             (tabUrls[tabId].isNullOrBlank() && findTabById(tabId)?.url.isNullOrBlank())
@@ -4061,6 +4148,13 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
             cornerRadius = dp(999).toFloat()
             setStroke(dp(1), pal.dividerStrong)
         }
+        val allOpen = core.listTabs(includePrivate = true, sitesOnly = false)
+        val normalCount = allOpen.count { !it.isPrivate }
+        val privateCount = allOpen.count { it.isPrivate }
+        val closedCount = core.listClosedTabs().size
+        tabsCatBtns[TabsCategory.NORMAL]?.text = "${t("Обычные", "Normal")} ($normalCount)"
+        tabsCatBtns[TabsCategory.PRIVATE]?.text = "${t("Приватные", "Private")} ($privateCount)"
+        tabsCatBtns[TabsCategory.CLOSED]?.text = "${t("Закрытые", "Closed")} ($closedCount)"
         for ((cat, btn) in tabsCatBtns) {
             val active = cat == tabsCategory
             btn.setTextColor(if (active) pal.accentOn else pal.textMuted)
@@ -4074,11 +4168,45 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
         syncWindowSecurityFlag()
         when (tabsCategory) {
             TabsCategory.NORMAL -> {
-                val tabs = core.listTabs(includePrivate = false, sitesOnly = false).map { t ->
+                val tabs = allOpen.filter { !it.isPrivate }.map { t ->
                     t.copy(
                         url = tabUrls[t.id] ?: t.url,
                         title = tabTitles[t.id]?.takeIf { it.isNotBlank() } ?: t.title
                     )
+                }
+                if (tabs.size > 1) {
+                    val closeAllBtn = TextView(this).apply {
+                        text = t("Закрыть все вкладки (${tabs.size})", "Close all tabs (${tabs.size})")
+                        gravity = Gravity.CENTER
+                        setTextColor(pal.textMuted)
+                        setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+                        setPadding(dp(14), dp(9), dp(14), dp(9))
+                        background = GradientDrawable().apply {
+                            setColor(pal.cardFill)
+                            cornerRadius = dp(14).toFloat()
+                            setStroke(dp(1), pal.dividerStrong)
+                        }
+                        layoutParams = LinearLayout.LayoutParams(
+                            LinearLayout.LayoutParams.MATCH_PARENT,
+                            LinearLayout.LayoutParams.WRAP_CONTENT
+                        ).apply { bottomMargin = dp(10) }
+                        setOnClickListener {
+                            val dlg = AlertDialog.Builder(this@MainActivity, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+                                .setTitle(t("Закрыть все обычные вкладки?", "Close all normal tabs?"))
+                                .setMessage(t("Они сохранятся в разделе «Закрытые».", "They will remain available under Closed tabs."))
+                                .setPositiveButton(t("Закрыть все", "Close all")) { _, _ ->
+                                    for (tb in tabs) {
+                                        closeTabById(tb.id)
+                                    }
+                                    refreshTabsOverlayList()
+                                }
+                                .setNegativeButton(t("Отмена", "Cancel"), null)
+                                .create()
+                            trackUiDialog(dlg)
+                            dlg.show()
+                        }
+                    }
+                    list.addView(closeAllBtn)
                 }
                 if (tabs.isEmpty()) {
                     list.addView(TextView(this).apply {
@@ -4194,6 +4322,8 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
                             setOnClickListener {
                                 val (restored, effects) = core.restoreClosedTab(t.id)
                                 if (restored != null) {
+                                    homeTabs.remove(restored.id)
+                                    backHomeTabs.remove(restored.id)
                                     activeTab = restored
                                     ensureGeckoViewAttached()
                                     geckoHost.applyEffects(effects) { id -> findTabById(id) }
@@ -4303,6 +4433,9 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
             }
 
             val thumb = if (tab.isPrivate) null else tabThumbnails.get(tab.id)?.takeUnless { it.isRecycled }
+            if (!tab.isPrivate && thumb == null && !tab.url.isNullOrBlank()) {
+                loadTabThumbFromDiskAsync(tab.id)
+            }
             val tile: View = when {
                 tab.isPrivate -> ImageView(context).apply {
                     setImageResource(R.drawable.ic_private)
@@ -4454,7 +4587,8 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
                 tabTitles[tabId].orEmpty()
             } else {
                 tabTitles.remove(tabId)
-                tabThumbnails.remove(tabId)
+                // Keep existing thumbnail visible until the newly loaded page captures a fresh one
+                // so SPA / redirect navigations never flash blank letter cards.
                 translatedTabs.remove(tabId)
                 dismissedTranslateBar.remove(tabId)
                 ""
@@ -4501,12 +4635,15 @@ class MainActivity : Activity(), GeckoHost.Callbacks {
         runOnUiThread {
             if (isDestroyedFlag) return@runOnUiThread
             tabProgress[tabId] = progress
+            if (progress in 80..99 && activeTab?.id == tabId && tabId !in homeTabs && tabThumbnails.get(tabId) == null) {
+                captureActiveTabThumbnail(force = false)
+            }
             if (progress >= 100 && activeTab?.id == tabId && tabId !in homeTabs) {
                 geckoHost.scanAutofill()
                 syncInstallButton(pushState = false)
                 geckoContainer.postDelayed({
                     if (!isDestroyedFlag && activeTab?.id == tabId && tabId !in homeTabs) {
-                        captureActiveTabThumbnail(force = false)
+                        captureActiveTabThumbnail(force = true)
                     }
                 }, 450L)
             }

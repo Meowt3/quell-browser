@@ -225,18 +225,34 @@
       if (content === "dark" || content === "only dark") return true;
     }
 
-    const candidates = [
-      document.body,
-      root,
-      document.querySelector("main, #main, #app, #root, [role='main']")
-    ].filter(Boolean);
-
-    for (const el of candidates) {
-      if (el.hasAttribute("data-qdr-bg")) continue;
+    // Check document.body and <html> first (true canvas background).
+    for (const el of [document.body, root]) {
+      if (!el || el.hasAttribute("data-qdr-bg")) continue;
       try {
-        const bg = parseColor(getComputedStyle(el).backgroundColor);
+        const cs = getComputedStyle(el);
+        const bg = parseColor(cs.backgroundColor);
         if (bg && bg.a >= 0.6) {
           return luminance(bg) < 0.20;
+        }
+      } catch (_) {}
+    }
+
+    // If both body & html are transparent, only treat a root wrapper (main/#app/#root)
+    // as native-dark when it actually spans most of the viewport AND uses light foreground text
+    // (avoids false positives from a dark header/hero on a white page).
+    const vw = window.innerWidth || 360;
+    const vh = window.innerHeight || 640;
+    const main = document.querySelector("main, #main, #app, #root, [role='main']");
+    if (main && !main.hasAttribute("data-qdr-bg")) {
+      try {
+        const rect = main.getBoundingClientRect();
+        if (rect.width >= vw * 0.6 && rect.height >= vh * 0.5) {
+          const cs = getComputedStyle(main);
+          const bg = parseColor(cs.backgroundColor);
+          const fg = parseColor(cs.color);
+          if (bg && bg.a >= 0.7 && luminance(bg) < 0.20 && (!fg || luminance(fg) > 0.40)) {
+            return true;
+          }
         }
       } catch (_) {}
     }
@@ -494,6 +510,13 @@
         visitRules(sheet.cssRules);
       } catch (_) {}
     }
+    if (Array.isArray(document.adoptedStyleSheets)) {
+      for (const sheet of document.adoptedStyleSheets) {
+        try {
+          visitRules(sheet.cssRules);
+        } catch (_) {}
+      }
+    }
     return out.join("\n");
   }
 
@@ -604,13 +627,16 @@
   }
 
   function processElementTree(rootNode, preset, maxElements) {
-    if (!rootNode || rootNode.nodeType !== 1) return;
+    if (!rootNode || (rootNode.nodeType !== 1 && rootNode.nodeType !== 11)) return;
     const walker = document.createTreeWalker(rootNode, NodeFilter.SHOW_ELEMENT);
     let visited = 0;
     const limit = maxElements || 6000;
-    let node = rootNode;
+    let node = rootNode.nodeType === 1 ? rootNode : walker.nextNode();
     while (node && visited < limit) {
       processElement(node, preset);
+      if (node.shadowRoot) {
+        processElementTree(node.shadowRoot, preset, Math.min(800, limit - visited));
+      }
       visited++;
       node = walker.nextNode();
     }
@@ -684,6 +710,8 @@
     // Remove temporary early backdrop & release 0ms pre-paint CSS before probing genuine native-dark styles
     removeEarlyStyle();
     root.setAttribute("data-qdr-ready", "1");
+    // Force synchronous style flush so getComputedStyle never reads stale pre-paint background
+    void root.offsetHeight;
 
     // Probe native dark theme ONCE on a clean un-stamped DOM so window.load / preset switches
     // NEVER mistake our own inline dark background for a native dark site!
@@ -732,6 +760,20 @@
   window.addEventListener("load", () => {
     if (currentConfig && currentConfig.enabled) applyConfig(currentConfig, "load");
   }, { once: true });
+
+  // Re-apply cleanly on SPA route changes (e.g. Chrome Web Store home -> detail -> search)
+  let spaTimer = null;
+  function scheduleSpaReapply() {
+    if (!currentConfig || !currentConfig.enabled || spaTimer) return;
+    spaTimer = setTimeout(() => {
+      spaTimer = null;
+      if (currentConfig && currentConfig.enabled && document.body) {
+        applyConfig(currentConfig, "ready");
+      }
+    }, 320);
+  }
+  window.addEventListener("popstate", scheduleSpaReapply, { passive: true });
+  window.addEventListener("hashchange", scheduleSpaReapply, { passive: true });
 
   browser.runtime.onMessage.addListener((msg) => {
     if (msg && msg.type === "quell_dark_update" && msg.config) {
